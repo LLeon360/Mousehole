@@ -1,7 +1,7 @@
 use clap::{Args, Parser, Subcommand};
 use futures::StreamExt;
 
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, path::PathBuf, time::Duration};
 use thiserror::Error;
 
 use lan_mouse_ipc::{
@@ -16,6 +16,11 @@ pub enum CliError {
     ServiceNotRunning(#[from] ConnectionError),
     #[error("error communicating with service: {0}")]
     Ipc(#[from] IpcError),
+    #[error("cannot send `{path}`: {source}")]
+    InvalidPath {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
@@ -73,6 +78,12 @@ enum CliSubcommand {
     RemoveAuthorizedKey { sha256_fingerprint: String },
     /// save configuration to file
     SaveConfig,
+    /// send one or more files to every connected peer
+    SendFiles {
+        /// paths of the files to send
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
 }
 
 pub async fn run(args: CliArgs) -> Result<(), CliError> {
@@ -165,6 +176,20 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 .await?
         }
         CliSubcommand::SaveConfig => tx.request(FrontendRequest::SaveConfiguration).await?,
+        CliSubcommand::SendFiles { paths } => {
+            // resolve to absolute paths so the daemon reads them regardless of
+            // its working directory. Fail fast on a path that doesn't resolve
+            // (typo / missing file) instead of silently sending the unresolved
+            // path and having it quietly skipped daemon-side.
+            let paths = paths
+                .into_iter()
+                .map(|p| {
+                    std::fs::canonicalize(&p)
+                        .map_err(|source| CliError::InvalidPath { path: p, source })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            tx.request(FrontendRequest::SendFiles(paths)).await?
+        }
     }
     Ok(())
 }

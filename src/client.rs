@@ -295,6 +295,14 @@ impl ClientManager {
             .and_then(|(_, s)| s.active_addr)
     }
 
+    pub(crate) fn active(&self, handle: ClientHandle) -> bool {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .map(|(_, s)| s.active)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn alive(&self, handle: ClientHandle) -> bool {
         self.clients
             .borrow()

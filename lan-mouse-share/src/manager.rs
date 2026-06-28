@@ -1,0 +1,902 @@
+//! [`ShareManager`] owns the data-plane: a TLS listener, outbound dialing,
+//! per-peer reliable connections, and automatic clipboard synchronization.
+//!
+//! It runs as a single `spawn_local` task (the whole service is single-threaded,
+//! see `main.rs`) and surfaces [`ShareEvent`]s that the service drains from its
+//! `tokio::select!` loop, mirroring how `Capture`/`Emulation` are integrated.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use local_channel::mpsc::{Receiver, Sender, channel};
+use rustls::{ClientConfig, ServerConfig};
+use tokio::sync::mpsc as bounded;
+use tokio::task::{JoinHandle, spawn_local};
+
+use crate::channel as transport;
+use crate::channel::Connection;
+use crate::clipboard::{Clipboard, Image};
+use crate::protocol::{self, DataMsg};
+use crate::transfer::{self, IncomingBatch};
+
+/// how often the local clipboard is polled for changes
+const POLL_INTERVAL: Duration = Duration::from_millis(700);
+/// delay between outbound dial attempts
+const RETRY_DELAY: Duration = Duration::from_secs(3);
+/// number of dial attempts before giving up (peer may simply be offline)
+const DIAL_ATTEMPTS: usize = 5;
+
+/// Events surfaced to the service for logging / frontend notification.
+#[derive(Debug, Clone)]
+pub enum ShareEvent {
+    /// a reliable channel to the peer with this fingerprint was established
+    PeerConnected(String),
+    /// the reliable channel to this peer was closed
+    PeerDisconnected(String),
+    /// remote clipboard text was applied locally
+    ClipboardTextReceived,
+    /// remote clipboard image was applied locally
+    ClipboardImageReceived,
+    /// a batch of files was received and written to disk
+    FilesReceived(Vec<PathBuf>),
+    /// an outbound batch finished streaming to peers (`count` files)
+    FilesSent { count: usize },
+    /// an outbound batch failed to stream (e.g. a file became unreadable)
+    FilesSendFailed(String),
+}
+
+enum ShareCmd {
+    /// ensure a reliable channel to `addr` exists (dial if necessary)
+    EnsurePeer(SocketAddr),
+    /// rebind the inbound TCP listener to a new port (follows the input plane)
+    ChangePort(u16),
+    /// stream the given files to every connected peer
+    SendFiles(Vec<PathBuf>),
+    /// shut the data plane down
+    Shutdown,
+}
+
+/// Result of an outbound dial attempt or an accepted inbound connection.
+enum Established {
+    Conn(Connection, bool /* dialed by us */),
+    DialFailed(SocketAddr),
+}
+
+/// Bound on a peer's outbound writer queue. Caps how much encoded data may sit
+/// buffered for one (possibly slow) peer: a streaming file send `await`s a full
+/// queue (backpressure onto the file reader) instead of buffering the whole
+/// batch in memory, and clipboard broadcasts drop rather than block the loop.
+/// 32 × 64 KiB chunks ≈ 2 MiB worst-case per peer.
+const PEER_QUEUE_BOUND: usize = 32;
+
+struct Peer {
+    // shared payloads (e.g. large clipboard images) are wrapped in `Arc` so a
+    // broadcast to N peers clones the pointer, not the bytes.
+    tx: bounded::Sender<Arc<DataMsg>>,
+    /// whether this connection was dialed by us (vs. accepted)
+    dialed: bool,
+    /// monotonic id distinguishing this connection from an earlier, superseded
+    /// one to the same fingerprint, so a stale reader task can't tear down its
+    /// replacement (see [`register_connection`]).
+    id: u64,
+    /// address we dialed for this peer, if any — used to avoid redundant dials
+    /// to an already-connected peer.
+    addr: Option<SocketAddr>,
+}
+
+/// Handle to the data-plane task. Cheap to construct; never fails the daemon
+/// (clipboard / port-bind problems just disable the relevant capability).
+pub struct ShareManager {
+    cmd_tx: Sender<ShareCmd>,
+    event_rx: Receiver<ShareEvent>,
+    /// kept alive so [`ShareManager::event`] pends (instead of returning
+    /// `None`) when the data plane is idle or disabled.
+    _event_tx: Sender<ShareEvent>,
+    _task: Option<JoinHandle<()>>,
+}
+
+impl ShareManager {
+    /// Start the data plane on `port` (TCP). `fingerprint` is this device's own
+    /// certificate fingerprint, used to break ties on simultaneous mutual dials.
+    pub async fn new(
+        port: u16,
+        fingerprint: String,
+        server_config: Arc<ServerConfig>,
+        client_config: Arc<ClientConfig>,
+    ) -> Self {
+        let (event_tx, event_rx) = channel::<ShareEvent>();
+        let (cmd_tx, cmd_rx) = channel::<ShareCmd>();
+
+        let clipboard = match Clipboard::new() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::warn!("clipboard sync disabled: {e}");
+                None
+            }
+        };
+
+        let task = spawn_local(run(
+            port,
+            fingerprint,
+            server_config,
+            client_config,
+            clipboard,
+            cmd_rx,
+            event_tx.clone(),
+        ));
+
+        Self {
+            cmd_tx,
+            event_rx,
+            _event_tx: event_tx,
+            _task: Some(task),
+        }
+    }
+
+    /// Ensure a reliable channel to `addr` exists (dials if not already).
+    pub fn ensure_peer(&self, addr: SocketAddr) {
+        let _ = self.cmd_tx.send(ShareCmd::EnsurePeer(addr));
+    }
+
+    /// Stream `paths` to every currently connected peer. In the common
+    /// one-to-one pairing this is the single peer you are sharing with;
+    /// directed per-client routing awaits a handle→fingerprint map.
+    pub fn send_files(&self, paths: Vec<PathBuf>) {
+        let _ = self.cmd_tx.send(ShareCmd::SendFiles(paths));
+    }
+
+    /// Rebind the inbound TCP listener to `port`, keeping the data plane on the
+    /// same port number as the input plane after a port change.
+    pub fn change_port(&self, port: u16) {
+        let _ = self.cmd_tx.send(ShareCmd::ChangePort(port));
+    }
+
+    /// Await the next data-plane event (pends forever when idle/disabled).
+    pub async fn event(&mut self) -> ShareEvent {
+        match self.event_rx.recv().await {
+            Some(e) => e,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Request shutdown of the data-plane task.
+    pub fn terminate(&self) {
+        let _ = self.cmd_tx.send(ShareCmd::Shutdown);
+    }
+}
+
+async fn run(
+    port: u16,
+    our_fingerprint: String,
+    server_config: Arc<ServerConfig>,
+    client_config: Arc<ClientConfig>,
+    clipboard: Option<Clipboard>,
+    mut cmd_rx: Receiver<ShareCmd>,
+    event_tx: Sender<ShareEvent>,
+) {
+    // channel carrying established/failed connections back to this loop
+    let (conn_tx, mut conn_rx) = channel::<Established>();
+    // channel carrying inbound frames, tagged with the connection id that
+    // produced them (None == that connection closed)
+    let (inbound_tx, mut inbound_rx) = channel::<(String, u64, Option<DataMsg>)>();
+
+    // (re)bindable accept loop; `None` while no listener could be bound
+    let mut accept_task = spawn_accept(port, server_config.clone(), conn_tx.clone()).await;
+
+    let mut peers: HashMap<String, Peer> = HashMap::new();
+    // addresses with an in-flight dial
+    let mut connecting: HashSet<SocketAddr> = HashSet::new();
+    // addresses of peers we already dialed and connected to
+    let mut connected: HashSet<SocketAddr> = HashSet::new();
+    // per-representation hashes of the last clipboard content sent or received,
+    // to avoid echoing
+    let mut clip = ClipHashes::default();
+    // monotonic source of per-connection ids
+    let mut next_id: u64 = 0;
+    // in-progress inbound file transfers, keyed by (peer fingerprint, batch id)
+    let mut batches: HashMap<(String, u64), IncomingBatch> = HashMap::new();
+    // base directory received files are written into
+    let dest_dir = transfer::received_dir();
+    // monotonic source of outbound batch ids
+    let mut next_batch: u64 = 0;
+
+    let mut poll = tokio::time::interval(POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => match cmd {
+                Some(ShareCmd::EnsurePeer(addr)) => {
+                    if !connecting.contains(&addr) && !connected.contains(&addr) {
+                        connecting.insert(addr);
+                        let client_config = client_config.clone();
+                        let conn_tx = conn_tx.clone();
+                        spawn_local(async move {
+                            let _ = conn_tx.send(dial_with_retry(addr, client_config).await);
+                        });
+                    }
+                }
+                Some(ShareCmd::ChangePort(new_port)) => {
+                    if let Some(task) = accept_task.take() {
+                        task.abort();
+                    }
+                    accept_task =
+                        spawn_accept(new_port, server_config.clone(), conn_tx.clone()).await;
+                }
+                Some(ShareCmd::SendFiles(paths)) => {
+                    if peers.is_empty() {
+                        // surface this to the frontend; otherwise a send with no
+                        // paired machine looks like a silent no-op (no toast).
+                        log::warn!("send-files: no connected peer to send to");
+                        let _ = event_tx.send(ShareEvent::FilesSendFailed(
+                            "no connected peer to send to".into(),
+                        ));
+                    } else {
+                        let batch = next_batch;
+                        next_batch += 1;
+                        // snapshot the current peers' writer queues; the stream
+                        // task pushes each framed message to all of them
+                        let targets: Vec<bounded::Sender<Arc<DataMsg>>> =
+                            peers.values().map(|p| p.tx.clone()).collect();
+                        let send_event_tx = event_tx.clone();
+                        // tracks whether at least one chunk reached at least one
+                        // peer, so we don't report success if every peer dropped
+                        // mid-transfer (the stream itself still completes locally).
+                        let delivered = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let delivered_emit = delivered.clone();
+                        spawn_local(async move {
+                            let res = transfer::stream_files(batch, &paths, |m| {
+                                let m = Arc::new(m);
+                                let targets = targets.clone();
+                                let delivered_emit = delivered_emit.clone();
+                                async move {
+                                    for t in &targets {
+                                        // bounded queue: awaiting `send` applies
+                                        // backpressure onto the file reader so a
+                                        // slow peer can't make us buffer the whole
+                                        // batch in RAM; a closed peer errors
+                                        // immediately and is skipped.
+                                        if t.send(Arc::clone(&m)).await.is_ok() {
+                                            delivered_emit.set(true);
+                                        }
+                                    }
+                                    Ok::<(), std::io::Error>(())
+                                }
+                            })
+                            .await;
+                            match res {
+                                Ok(n) if delivered.get() => {
+                                    log::info!("send-files: streamed {n} file(s)");
+                                    let _ =
+                                        send_event_tx.send(ShareEvent::FilesSent { count: n });
+                                }
+                                Ok(_) => {
+                                    log::warn!("send-files: all peers disconnected mid-transfer");
+                                    let _ = send_event_tx.send(ShareEvent::FilesSendFailed(
+                                        "all peers disconnected during transfer".into(),
+                                    ));
+                                }
+                                Err(e) => {
+                                    log::warn!("send-files failed: {e}");
+                                    let _ = send_event_tx
+                                        .send(ShareEvent::FilesSendFailed(e.to_string()));
+                                }
+                            }
+                        });
+                    }
+                }
+                Some(ShareCmd::Shutdown) | None => break,
+            },
+            established = conn_rx.recv() => match established {
+                Some(Established::Conn(conn, dialed)) => {
+                    connecting.remove(&conn.peer);
+                    let id = next_id;
+                    next_id += 1;
+                    register_connection(
+                        conn, dialed, id, &our_fingerprint,
+                        &mut peers, &mut connected, &inbound_tx, &event_tx,
+                    );
+                }
+                Some(Established::DialFailed(addr)) => { connecting.remove(&addr); }
+                None => {}
+            },
+            inbound = inbound_rx.recv() => {
+                if let Some((fp, id, msg)) = inbound {
+                    match msg {
+                        None => {
+                            // only act on a disconnect from the *current* connection;
+                            // a superseded connection's reader is ignored.
+                            if peers.get(&fp).is_some_and(|p| p.id == id) {
+                                handle_disconnect(
+                                    &fp,
+                                    &mut peers,
+                                    &mut connecting,
+                                    &mut connected,
+                                    &client_config,
+                                    &conn_tx,
+                                    &event_tx,
+                                );
+                                // drop any in-flight inbound transfers from this peer;
+                                // a FileEnd can no longer arrive on the dead connection
+                                let stale: Vec<_> = batches
+                                    .keys()
+                                    .filter(|(f, _)| *f == fp)
+                                    .cloned()
+                                    .collect();
+                                for key in stale {
+                                    if let Some(b) = batches.remove(&key) {
+                                        b.abort().await;
+                                    }
+                                }
+                            }
+                        }
+                        Some(msg) => match msg {
+                            DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } => {
+                                apply_inbound(msg, &clipboard, &mut clip, &event_tx).await
+                            }
+                            file_msg => {
+                                handle_file_msg(
+                                    &fp, file_msg, &mut batches, &dest_dir, &event_tx,
+                                )
+                                .await
+                            }
+                        },
+                    }
+                }
+            },
+            _ = poll.tick() => {
+                poll_clipboard(
+                    &clipboard,
+                    &mut peers,
+                    &mut connecting,
+                    &mut connected,
+                    &client_config,
+                    &conn_tx,
+                    &mut clip,
+                    &event_tx,
+                )
+                .await
+            }
+        }
+    }
+
+    if let Some(task) = accept_task.take() {
+        task.abort();
+    }
+}
+
+/// Bind a TCP listener on `port` and spawn its accept loop, forwarding accepted
+/// (inbound) connections to the main loop. Returns `None` (and logs) if the port
+/// cannot be bound, leaving the rest of the data plane operational.
+async fn spawn_accept(
+    port: u16,
+    server_config: Arc<ServerConfig>,
+    conn_tx: Sender<Established>,
+) -> Option<JoinHandle<()>> {
+    match transport::bind(port).await {
+        Ok(listener) => Some(spawn_local(async move {
+            loop {
+                match transport::accept(&listener, server_config.clone()).await {
+                    Ok(conn) => {
+                        if conn_tx.send(Established::Conn(conn, false)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => log::debug!("data-plane accept failed: {e}"),
+                }
+            }
+        })),
+        Err(e) => {
+            log::warn!("clipboard/data-plane listener disabled: cannot bind tcp/{port}: {e}");
+            None
+        }
+    }
+}
+
+/// Register a freshly established connection, deduplicating against an existing
+/// connection to the same peer.
+///
+/// On a simultaneous mutual dial both peers briefly hold two TCP connections.
+/// We pick a single canonical one deterministically: the connection *dialed by
+/// the peer with the smaller fingerprint*. Both ends evaluate the same rule and
+/// therefore keep the same physical socket.
+///
+/// This assumes peers have *distinct* fingerprints, which holds because every
+/// device generates its own key pair. The strict `<` tie-break is undefined for
+/// two peers sharing one certificate (a misconfiguration / test-only case) and
+/// dedup may then keep both sockets.
+#[allow(clippy::too_many_arguments)]
+fn register_connection(
+    conn: Connection,
+    dialed: bool,
+    id: u64,
+    our_fingerprint: &str,
+    peers: &mut HashMap<String, Peer>,
+    connected: &mut HashSet<SocketAddr>,
+    inbound_tx: &Sender<(String, u64, Option<DataMsg>)>,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let fp = conn.fingerprint.clone();
+    let addr = conn.peer;
+    // the canonical connection is the one dialed by the smaller fingerprint:
+    // if our fingerprint is smaller we keep the one we dialed, else the inbound.
+    let we_should_keep_dialed = our_fingerprint < fp.as_str();
+    let is_canonical = dialed == we_should_keep_dialed;
+
+    if let Some(existing) = peers.get(&fp) {
+        let existing_is_canonical = existing.dialed == we_should_keep_dialed;
+        let existing_addr = existing.addr;
+        if existing_is_canonical || !is_canonical {
+            // keep the existing connection; drop the new one (closes its socket)
+            if dialed {
+                // We dialed this peer but are keeping an existing (canonical
+                // inbound) connection. If the kept peer has no dial address yet
+                // (the common simultaneous-mutual-dial case), adopt this one so it
+                // can be redialed after a drop, and track it in `connected`.
+                //
+                // We only insert into `connected` when we actually adopt the
+                // address, so every `connected` entry is owned by a peer's `addr`
+                // and removed on disconnect. A *different* extra address (e.g. a
+                // multi-homed peer reachable at several IPs) is deliberately left
+                // untracked rather than leaked into `connected`: it may be redialed
+                // and deduped again, which is mildly wasteful but cannot get stuck.
+                if let Some(kept) = peers.get_mut(&fp) {
+                    if kept.addr.is_none() {
+                        kept.addr = Some(addr);
+                        connected.insert(addr);
+                    }
+                }
+            }
+            log::debug!("dropping duplicate data-plane connection to {fp}");
+            return;
+        }
+        // new connection is canonical and the existing one is not: replace it.
+        // The replaced connection's writer stops when its `tx` is dropped below;
+        // its reader keeps running until its socket closes, but its disconnect
+        // signal is tagged with the old id and therefore ignored.
+        log::debug!("replacing data-plane connection to {fp} with canonical one");
+        if let Some(old_addr) = existing_addr {
+            connected.remove(&old_addr);
+        }
+    }
+
+    if dialed {
+        connected.insert(addr);
+    }
+
+    let (ptx, mut prx) = bounded::channel::<Arc<DataMsg>>(PEER_QUEUE_BOUND);
+    peers.insert(
+        fp.clone(),
+        Peer {
+            tx: ptx,
+            dialed,
+            id,
+            addr: dialed.then_some(addr),
+        },
+    );
+
+    // writer task: drains the per-peer queue onto the wire
+    let mut write = conn.write;
+    spawn_local(async move {
+        while let Some(msg) = prx.recv().await {
+            if let Err(e) = protocol::write_frame(&mut write, &msg).await {
+                log::debug!("data-plane write error: {e}");
+                break;
+            }
+        }
+    });
+
+    // reader task: forwards inbound frames (and a final `None` on close),
+    // tagging every message with this connection's id
+    let mut read = conn.read;
+    let inbound_tx = inbound_tx.clone();
+    let reader_fp = fp.clone();
+    spawn_local(async move {
+        loop {
+            match protocol::read_frame(&mut read).await {
+                Ok(msg) => {
+                    if inbound_tx.send((reader_fp.clone(), id, Some(msg))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    log::debug!("data-plane connection to {reader_fp} closed: {e}");
+                    let _ = inbound_tx.send((reader_fp.clone(), id, None));
+                    break;
+                }
+            }
+        }
+    });
+
+    let _ = event_tx.send(ShareEvent::PeerConnected(fp));
+}
+
+/// Remove a peer from the map, clean up its dialed-address bookkeeping, and emit
+/// a single [`ShareEvent::PeerDisconnected`].
+fn remove_peer(
+    fp: &str,
+    peers: &mut HashMap<String, Peer>,
+    connected: &mut HashSet<SocketAddr>,
+    event_tx: &Sender<ShareEvent>,
+) {
+    if let Some(peer) = peers.remove(fp) {
+        if let Some(addr) = peer.addr {
+            connected.remove(&addr);
+        }
+        let _ = event_tx.send(ShareEvent::PeerDisconnected(fp.to_string()));
+    }
+}
+
+/// Last-seen content hash for each clipboard representation. Text and image are
+/// tracked independently so a new image is not masked by unchanged text (and vice
+/// versa) on clipboards that expose both representations simultaneously, while
+/// still suppressing re-broadcasts and send/apply echo loops.
+#[derive(Default)]
+struct ClipHashes {
+    text: Option<u64>,
+    image: Option<u64>,
+}
+
+/// Apply an inbound clipboard message locally, unless it merely echoes content
+/// we already have (loop prevention via content hashing).
+async fn apply_inbound(
+    msg: DataMsg,
+    clipboard: &Option<Clipboard>,
+    clip: &mut ClipHashes,
+    event_tx: &Sender<ShareEvent>,
+) {
+    match msg {
+        DataMsg::ClipboardText(text) => {
+            let h = hash_text(&text);
+            if clip.text != Some(h) {
+                clip.text = Some(h);
+                if let Some(cb) = clipboard {
+                    cb.set_text(text);
+                    // adopt the image currently on the clipboard as already-seen
+                    // so applying text doesn't make the next poll re-broadcast a
+                    // surviving local image (mirrors the send path in
+                    // `poll_clipboard`). The worker processes commands FIFO, so
+                    // this reads the clipboard state after `set_text` landed.
+                    clip.image = cb
+                        .get_image()
+                        .await
+                        .map(|img| hash_image(img.width, img.height, &img.rgba));
+                }
+                let _ = event_tx.send(ShareEvent::ClipboardTextReceived);
+            }
+        }
+        DataMsg::ClipboardImage {
+            width,
+            height,
+            rgba,
+        } => {
+            // a peer is authenticated but not trusted to be bug-free: enforce the
+            // `rgba.len() == width * height * 4` invariant (with checked
+            // arithmetic, since `width * height * 4` can overflow `usize` on
+            // 32-bit) before handing the buffer to the clipboard backend, which
+            // may otherwise panic or read out of bounds.
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4));
+            if expected != Some(rgba.len()) {
+                log::warn!(
+                    "dropping clipboard image with mismatched dimensions: {width}x{height} \
+                     implies {expected:?} bytes but received {}",
+                    rgba.len()
+                );
+                return;
+            }
+            let h = hash_image(width, height, &rgba);
+            if clip.image != Some(h) {
+                clip.image = Some(h);
+                if let Some(cb) = clipboard {
+                    cb.set_image(Image {
+                        width,
+                        height,
+                        rgba,
+                    });
+                }
+                let _ = event_tx.send(ShareEvent::ClipboardImageReceived);
+            }
+        }
+        // file messages are routed to `handle_file_msg`, never here
+        DataMsg::FileOffer { .. } | DataMsg::FileChunk { .. } | DataMsg::FileEnd { .. } => {}
+    }
+}
+
+/// Route an inbound file-transfer message into its batch: open files on
+/// `FileOffer`, append bytes on `FileChunk`, and verify + surface paths on
+/// `FileEnd`. Batches are keyed by `(peer fingerprint, batch id)` so transfers
+/// from different peers (or reused ids after completion) never collide.
+async fn handle_file_msg(
+    fp: &str,
+    msg: DataMsg,
+    batches: &mut HashMap<(String, u64), IncomingBatch>,
+    dest_dir: &Path,
+    event_tx: &Sender<ShareEvent>,
+) {
+    match msg {
+        DataMsg::FileOffer { batch, files } => {
+            let key = (fp.to_string(), batch);
+            // a resent offer for the same id supersedes the old one; clean it up
+            if let Some(old) = batches.remove(&key) {
+                old.abort().await;
+            }
+            // bound the number of incomplete batches a peer can hold open
+            let inflight = batches.keys().filter(|(f, _)| f == fp).count();
+            if inflight >= transfer::MAX_INFLIGHT_BATCHES_PER_PEER {
+                log::warn!("too many in-flight batches from {fp}; rejecting offer {batch}");
+                return;
+            }
+            match IncomingBatch::new(dest_dir, batch, &files).await {
+                Ok(b) => {
+                    batches.insert(key, b);
+                }
+                Err(e) => log::warn!("rejecting file offer from {fp}: {e}"),
+            }
+        }
+        DataMsg::FileChunk {
+            batch,
+            index,
+            bytes,
+        } => {
+            let key = (fp.to_string(), batch);
+            if let Some(b) = batches.get_mut(&key) {
+                if let Err(e) = b.write_chunk(index, &bytes).await {
+                    log::warn!("file transfer from {fp} aborted: {e}");
+                    if let Some(b) = batches.remove(&key) {
+                        b.abort().await;
+                    }
+                }
+            }
+        }
+        DataMsg::FileEnd { batch, hashes } => {
+            if let Some(b) = batches.remove(&(fp.to_string(), batch)) {
+                match b.finish(&hashes).await {
+                    Ok(paths) => {
+                        log::info!("received {} file(s) from {fp}", paths.len());
+                        // offer them for "paste as files" in the native file
+                        // manager; best-effort, never fails the transfer. Run on
+                        // a blocking thread so the subprocess/clipboard syscalls
+                        // never stall the single-threaded event loop.
+                        let for_clipboard = paths.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Err(e) = crate::clipboard_files::set_files(&for_clipboard) {
+                                log::debug!("could not place received files on clipboard: {e}");
+                            }
+                        });
+                        let _ = event_tx.send(ShareEvent::FilesReceived(paths));
+                    }
+                    Err(e) => log::warn!("file transfer from {fp} rejected: {e}"),
+                }
+            }
+        }
+        // clipboard messages are handled by `apply_inbound`
+        DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } => {}
+    }
+}
+
+/// Poll the local clipboard and broadcast any change to all connected peers.
+#[allow(clippy::too_many_arguments)]
+async fn poll_clipboard(
+    clipboard: &Option<Clipboard>,
+    peers: &mut HashMap<String, Peer>,
+    connecting: &mut HashSet<SocketAddr>,
+    connected: &mut HashSet<SocketAddr>,
+    client_config: &Arc<ClientConfig>,
+    conn_tx: &Sender<Established>,
+    clip: &mut ClipHashes,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let Some(cb) = clipboard else { return };
+    if peers.is_empty() {
+        return;
+    }
+    // Text takes precedence when both representations change in the same tick, but
+    // *unchanged* text must not mask a new image, so each is tracked separately.
+    if let Some(text) = cb.get_text().await {
+        if !text.is_empty() {
+            let h = hash_text(&text);
+            if clip.text != Some(h) {
+                clip.text = Some(h);
+                // adopt the current image as already-seen so a single rich copy
+                // (text + image set together) doesn't also re-broadcast the image
+                clip.image = cb
+                    .get_image()
+                    .await
+                    .map(|img| hash_image(img.width, img.height, &img.rgba));
+                broadcast(
+                    peers,
+                    connecting,
+                    connected,
+                    client_config,
+                    conn_tx,
+                    DataMsg::ClipboardText(text),
+                    event_tx,
+                );
+                return;
+            }
+        }
+    }
+    if let Some(img) = cb.get_image().await {
+        let h = hash_image(img.width, img.height, &img.rgba);
+        if clip.image != Some(h) {
+            clip.image = Some(h);
+            broadcast(
+                peers,
+                connecting,
+                connected,
+                client_config,
+                conn_tx,
+                DataMsg::ClipboardImage {
+                    width: img.width,
+                    height: img.height,
+                    rgba: img.rgba,
+                },
+                event_tx,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn broadcast(
+    peers: &mut HashMap<String, Peer>,
+    connecting: &mut HashSet<SocketAddr>,
+    connected: &mut HashSet<SocketAddr>,
+    client_config: &Arc<ClientConfig>,
+    conn_tx: &Sender<Established>,
+    msg: DataMsg,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let msg = Arc::new(msg);
+    let mut dead = Vec::new();
+    for (fp, peer) in peers.iter() {
+        // non-blocking on purpose: broadcast runs on the service loop, so we must
+        // not `await` here. A closed queue means the writer/socket is gone (dead).
+        // A *full* queue means this peer is mid-transfer and behind; drop this
+        // clipboard update for it rather than stalling the loop (latest-wins, and
+        // the value re-syncs on the next change).
+        match peer.tx.try_send(Arc::clone(&msg)) {
+            Ok(()) => {}
+            Err(bounded::error::TrySendError::Closed(_)) => dead.push(fp.clone()),
+            Err(bounded::error::TrySendError::Full(_)) => {
+                log::debug!("peer {fp} writer queue full; dropping clipboard broadcast")
+            }
+        }
+    }
+    // A dead writer means the socket is gone; route through the same disconnect
+    // path as a reader-detected close so dialed peers are transparently redialed
+    // (the reader's later `None` is then a no-op — the peer is already removed).
+    for fp in dead {
+        handle_disconnect(
+            &fp,
+            peers,
+            connecting,
+            connected,
+            client_config,
+            conn_tx,
+            event_tx,
+        );
+    }
+}
+
+/// Remove a disconnected peer and, if we originally dialed it, transparently
+/// re-establish the channel so clipboard sync survives transient network drops.
+/// Inbound-only peers have no known dial address, so the remote side (which
+/// dialed us) is responsible for redialing them. Used by both the reader-detected
+/// close path and `broadcast`'s dead-writer cleanup.
+#[allow(clippy::too_many_arguments)]
+fn handle_disconnect(
+    fp: &str,
+    peers: &mut HashMap<String, Peer>,
+    connecting: &mut HashSet<SocketAddr>,
+    connected: &mut HashSet<SocketAddr>,
+    client_config: &Arc<ClientConfig>,
+    conn_tx: &Sender<Established>,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let redial = peers.get(fp).and_then(|p| p.addr);
+    remove_peer(fp, peers, connected, event_tx);
+    if let Some(addr) = redial {
+        // `connecting` guard avoids a double dial if both the writer and reader
+        // observe the same drop.
+        if connecting.insert(addr) {
+            let client_config = client_config.clone();
+            let conn_tx = conn_tx.clone();
+            spawn_local(async move {
+                let _ = conn_tx.send(dial_with_retry(addr, client_config).await);
+            });
+        }
+    }
+}
+
+async fn dial_with_retry(addr: SocketAddr, client_config: Arc<ClientConfig>) -> Established {
+    for attempt in 1..=DIAL_ATTEMPTS {
+        match transport::dial(addr, client_config.clone()).await {
+            Ok(conn) => return Established::Conn(conn, true),
+            Err(e) => {
+                log::debug!(
+                    "data-plane dial {addr} failed (attempt {attempt}/{DIAL_ATTEMPTS}): {e}"
+                );
+                if attempt < DIAL_ATTEMPTS {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+    Established::DialFailed(addr)
+}
+
+fn hash_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    0u8.hash(&mut hasher);
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_image(width: u32, height: u32, rgba: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    1u8.hash(&mut hasher);
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    rgba.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A peer-supplied image whose byte length contradicts its declared
+    // dimensions must be dropped (not applied) so the clipboard backend never
+    // sees an out-of-bounds buffer; a well-formed image is accepted.
+    #[tokio::test]
+    async fn inbound_image_dimension_mismatch_is_dropped() {
+        let (event_tx, mut event_rx) = channel::<ShareEvent>();
+        let mut clip = ClipHashes::default();
+
+        // 2x2 RGBA needs 16 bytes; offer only 4 → reject.
+        apply_inbound(
+            DataMsg::ClipboardImage {
+                width: 2,
+                height: 2,
+                rgba: vec![0u8; 4],
+            },
+            &None,
+            &mut clip,
+            &event_tx,
+        )
+        .await;
+        assert_eq!(clip.image, None, "mismatched image must not be recorded");
+
+        // correct 2x2 RGBA (16 bytes) → accepted.
+        apply_inbound(
+            DataMsg::ClipboardImage {
+                width: 2,
+                height: 2,
+                rgba: vec![0u8; 16],
+            },
+            &None,
+            &mut clip,
+            &event_tx,
+        )
+        .await;
+        assert!(clip.image.is_some(), "valid image must be recorded");
+
+        // drop the sender, then drain: exactly one event — for the valid image,
+        // none for the dropped one.
+        drop(event_tx);
+        let mut events = Vec::new();
+        while let Some(e) = event_rx.recv().await {
+            events.push(e);
+        }
+        assert_eq!(events.len(), 1, "only the valid image should emit an event");
+        assert!(matches!(events[0], ShareEvent::ClipboardImageReceived));
+    }
+}

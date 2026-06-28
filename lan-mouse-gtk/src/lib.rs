@@ -302,6 +302,15 @@ fn build_ui(app: &Application) {
                     FrontendEvent::IncomingDisconnected(addr) => {
                         window.show_toast(format!("{addr} disconnected").as_str());
                     }
+                    FrontendEvent::IncomingFiles(paths) => {
+                        window.show_toast(format!("received {} file(s)", paths.len()).as_str());
+                    }
+                    FrontendEvent::FilesSent { count } => {
+                        window.show_toast(format!("sent {count} file(s)").as_str());
+                    }
+                    FrontendEvent::FilesSendFailed(reason) => {
+                        window.show_toast(format!("send failed: {reason}").as_str());
+                    }
                 }
             }
         }

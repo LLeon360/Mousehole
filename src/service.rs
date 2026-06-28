@@ -10,9 +10,10 @@ use crate::{
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
+    AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, Status,
 };
+use lan_mouse_share::{ShareEvent, ShareManager};
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -42,6 +43,8 @@ pub struct Service {
     capture: Capture,
     /// input emulation
     emulation: Emulation,
+    /// reliable data-plane side-channel (clipboard / file transfer)
+    share: ShareManager,
     /// dns resolver
     resolver: DnsResolver,
     /// frontend listener
@@ -102,6 +105,18 @@ impl Service {
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
 
+        // reliable data-plane side-channel (clipboard / file transfer), reusing
+        // the same certificate + fingerprint authorization as the input plane
+        let share_server_config = crypto::rustls_server_config(&cert, authorized_keys.clone())?;
+        let share_client_config = crypto::rustls_client_config(&cert, authorized_keys.clone())?;
+        let share = ShareManager::new(
+            config.port(),
+            public_key_fingerprint.clone(),
+            share_server_config,
+            share_client_config,
+        )
+        .await;
+
         // create dns resolver
         let resolver = DnsResolver::new()?;
 
@@ -110,6 +125,7 @@ impl Service {
             config,
             capture,
             emulation,
+            share,
             frontend_listener,
             resolver,
             authorized_keys,
@@ -146,6 +162,7 @@ impl Service {
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
+                event = self.share.event() => self.handle_share_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
@@ -159,6 +176,8 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        log::debug!("terminating data-plane ...");
+        self.share.terminate();
 
         Ok(())
     }
@@ -215,6 +234,7 @@ impl Service {
                 self.update_enter_hook(handle, enter_hook)
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
+            FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
         }
     }
 
@@ -269,6 +289,42 @@ impl Service {
         }
     }
 
+    fn handle_share_event(&mut self, event: ShareEvent) {
+        match event {
+            ShareEvent::PeerConnected(fp) => log::info!("data-plane connected: {fp}"),
+            ShareEvent::PeerDisconnected(fp) => log::info!("data-plane disconnected: {fp}"),
+            ShareEvent::ClipboardTextReceived => log::debug!("clipboard text synced from peer"),
+            ShareEvent::ClipboardImageReceived => log::debug!("clipboard image synced from peer"),
+            ShareEvent::FilesReceived(paths) => {
+                log::info!("received {} file(s) from peer", paths.len());
+                self.notify_frontend(FrontendEvent::IncomingFiles(paths));
+            }
+            ShareEvent::FilesSent { count } => {
+                log::info!("sent {count} file(s) to peer(s)");
+                self.notify_frontend(FrontendEvent::FilesSent { count });
+            }
+            ShareEvent::FilesSendFailed(reason) => {
+                log::warn!("send-files failed: {reason}");
+                self.notify_frontend(FrontendEvent::FilesSendFailed(reason));
+            }
+        }
+    }
+
+    /// Ensure a reliable data-plane channel exists to the given client, using
+    /// its known ip(s) and configured port (same port number as the input
+    /// plane, but over TCP). Best-effort: the channel is also established by
+    /// whichever side dials first, so only one peer needs to succeed.
+    fn ensure_share_peer(&self, handle: ClientHandle) {
+        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            self.share.ensure_peer(SocketAddr::new(addr.ip(), port));
+        } else if let Some(ips) = self.client_manager.get_ips(handle) {
+            for ip in ips {
+                self.share.ensure_peer(SocketAddr::new(ip, port));
+            }
+        }
+    }
+
     fn handle_emulation_event(&mut self, event: EmulationEvent) {
         match event {
             EmulationEvent::ConnectionAttempt { fingerprint } => {
@@ -299,6 +355,8 @@ impl Service {
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
                     self.port = port;
+                    // keep the data-plane listener on the same port as the input plane
+                    self.share.change_port(port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                 }
                 Err(e) => self
@@ -367,6 +425,14 @@ impl Service {
                 }
                 let ips = ips.unwrap_or_default();
                 self.client_manager.set_dns_ips(handle, ips);
+                // dial the data-plane peer only once the addresses are known, and
+                // only for active clients — this catches the activation-time race
+                // where IPs arrive after `activate_client`, without dialing on
+                // unrelated resolves (hostname changes / manual resolve requests)
+                // for inactive clients.
+                if self.client_manager.active(handle) {
+                    self.ensure_share_peer(handle);
+                }
                 handle
             }
         };
@@ -518,6 +584,9 @@ impl Service {
             self.capture.create(handle, pos, CaptureType::Default);
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
+
+            /* establish the reliable data-plane channel (clipboard / files) */
+            self.ensure_share_peer(handle);
         }
     }
 
