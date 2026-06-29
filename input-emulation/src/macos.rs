@@ -148,6 +148,22 @@ fn request_macos_emulation_permissions() -> Result<(), MacOSEmulationCreationErr
     Ok(())
 }
 
+/// Live check of whether this process can actually post input events.
+///
+/// `MacOSEmulation::new` verifies this once at construction, but TCC
+/// permission can change at runtime (revoked, or — as after a bundle-id
+/// rebrand — granted to a different app identity than the one now running).
+/// Re-checking lets the Ping/Pong heartbeat report availability so a
+/// peer never keeps streaming input into a process that silently drops it.
+///
+/// NOTE: type-checked for `aarch64-apple-darwin` but not yet runtime-verified
+/// on Apple hardware — these two preflights are exactly what construction
+/// already trusts, so if posting can still fail while they return `true`, the
+/// diagnostic logging in `lan_mouse::emulation` will surface it.
+pub(crate) fn can_post_events() -> bool {
+    request_accessibility_permission() && request_input_control_permission()
+}
+
 fn request_accessibility_permission() -> bool {
     // Silent check. The GUI owns the one-time user-visible prompt at
     // startup (see lan_mouse_gtk::macos_privacy).

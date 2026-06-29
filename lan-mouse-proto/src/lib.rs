@@ -307,3 +307,25 @@ encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded_len(event: ProtoEvent) -> usize {
+        let (_buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+        len
+    }
+
+    /// The liveness heartbeat must stay tiny: a `Ping` is a single
+    /// event-type byte and a `Pong` is two bytes (type + the
+    /// emulation-available flag). These sizes underpin the documented
+    /// "<1% of traffic" budget for the keepalive; guard against an
+    /// accidental payload bloat.
+    #[test]
+    fn heartbeat_is_tiny() {
+        assert_eq!(encoded_len(ProtoEvent::Ping), 1);
+        assert_eq!(encoded_len(ProtoEvent::Pong(true)), 2);
+        assert_eq!(encoded_len(ProtoEvent::Pong(false)), 2);
+    }
+}

@@ -149,30 +149,53 @@ fn set_files_impl(paths: &[PathBuf]) -> Result<(), FileClipboardError> {
 
 #[cfg(target_os = "macos")]
 fn set_files_impl(paths: &[PathBuf]) -> Result<(), FileClipboardError> {
-    use objc2_app_kit::NSPasteboard;
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
     use objc2_foundation::{NSArray, NSString, NSURL};
 
-    let urls: Vec<objc2::rc::Retained<NSURL>> = paths
-        .iter()
-        .filter_map(|p| p.to_str())
-        .map(|s| unsafe { NSURL::fileURLWithPath(&NSString::from_str(s)) })
-        .collect();
+    // Publish the files as `public.file-url` via the modern `writeObjects` API,
+    // which Finder and modern apps read for "paste as files". We deliberately do
+    // NOT also poke the classic `NSFilenamesPboardType` (addTypes/setPropertyList)
+    // here: Apple warns against mixing the modern and classic pasteboard APIs on a
+    // single change count, and the battle-tested reference for this
+    // (super_native_extensions, the engine behind Flutter's super_clipboard) uses
+    // modern `writeObjects` exclusively.
+    // `NSURL` needs a UTF-8 path. macOS paths are UTF-8 in practice (APFS/HFS+),
+    // but rather than silently drop a non-UTF-8 path we log it and skip it.
+    let mut urls: Vec<Retained<NSURL>> = Vec::with_capacity(paths.len());
+    for p in paths {
+        match p.to_str() {
+            Some(s) => urls.push(NSURL::fileURLWithPath(&NSString::from_str(s))),
+            None => log::warn!(
+                "clipboard: skipping file with non-UTF-8 path: {}",
+                p.display()
+            ),
+        }
+    }
     if urls.is_empty() {
         return Err(FileClipboardError::Empty);
     }
-
     let placed = urls.len();
-    let objects = NSArray::from_retained_slice(&urls);
-    unsafe {
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        if !pasteboard.writeObjects(&objects) {
-            return Err(FileClipboardError::Backend(
-                "NSPasteboard writeObjects returned false".into(),
-            ));
-        }
+
+    // `writeObjects` takes the `NSPasteboardWriting` protocol; `NSURL` conforms.
+    let writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = urls
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    let write_objects = NSArray::from_retained_slice(&writers);
+
+    // `generalPasteboard`, `clearContents` and `writeObjects` are all safe fns
+    // in objc2-app-kit 0.3 — no `unsafe` block needed (and an unused one would
+    // fail the project's `-D warnings` clippy on the macOS runners).
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    if !pasteboard.writeObjects(&write_objects) {
+        return Err(FileClipboardError::Backend(
+            "NSPasteboard writeObjects returned false".into(),
+        ));
     }
-    log::debug!("placed {placed} file(s) on clipboard via NSPasteboard");
+    log::debug!("placed {placed} file(s) on clipboard via NSPasteboard (public.file-url)");
     Ok(())
 }
 

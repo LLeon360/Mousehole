@@ -267,6 +267,8 @@ pub enum FrontendRequest {
     SaveConfiguration,
     /// send the given files to every connected peer over the data plane
     SendFiles(Vec<PathBuf>),
+    /// send the given files only to the given client over the data plane
+    SendFilesTo(ClientHandle, Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

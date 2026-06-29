@@ -57,7 +57,7 @@ pub(crate) enum EmulationEvent {
     /// populate `client_manager.peer_commit` from the listen side
     /// too — without this, peer-version visibility silently fails
     /// whenever the outgoing connection in the *other* direction is
-    /// broken (one-way setups, asymmetric NAT, peer's TCP listener
+    /// broken (one-way setups, asymmetric NAT, peer's DTLS listener
     /// down). The connect-side path stays as the primary source;
     /// this is the defensive fallback.
     PeerHello {
@@ -161,7 +161,7 @@ impl ListenTask {
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
+                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.can_emulate())).await,
                             // Peer's version handshake. Echo our own
                             // commit back so the peer's connect-side
                             // receive_loop populates its `peer_commit`,
@@ -169,7 +169,7 @@ impl ListenTask {
                             // service can populate ours from the listen
                             // side too — the connect side is the primary
                             // path, but if the outbound direction is
-                            // broken (one-way setup, NAT, peer's TCP
+                            // broken (one-way setup, NAT, peer's DTLS
                             // listener down) the version display would
                             // otherwise silently say "unknown" while
                             // the peer is in fact happily talking to us.
@@ -229,6 +229,8 @@ impl ListenTask {
 /// discarding events when it is disabled
 pub(crate) struct EmulationProxy {
     emulation_active: Rc<Cell<bool>>,
+    /// last capability reported in a Pong, used to log only on change
+    last_capability: Cell<Option<bool>>,
     exit_requested: Rc<Cell<bool>>,
     request_tx: Sender<ProxyRequest>,
     event_rx: Receiver<EmulationEvent>,
@@ -259,11 +261,46 @@ impl EmulationProxy {
         let task = spawn_local(emulation_task.run());
         Self {
             emulation_active,
+            last_capability: Cell::new(None),
             exit_requested,
             request_tx,
             task,
             event_rx,
         }
+    }
+
+    /// "can we emulate right now?" used to answer Ping with a truthful
+    /// Pong. `emulation_active` is latched when the backend is constructed and
+    /// only flips on enable/disable; that is not enough on macOS, where the
+    /// process can still silently fail to post events if TCC permission is
+    /// missing or revoked at runtime (e.g. granted to a stale bundle id after
+    /// a rebrand). We AND the latched flag with a live OS capability probe so a
+    /// peer asking "are you alive?" is told the truth and releases capture
+    /// instead of trapping the remote pointer streaming input into a void.
+    ///
+    /// Cheap: two non-blocking syscalls on macOS, a constant `true` elsewhere,
+    /// evaluated only when replying to a Ping (~2 Hz) and off the input hot
+    /// path. Logs only on change to avoid heartbeat-rate spam.
+    fn can_emulate(&self) -> bool {
+        let active = self.emulation_active.get();
+        let os_available = input_emulation::emulation_available();
+        let capable = active && os_available;
+        if self.last_capability.replace(Some(capable)) != Some(capable) {
+            if active && !os_available {
+                log::warn!(
+                    "emulation is enabled but the OS reports input injection is \
+                     unavailable (likely missing Accessibility / Input Monitoring \
+                     permission) — replying Pong(false) so peers release capture \
+                     instead of trapping input"
+                );
+            } else {
+                log::debug!(
+                    "pong capability changed: emulation_active={active} \
+                     os_available={os_available} -> reporting {capable}"
+                );
+            }
+        }
+        capable
     }
 
     async fn event(&mut self) -> EmulationEvent {

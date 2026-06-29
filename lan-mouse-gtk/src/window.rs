@@ -1,6 +1,7 @@
 mod imp;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -238,6 +239,39 @@ impl Window {
                             }
                         ),
                     );
+                    row.connect_closure(
+                        "request-send-files",
+                        false,
+                        closure_local!(
+                            #[strong]
+                            window,
+                            move |row: ClientRow| {
+                                if let Some(client) = window.client_by_idx(row.index() as u32) {
+                                    window.open_send_files_dialog(client.handle());
+                                }
+                            }
+                        ),
+                    );
+                    row.connect_closure(
+                        "request-send-files-paths",
+                        false,
+                        closure_local!(
+                            #[strong]
+                            window,
+                            move |row: ClientRow, paths: Vec<String>| {
+                                if let Some(client) = window.client_by_idx(row.index() as u32) {
+                                    let paths: Vec<PathBuf> =
+                                        paths.into_iter().map(PathBuf::from).collect();
+                                    if !paths.is_empty() {
+                                        window.request(FrontendRequest::SendFilesTo(
+                                            client.handle(),
+                                            paths,
+                                        ));
+                                    }
+                                }
+                            }
+                        ),
+                    );
                     row.upcast()
                 }
             ),
@@ -438,6 +472,39 @@ impl Window {
 
     fn request_fingerprint_remove(&self, fp: String) {
         self.request(FrontendRequest::RemoveAuthorizedKey(fp));
+    }
+
+    /// Open a native multi-file picker and, on accept, send the chosen files
+    /// to the given client over the data plane (directed `SendFilesTo`).
+    fn open_send_files_dialog(&self, handle: ClientHandle) {
+        let dialog = gtk::FileChooserNative::builder()
+            .title("Send Files")
+            .action(gtk::FileChooserAction::Open)
+            .select_multiple(true)
+            .transient_for(self)
+            .modal(true)
+            .accept_label("Send")
+            .cancel_label("Cancel")
+            .build();
+        dialog.connect_response(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |dialog, response| {
+                if response == gtk::ResponseType::Accept {
+                    let paths: Vec<PathBuf> = dialog
+                        .files()
+                        .iter::<gio::File>()
+                        .flatten()
+                        .filter_map(|f| f.path())
+                        .collect();
+                    if !paths.is_empty() {
+                        window.request(FrontendRequest::SendFilesTo(handle, paths));
+                    }
+                }
+                dialog.destroy();
+            }
+        ));
+        dialog.show();
     }
 
     fn request(&self, request: FrontendRequest) {

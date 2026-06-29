@@ -34,8 +34,13 @@ const DIAL_ATTEMPTS: usize = 5;
 /// Events surfaced to the service for logging / frontend notification.
 #[derive(Debug, Clone)]
 pub enum ShareEvent {
-    /// a reliable channel to the peer with this fingerprint was established
-    PeerConnected(String),
+    /// a reliable channel to the peer with this fingerprint was established;
+    /// `addr` is the peer's socket address (used to correlate a connected peer
+    /// with a configured client for directed sends)
+    PeerConnected {
+        fingerprint: String,
+        addr: SocketAddr,
+    },
     /// the reliable channel to this peer was closed
     PeerDisconnected(String),
     /// remote clipboard text was applied locally
@@ -57,6 +62,8 @@ enum ShareCmd {
     ChangePort(u16),
     /// stream the given files to every connected peer
     SendFiles(Vec<PathBuf>),
+    /// stream the given files only to the peer with this fingerprint
+    SendFilesTo(String, Vec<PathBuf>),
     /// shut the data plane down
     Shutdown,
 }
@@ -144,10 +151,15 @@ impl ShareManager {
     }
 
     /// Stream `paths` to every currently connected peer. In the common
-    /// one-to-one pairing this is the single peer you are sharing with;
-    /// directed per-client routing awaits a handle→fingerprint map.
+    /// one-to-one pairing this is the single peer you are sharing with.
     pub fn send_files(&self, paths: Vec<PathBuf>) {
         let _ = self.cmd_tx.send(ShareCmd::SendFiles(paths));
+    }
+
+    /// Stream `paths` only to the peer whose certificate fingerprint matches
+    /// `fingerprint` (directed quickshare to a specific client).
+    pub fn send_files_to(&self, fingerprint: String, paths: Vec<PathBuf>) {
+        let _ = self.cmd_tx.send(ShareCmd::SendFilesTo(fingerprint, paths));
     }
 
     /// Rebind the inbound TCP listener to `port`, keeping the data plane on the
@@ -229,7 +241,11 @@ async fn run(
                         spawn_accept(new_port, server_config.clone(), conn_tx.clone()).await;
                 }
                 Some(ShareCmd::SendFiles(paths)) => {
-                    if peers.is_empty() {
+                    // snapshot every connected peer's writer queue; the stream
+                    // task pushes each framed message to all of them
+                    let targets: Vec<bounded::Sender<Arc<DataMsg>>> =
+                        peers.values().map(|p| p.tx.clone()).collect();
+                    if targets.is_empty() {
                         // surface this to the frontend; otherwise a send with no
                         // paired machine looks like a silent no-op (no toast).
                         log::warn!("send-files: no connected peer to send to");
@@ -239,57 +255,22 @@ async fn run(
                     } else {
                         let batch = next_batch;
                         next_batch += 1;
-                        // snapshot the current peers' writer queues; the stream
-                        // task pushes each framed message to all of them
-                        let targets: Vec<bounded::Sender<Arc<DataMsg>>> =
-                            peers.values().map(|p| p.tx.clone()).collect();
-                        let send_event_tx = event_tx.clone();
-                        // tracks whether at least one chunk reached at least one
-                        // peer, so we don't report success if every peer dropped
-                        // mid-transfer (the stream itself still completes locally).
-                        let delivered = std::rc::Rc::new(std::cell::Cell::new(false));
-                        let delivered_emit = delivered.clone();
-                        spawn_local(async move {
-                            let res = transfer::stream_files(batch, &paths, |m| {
-                                let m = Arc::new(m);
-                                let targets = targets.clone();
-                                let delivered_emit = delivered_emit.clone();
-                                async move {
-                                    for t in &targets {
-                                        // bounded queue: awaiting `send` applies
-                                        // backpressure onto the file reader so a
-                                        // slow peer can't make us buffer the whole
-                                        // batch in RAM; a closed peer errors
-                                        // immediately and is skipped.
-                                        if t.send(Arc::clone(&m)).await.is_ok() {
-                                            delivered_emit.set(true);
-                                        }
-                                    }
-                                    Ok::<(), std::io::Error>(())
-                                }
-                            })
-                            .await;
-                            match res {
-                                Ok(n) if delivered.get() => {
-                                    log::info!("send-files: streamed {n} file(s)");
-                                    let _ =
-                                        send_event_tx.send(ShareEvent::FilesSent { count: n });
-                                }
-                                Ok(_) => {
-                                    log::warn!("send-files: all peers disconnected mid-transfer");
-                                    let _ = send_event_tx.send(ShareEvent::FilesSendFailed(
-                                        "all peers disconnected during transfer".into(),
-                                    ));
-                                }
-                                Err(e) => {
-                                    log::warn!("send-files failed: {e}");
-                                    let _ = send_event_tx
-                                        .send(ShareEvent::FilesSendFailed(e.to_string()));
-                                }
-                            }
-                        });
+                        spawn_send_batch(batch, paths, targets, event_tx.clone());
                     }
                 }
+                Some(ShareCmd::SendFilesTo(fp, paths)) => match peers.get(&fp) {
+                    Some(peer) => {
+                        let batch = next_batch;
+                        next_batch += 1;
+                        spawn_send_batch(batch, paths, vec![peer.tx.clone()], event_tx.clone());
+                    }
+                    None => {
+                        log::warn!("send-files: peer {fp} is not connected");
+                        let _ = event_tx.send(ShareEvent::FilesSendFailed(format!(
+                            "peer {fp} is not connected"
+                        )));
+                    }
+                },
                 Some(ShareCmd::Shutdown) | None => break,
             },
             established = conn_rx.recv() => match established {
@@ -368,6 +349,57 @@ async fn run(
     if let Some(task) = accept_task.take() {
         task.abort();
     }
+}
+
+/// Spawn a task that streams `paths` as `batch` to the given peer writer
+/// queues, framing each message once and fanning it out (cloning the `Arc`, not
+/// the bytes). Used for both broadcast and directed sends.
+///
+/// Each peer queue is bounded, so awaiting `send` applies backpressure onto the
+/// file reader: a slow peer can't make us buffer the whole batch in RAM, and a
+/// closed peer errors immediately and is skipped. We track whether at least one
+/// chunk reached at least one peer so we don't report success if every peer
+/// dropped mid-transfer (the local stream still completes).
+fn spawn_send_batch(
+    batch: u64,
+    paths: Vec<PathBuf>,
+    targets: Vec<bounded::Sender<Arc<DataMsg>>>,
+    event_tx: Sender<ShareEvent>,
+) {
+    let delivered = std::rc::Rc::new(std::cell::Cell::new(false));
+    let delivered_emit = delivered.clone();
+    spawn_local(async move {
+        let res = transfer::stream_files(batch, &paths, |m| {
+            let m = Arc::new(m);
+            let targets = targets.clone();
+            let delivered_emit = delivered_emit.clone();
+            async move {
+                for t in &targets {
+                    if t.send(Arc::clone(&m)).await.is_ok() {
+                        delivered_emit.set(true);
+                    }
+                }
+                Ok::<(), std::io::Error>(())
+            }
+        })
+        .await;
+        match res {
+            Ok(n) if delivered.get() => {
+                log::info!("send-files: streamed {n} file(s)");
+                let _ = event_tx.send(ShareEvent::FilesSent { count: n });
+            }
+            Ok(_) => {
+                log::warn!("send-files: all peers disconnected mid-transfer");
+                let _ = event_tx.send(ShareEvent::FilesSendFailed(
+                    "all peers disconnected during transfer".into(),
+                ));
+            }
+            Err(e) => {
+                log::warn!("send-files failed: {e}");
+                let _ = event_tx.send(ShareEvent::FilesSendFailed(e.to_string()));
+            }
+        }
+    });
 }
 
 /// Bind a TCP listener on `port` and spawn its accept loop, forwarding accepted
@@ -513,7 +545,10 @@ fn register_connection(
         }
     });
 
-    let _ = event_tx.send(ShareEvent::PeerConnected(fp));
+    let _ = event_tx.send(ShareEvent::PeerConnected {
+        fingerprint: fp,
+        addr,
+    });
 }
 
 /// Remove a peer from the map, clean up its dialed-address bookkeeping, and emit

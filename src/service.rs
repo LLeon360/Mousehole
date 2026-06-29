@@ -19,6 +19,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, RwLock},
 };
 use thiserror::Error;
@@ -70,6 +71,9 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// fingerprint -> remote ip of currently connected data-plane peers, used to
+    /// route a directed file send to the client at that address
+    share_peers: HashMap<String, IpAddr>,
 }
 
 #[derive(Debug)]
@@ -139,6 +143,7 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            share_peers: Default::default(),
         };
         Ok(service)
     }
@@ -235,6 +240,40 @@ impl Service {
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
+            FrontendRequest::SendFilesTo(handle, paths) => self.send_files_to(handle, paths),
+        }
+    }
+
+    /// Route a directed file send to the data-plane peer that matches the given
+    /// client's address. If the client is not currently reachable on the data
+    /// plane the send fails (reported to the frontend) rather than broadcasting
+    /// — a directed send must never leak files to other connected peers.
+    ///
+    /// Resolution is by fingerprint, so the bytes always reach the right
+    /// machine; if two configured clients share one fingerprint (the same peer
+    /// added twice) the match is by arbitrary IP order, but that only affects
+    /// which logical row is credited, not which machine receives the files.
+    fn send_files_to(&mut self, handle: ClientHandle, paths: Vec<PathBuf>) {
+        let mut ips: HashSet<IpAddr> = HashSet::new();
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            ips.insert(addr.ip());
+        }
+        if let Some(client_ips) = self.client_manager.get_ips(handle) {
+            ips.extend(client_ips);
+        }
+        match self
+            .share_peers
+            .iter()
+            .find(|(_, ip)| ips.contains(ip))
+            .map(|(fp, _)| fp.clone())
+        {
+            Some(fp) => self.share.send_files_to(fp, paths),
+            None => {
+                log::warn!("send-files: client {handle} not connected on the data plane");
+                self.notify_frontend(FrontendEvent::FilesSendFailed(
+                    "target client is not connected on the data plane".into(),
+                ));
+            }
         }
     }
 
@@ -291,8 +330,14 @@ impl Service {
 
     fn handle_share_event(&mut self, event: ShareEvent) {
         match event {
-            ShareEvent::PeerConnected(fp) => log::info!("data-plane connected: {fp}"),
-            ShareEvent::PeerDisconnected(fp) => log::info!("data-plane disconnected: {fp}"),
+            ShareEvent::PeerConnected { fingerprint, addr } => {
+                log::info!("data-plane connected: {fingerprint} ({addr})");
+                self.share_peers.insert(fingerprint, addr.ip());
+            }
+            ShareEvent::PeerDisconnected(fp) => {
+                log::info!("data-plane disconnected: {fp}");
+                self.share_peers.remove(&fp);
+            }
             ShareEvent::ClipboardTextReceived => log::debug!("clipboard text synced from peer"),
             ShareEvent::ClipboardImageReceived => log::debug!("clipboard image synced from peer"),
             ShareEvent::FilesReceived(paths) => {

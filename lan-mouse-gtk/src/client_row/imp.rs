@@ -5,7 +5,7 @@ use adw::{ActionRow, ComboRow, prelude::*};
 use glib::{Binding, subclass::InitializingObject};
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
-use gtk::{Button, CompositeTemplate, Entry, Switch, glib};
+use gtk::{Button, CompositeTemplate, DropTarget, Entry, Switch, gdk, glib};
 use lan_mouse_ipc::Position;
 use std::sync::OnceLock;
 
@@ -28,6 +28,10 @@ pub struct ClientRow {
     pub delete_row: TemplateChild<ActionRow>,
     #[template_child]
     pub delete_button: TemplateChild<gtk::Button>,
+    #[template_child]
+    pub send_files_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub send_files_button: TemplateChild<gtk::Button>,
     #[template_child]
     pub dns_loading_indicator: TemplateChild<gtk::Spinner>,
     pub bindings: RefCell<Vec<Binding>>,
@@ -102,6 +106,35 @@ impl ObjectImpl for ClientRow {
             }
         ));
         self.set_state_handler.replace(Some(handler));
+
+        // Drop files anywhere on the row to send them to this client. The
+        // window resolves the row -> client handle and issues a directed
+        // `SendFilesTo`, so a drop targets only this peer.
+        let drop_target = DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        drop_target.connect_drop(clone!(
+            #[weak(rename_to = row)]
+            self,
+            #[upgrade_or]
+            false,
+            move |_, value, _, _| {
+                let Ok(file_list) = value.get::<gdk::FileList>() else {
+                    return false;
+                };
+                let paths: Vec<String> = file_list
+                    .files()
+                    .iter()
+                    .filter_map(|f| f.path())
+                    .filter_map(|p| p.to_str().map(str::to_owned))
+                    .collect();
+                if paths.is_empty() {
+                    return false;
+                }
+                row.obj()
+                    .emit_by_name::<()>("request-send-files-paths", &[&paths]);
+                true
+            }
+        ));
+        self.obj().add_controller(drop_target);
     }
 
     fn signals() -> &'static [glib::subclass::Signal] {
@@ -121,6 +154,10 @@ impl ObjectImpl for ClientRow {
                     .build(),
                 Signal::builder("request-position-change")
                     .param_types([u32::static_type()])
+                    .build(),
+                Signal::builder("request-send-files").build(),
+                Signal::builder("request-send-files-paths")
+                    .param_types([Vec::<String>::static_type()])
                     .build(),
             ]
         })
@@ -143,6 +180,11 @@ impl ClientRow {
     #[template_callback]
     fn handle_client_delete(&self, _button: &Button) {
         self.obj().emit_by_name::<()>("request-delete", &[]);
+    }
+
+    #[template_callback]
+    fn handle_request_send_files(&self, _button: &Button) {
+        self.obj().emit_by_name::<()>("request-send-files", &[]);
     }
 
     fn handle_port_changed(&self, port_entry: &Entry) {

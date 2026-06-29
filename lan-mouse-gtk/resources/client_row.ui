@@ -69,6 +69,24 @@
 				</property>
 			</object>
 		</child>
+		<!-- send files -->
+		<child>
+			<object class="AdwActionRow" id="send_files_row">
+				<property name="title">send files to this client</property>
+				<property name="subtitle">drop files here or use the button</property>
+				<child>
+					<object class="GtkButton" id="send_files_button">
+						<signal name="clicked" handler="handle_request_send_files" swapped="true"/>
+						<property name="icon-name">document-send-symbolic</property>
+						<property name="valign">center</property>
+						<property name="halign">center</property>
+						<property name="name">send-files-button</property>
+						<property name="tooltip-text" translatable="yes">send files…</property>
+						<style><class name="suggested-action"/></style>
+					</object>
+				</child>
+			</object>
+		</child>
 		<!-- delete button -->
 		<child>
 			<object class="AdwActionRow" id="delete_row">

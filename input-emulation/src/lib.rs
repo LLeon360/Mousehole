@@ -32,6 +32,25 @@ mod error;
 
 pub type EmulationHandle = u64;
 
+/// Whether the host OS currently permits input emulation (event injection).
+///
+/// On macOS this re-checks the TCC permissions live (`AXIsProcessTrusted` +
+/// `CGPreflightPostEventAccess`); on other platforms there is no equivalent
+/// runtime gate so it always returns `true`. Used by the Ping/Pong heartbeat
+/// to report emulation availability, so a peer stops streaming input
+/// the moment we can no longer inject it instead of trapping the remote
+/// pointer (which previously required the release-bind to recover).
+pub fn emulation_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::can_post_events()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
     #[cfg(wlroots)]
