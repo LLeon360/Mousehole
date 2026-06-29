@@ -44,14 +44,14 @@ pub enum TransferError {
 }
 
 /// Base directory received files are written into. Honors `XDG_DOWNLOAD_DIR`,
-/// then `~/Downloads`, falling back to the system temp dir, with a `MouseHole`
+/// then `~/Downloads`, falling back to the system temp dir, with a `Mousehole`
 /// subfolder so transfers are grouped and easy to find.
 pub fn received_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DOWNLOAD_DIR")
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|h| h.join("Downloads")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("MouseHole")
+    base.join("Mousehole")
 }
 
 fn home_dir() -> Option<PathBuf> {

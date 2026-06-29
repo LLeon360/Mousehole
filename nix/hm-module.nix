@@ -52,7 +52,7 @@ in {
       };
       Service = {
         Type = "simple";
-        ExecStart = "${cfg.package}/bin/lan-mouse daemon";
+        ExecStart = "${cfg.package}/bin/mousehole daemon";
       };
       Install.WantedBy = [
         (lib.mkIf config.wayland.windowManager.hyprland.systemd.enable "hyprland-session.target")
@@ -64,7 +64,7 @@ in {
       enable = true;
       config = {
         ProgramArguments = [
-          "${cfg.package}/bin/lan-mouse"
+          "${cfg.package}/bin/mousehole"
           "daemon"
         ];
         KeepAlive = true;

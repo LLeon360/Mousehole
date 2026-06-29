@@ -126,7 +126,7 @@ pub fn open_accessibility_settings() {
 /// quitting the current process (e.g. `Application::quit()`) after this.
 pub fn relaunch_bundle() {
     // Resolve the .app bundle path from the current executable: it lives
-    // at <bundle>/Contents/MacOS/lan-mouse, so three parents up is the
+    // at <bundle>/Contents/MacOS/mousehole, so three parents up is the
     // bundle root we hand to `open`.
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -196,7 +196,7 @@ fn open_url(url: &str) {
 }
 
 /// One-shot, at GUI startup: if a permission is missing, fire the system
-/// prompt. This is where the familiar first-launch "Lan Mouse.app would
+/// prompt. This is where the familiar first-launch "Mousehole.app would
 /// like to control this computer" alert comes from. Subsequent clicks on
 /// the Reenable button use URL-scheme navigation instead, so we never
 /// double up alerts on retries.
@@ -243,13 +243,13 @@ fn fire_initial_prompts_inner() {
     // from a parent process that already has Input Monitoring, e.g. Terminal,
     // inherit the grant but the bundle is never listed for the user to
     // toggle persistently).
-    log::info!("ensuring Lan Mouse is listed under Input Monitoring");
+    log::info!("ensuring Mousehole is listed under Input Monitoring");
     unsafe {
         ensure_listed_in_input_monitoring();
     }
     // Same for Post Event: now that Accessibility is present, this call is
     // safe — it won't surface the generic Accessibility prompt.
-    log::info!("ensuring Lan Mouse is listed under Accessibility > Post Event");
+    log::info!("ensuring Mousehole is listed under Accessibility > Post Event");
     unsafe {
         CGRequestPostEventAccess();
     }

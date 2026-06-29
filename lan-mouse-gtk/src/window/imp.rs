@@ -11,7 +11,7 @@ use lan_mouse_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 use crate::authorization_window::AuthorizationWindow;
 
 #[derive(CompositeTemplate, Default)]
-#[template(resource = "/de/feschber/LanMouse/window.ui")]
+#[template(resource = "/dev/leonliu/Mousehole/window.ui")]
 pub struct Window {
     #[template_child]
     pub authorized_placeholder: TemplateChild<ActionRow>,
@@ -57,7 +57,7 @@ pub struct Window {
 #[glib::object_subclass]
 impl ObjectSubclass for Window {
     // `NAME` needs to match `class` attribute of template
-    const NAME: &'static str = "LanMouseWindow";
+    const NAME: &'static str = "MouseholeWindow";
     const ABSTRACT: bool = false;
 
     type Type = super::Window;

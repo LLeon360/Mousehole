@@ -1,4 +1,4 @@
-//! Reliable data-plane side-channel for Lan Mouse / MouseHole.
+//! Reliable data-plane side-channel for Lan Mouse / Mousehole.
 //!
 //! The input plane (mouse/keyboard) is latency-sensitive and uses UDP + DTLS.
 //! Clipboard contents — and, in a later phase, file transfers — instead need

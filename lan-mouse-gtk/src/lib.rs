@@ -82,7 +82,7 @@ fn gtk_main() -> glib::ExitCode {
     gio::resources_register_include!("lan-mouse.gresource").expect("Failed to register resources.");
 
     let app = Application::builder()
-        .application_id("de.feschber.LanMouse")
+        .application_id("dev.leonliu.Mousehole")
         .build();
 
     app.connect_startup(|app| {
@@ -157,7 +157,7 @@ fn configure_macos_bundle_environment() {
 
 fn load_css() {
     let provider = CssProvider::default();
-    provider.load_from_resource("de/feschber/LanMouse/style.css");
+    provider.load_from_resource("dev/leonliu/Mousehole/style.css");
     gtk::style_context_add_provider_for_display(
         &Display::default().expect("Could not connect to a display"),
         &provider,
@@ -168,7 +168,7 @@ fn load_css() {
 fn load_icons() {
     let display = &Display::default().expect("Could not connect to a display.");
     let icon_theme = IconTheme::for_display(display);
-    icon_theme.add_resource_path("/de/feschber/LanMouse/icons");
+    icon_theme.add_resource_path("/dev/leonliu/Mousehole/icons");
 }
 
 // Add application actions

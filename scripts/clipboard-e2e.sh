@@ -2,7 +2,7 @@
 #
 # End-to-end clipboard data-plane test on a single Linux host.
 #
-# Spins up two isolated lan-mouse daemons, each bound to its own X display
+# Spins up two isolated mousehole daemons, each bound to its own X display
 # (and therefore its own X11 clipboard), runtime dir, config dir, certificate
 # and port. The daemons authorize each other's certificate fingerprint and one
 # activates the other, which brings up the reliable TLS data-plane channel.
@@ -25,7 +25,7 @@
 
 set -euo pipefail
 
-BIN="target/debug/lan-mouse"
+BIN="target/debug/mousehole"
 [ -x "$BIN" ] || { echo "build first: cargo build --workspace"; exit 1; }
 for tool in Xvfb xclip openssl python3; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool"; exit 1; }

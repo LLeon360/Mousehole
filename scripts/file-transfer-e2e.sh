@@ -2,7 +2,7 @@
 #
 # End-to-end file-transfer data-plane test on a single Linux host.
 #
-# Spins up two isolated lan-mouse daemons, each with its own X display, runtime
+# Spins up two isolated mousehole daemons, each with its own X display, runtime
 # dir, config dir, certificate, port and receive directory (XDG_DOWNLOAD_DIR).
 # The daemons authorize each other's certificate fingerprint and one activates
 # the other, which brings up the reliable TLS data-plane channel. The script
@@ -25,7 +25,7 @@
 
 set -euo pipefail
 
-BIN="target/debug/lan-mouse"
+BIN="target/debug/mousehole"
 [ -x "$BIN" ] || { echo "build first: cargo build --workspace"; exit 1; }
 for tool in Xvfb openssl sha256sum; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool"; exit 1; }
@@ -83,8 +83,8 @@ sleep 3
 
 fail() { echo "FAIL: $1"; exit 1; }
 
-# locate a received file by name under a receive dir's MouseHole tree
-recv_path() { find "$1/MouseHole" -type f -name "$2" 2>/dev/null | head -n1; }
+# locate a received file by name under a receive dir's Mousehole tree
+recv_path() { find "$1/Mousehole" -type f -name "$2" 2>/dev/null | head -n1; }
 
 # wait up to ~10s for a named file to appear under a receive dir
 wait_for() { # $1 recvdir $2 name
@@ -134,7 +134,7 @@ while IFS= read -r f; do
   if [ -f "$SRC/$base" ] && ! same "$SRC/$base" "$f"; then
     echo "   mismatch: $f"; bad=1
   fi
-done < <(find "$RECV_B/MouseHole" -type f 2>/dev/null)
+done < <(find "$RECV_B/Mousehole" -type f 2>/dev/null)
 [ "$bad" -eq 0 ] && echo "PASS" || fail "a received file did not match its source"
 
 echo
