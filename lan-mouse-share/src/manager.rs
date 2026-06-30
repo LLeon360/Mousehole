@@ -21,7 +21,8 @@ use tokio::task::{JoinHandle, spawn_local};
 use crate::channel as transport;
 use crate::channel::Connection;
 use crate::clipboard::{Clipboard, Image};
-use crate::protocol::{self, DataMsg};
+use crate::protocol::{self, DataMsg, ShelfContent};
+use crate::shelf::{self, Shelf};
 use crate::transfer::{self, IncomingBatch};
 
 /// how often the local clipboard is polled for changes
@@ -53,6 +54,20 @@ pub enum ShareEvent {
     FilesSent { count: usize },
     /// an outbound batch failed to stream (e.g. a file became unreadable)
     FilesSendFailed(String),
+    /// the clipboard shelf changed (item pushed/removed/pinned, locally or from
+    /// a peer). Carries a snapshot of the current entries, newest first.
+    ShelfChanged(Vec<ShelfItemInfo>),
+}
+
+/// Frontend-facing description of one shelf entry (never the raw image bytes).
+#[derive(Debug, Clone)]
+pub struct ShelfItemInfo {
+    pub id: u64,
+    /// `"text"` or `"image"`
+    pub kind: String,
+    /// short one-line preview
+    pub preview: String,
+    pub pinned: bool,
 }
 
 enum ShareCmd {
@@ -64,6 +79,16 @@ enum ShareCmd {
     SendFiles(Vec<PathBuf>),
     /// stream the given files only to the peer with this fingerprint
     SendFilesTo(String, Vec<PathBuf>),
+    /// push the current local clipboard contents onto the shelf and broadcast
+    PushClipboardToShelf,
+    /// place the shelf entry with this id onto the local clipboard
+    ApplyShelfItem(u64),
+    /// remove the shelf entry with this id
+    RemoveShelfItem(u64),
+    /// pin/unpin the shelf entry with this id (protect from eviction)
+    PinShelfItem(u64, bool),
+    /// clear all non-pinned shelf entries
+    ClearShelf,
     /// shut the data plane down
     Shutdown,
 }
@@ -74,17 +99,29 @@ enum Established {
     DialFailed(SocketAddr),
 }
 
-/// Bound on a peer's outbound writer queue. Caps how much encoded data may sit
-/// buffered for one (possibly slow) peer: a streaming file send `await`s a full
-/// queue (backpressure onto the file reader) instead of buffering the whole
-/// batch in memory, and clipboard broadcasts drop rather than block the loop.
+/// Bound on a peer's outbound *bulk* writer queue (file chunks). Caps how much
+/// encoded data may sit buffered for one (possibly slow) peer: a streaming file
+/// send `await`s a full queue (backpressure onto the file reader) instead of
+/// buffering the whole batch in memory.
 /// 32 × 64 KiB chunks ≈ 2 MiB worst-case per peer.
 const PEER_QUEUE_BOUND: usize = 32;
+/// Bound on a peer's outbound *control* writer queue (clipboard). Kept small and
+/// separate from the bulk file queue so latency-sensitive clipboard updates never
+/// queue behind a multi-megabyte file transfer (head-of-line blocking). Clipboard
+/// is latest-wins, so a tiny depth is plenty; broadcasts drop rather than block.
+const CONTROL_QUEUE_BOUND: usize = 8;
 
 struct Peer {
-    // shared payloads (e.g. large clipboard images) are wrapped in `Arc` so a
+    // Two priority classes share the peer's single TLS stream via separate
+    // bounded queues, drained by one writer that prefers `control_tx`. This keeps
+    // a clipboard update from waiting behind a large file transfer's chunks: it
+    // overtakes at the next frame boundary instead of behind the whole batch.
+    // Shared payloads (e.g. large clipboard images) are wrapped in `Arc` so a
     // broadcast to N peers clones the pointer, not the bytes.
-    tx: bounded::Sender<Arc<DataMsg>>,
+    /// high-priority queue: clipboard / control messages
+    control_tx: bounded::Sender<Arc<DataMsg>>,
+    /// bulk queue: file-transfer messages (offer/chunk/end), backpressured
+    bulk_tx: bounded::Sender<Arc<DataMsg>>,
     /// whether this connection was dialed by us (vs. accepted)
     dialed: bool,
     /// monotonic id distinguishing this connection from an earlier, superseded
@@ -168,6 +205,32 @@ impl ShareManager {
         let _ = self.cmd_tx.send(ShareCmd::ChangePort(port));
     }
 
+    /// Push the current local clipboard contents onto the shelf and broadcast
+    /// the item to connected peers. The user-driven counterpart to live sync.
+    pub fn push_clipboard_to_shelf(&self) {
+        let _ = self.cmd_tx.send(ShareCmd::PushClipboardToShelf);
+    }
+
+    /// Place the shelf entry with `id` onto the local clipboard.
+    pub fn apply_shelf_item(&self, id: u64) {
+        let _ = self.cmd_tx.send(ShareCmd::ApplyShelfItem(id));
+    }
+
+    /// Remove the shelf entry with `id`.
+    pub fn remove_shelf_item(&self, id: u64) {
+        let _ = self.cmd_tx.send(ShareCmd::RemoveShelfItem(id));
+    }
+
+    /// Pin/unpin the shelf entry with `id` (pinned items survive eviction).
+    pub fn pin_shelf_item(&self, id: u64, pinned: bool) {
+        let _ = self.cmd_tx.send(ShareCmd::PinShelfItem(id, pinned));
+    }
+
+    /// Remove all non-pinned shelf entries.
+    pub fn clear_shelf(&self) {
+        let _ = self.cmd_tx.send(ShareCmd::ClearShelf);
+    }
+
     /// Await the next data-plane event (pends forever when idle/disabled).
     pub async fn event(&mut self) -> ShareEvent {
         match self.event_rx.recv().await {
@@ -208,6 +271,8 @@ async fn run(
     // per-representation hashes of the last clipboard content sent or received,
     // to avoid echoing
     let mut clip = ClipHashes::default();
+    // the explicit-push clipboard shelf (see `crate::shelf`)
+    let mut shelf = Shelf::default();
     // monotonic source of per-connection ids
     let mut next_id: u64 = 0;
     // in-progress inbound file transfers, keyed by (peer fingerprint, batch id)
@@ -241,10 +306,11 @@ async fn run(
                         spawn_accept(new_port, server_config.clone(), conn_tx.clone()).await;
                 }
                 Some(ShareCmd::SendFiles(paths)) => {
-                    // snapshot every connected peer's writer queue; the stream
-                    // task pushes each framed message to all of them
+                    // snapshot every connected peer's bulk queue; the stream task
+                    // pushes each framed message to all of them. Files use the
+                    // bulk queue so they don't starve clipboard updates.
                     let targets: Vec<bounded::Sender<Arc<DataMsg>>> =
-                        peers.values().map(|p| p.tx.clone()).collect();
+                        peers.values().map(|p| p.bulk_tx.clone()).collect();
                     if targets.is_empty() {
                         // surface this to the frontend; otherwise a send with no
                         // paired machine looks like a silent no-op (no toast).
@@ -262,7 +328,7 @@ async fn run(
                     Some(peer) => {
                         let batch = next_batch;
                         next_batch += 1;
-                        spawn_send_batch(batch, paths, vec![peer.tx.clone()], event_tx.clone());
+                        spawn_send_batch(batch, paths, vec![peer.bulk_tx.clone()], event_tx.clone());
                     }
                     None => {
                         log::warn!("send-files: peer {fp} is not connected");
@@ -271,6 +337,38 @@ async fn run(
                         )));
                     }
                 },
+                Some(ShareCmd::PushClipboardToShelf) => {
+                    push_clipboard_to_shelf(
+                        &clipboard,
+                        &mut shelf,
+                        &mut peers,
+                        &mut connecting,
+                        &mut connected,
+                        &client_config,
+                        &conn_tx,
+                        &mut clip,
+                        &event_tx,
+                    )
+                    .await
+                }
+                Some(ShareCmd::ApplyShelfItem(id)) => {
+                    apply_shelf_item(&clipboard, &shelf, &mut clip, id).await
+                }
+                Some(ShareCmd::RemoveShelfItem(id)) => {
+                    if shelf.remove(id) {
+                        emit_shelf_changed(&shelf, &event_tx);
+                    }
+                }
+                Some(ShareCmd::PinShelfItem(id, pinned)) => {
+                    if shelf.set_pinned(id, pinned) {
+                        emit_shelf_changed(&shelf, &event_tx);
+                    }
+                }
+                Some(ShareCmd::ClearShelf) => {
+                    if shelf.clear() {
+                        emit_shelf_changed(&shelf, &event_tx);
+                    }
+                }
                 Some(ShareCmd::Shutdown) | None => break,
             },
             established = conn_rx.recv() => match established {
@@ -319,6 +417,19 @@ async fn run(
                         Some(msg) => match msg {
                             DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } => {
                                 apply_inbound(msg, &clipboard, &mut clip, &event_tx).await
+                            }
+                            DataMsg::ShelfItem(content) => {
+                                // validate at ingestion so a malformed peer image
+                                // never even reaches the shelf (let alone the
+                                // clipboard backend on a later apply).
+                                if content.valid_dims() {
+                                    shelf.push(&content);
+                                    emit_shelf_changed(&shelf, &event_tx);
+                                } else {
+                                    log::warn!(
+                                        "dropping shelf item with mismatched image dimensions"
+                                    );
+                                }
                             }
                             file_msg => {
                                 handle_file_msg(
@@ -488,7 +599,7 @@ fn register_connection(
             return;
         }
         // new connection is canonical and the existing one is not: replace it.
-        // The replaced connection's writer stops when its `tx` is dropped below;
+        // The replaced connection's writer stops when its queues are dropped below;
         // its reader keeps running until its socket closes, but its disconnect
         // signal is tagged with the old id and therefore ignored.
         log::debug!("replacing data-plane connection to {fp} with canonical one");
@@ -501,21 +612,33 @@ fn register_connection(
         connected.insert(addr);
     }
 
-    let (ptx, mut prx) = bounded::channel::<Arc<DataMsg>>(PEER_QUEUE_BOUND);
+    let (control_tx, mut control_rx) = bounded::channel::<Arc<DataMsg>>(CONTROL_QUEUE_BOUND);
+    let (bulk_tx, mut bulk_rx) = bounded::channel::<Arc<DataMsg>>(PEER_QUEUE_BOUND);
     peers.insert(
         fp.clone(),
         Peer {
-            tx: ptx,
+            control_tx,
+            bulk_tx,
             dialed,
             id,
             addr: dialed.then_some(addr),
         },
     );
 
-    // writer task: drains the per-peer queue onto the wire
+    // writer task: drains both per-peer queues onto the single wire, preferring
+    // the control queue (clipboard) so it overtakes queued file chunks at the
+    // next frame boundary. `biased` makes the preference deterministic; a closed
+    // queue disables its branch, and the writer stops once both are closed (all
+    // `Peer` senders dropped) or a write fails.
     let mut write = conn.write;
     spawn_local(async move {
-        while let Some(msg) = prx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                Some(m) = control_rx.recv() => m,
+                Some(m) = bulk_rx.recv() => m,
+                else => break,
+            };
             if let Err(e) = protocol::write_frame(&mut write, &msg).await {
                 log::debug!("data-plane write error: {e}");
                 break;
@@ -639,8 +762,11 @@ async fn apply_inbound(
                 let _ = event_tx.send(ShareEvent::ClipboardImageReceived);
             }
         }
-        // file messages are routed to `handle_file_msg`, never here
-        DataMsg::FileOffer { .. } | DataMsg::FileChunk { .. } | DataMsg::FileEnd { .. } => {}
+        // file and shelf messages are routed elsewhere, never here
+        DataMsg::ShelfItem(_)
+        | DataMsg::FileOffer { .. }
+        | DataMsg::FileChunk { .. }
+        | DataMsg::FileEnd { .. } => {}
     }
 }
 
@@ -711,8 +837,140 @@ async fn handle_file_msg(
                 }
             }
         }
-        // clipboard messages are handled by `apply_inbound`
-        DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } => {}
+        // clipboard and shelf messages are handled elsewhere
+        DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } | DataMsg::ShelfItem(_) => {}
+    }
+}
+
+/// Send a snapshot of the current shelf to the service for the frontend.
+fn emit_shelf_changed(shelf: &Shelf, event_tx: &Sender<ShareEvent>) {
+    let items = shelf
+        .entries()
+        .map(|e| ShelfItemInfo {
+            id: e.id,
+            kind: e.kind().to_string(),
+            preview: e.preview(),
+            pinned: e.pinned,
+        })
+        .collect();
+    let _ = event_tx.send(ShareEvent::ShelfChanged(items));
+}
+
+/// Read the current local clipboard, push it onto the shelf, and broadcast the
+/// item to connected peers. Text takes precedence over an image when both are
+/// present (mirrors the live-sync precedence).
+#[allow(clippy::too_many_arguments)]
+async fn push_clipboard_to_shelf(
+    clipboard: &Option<Clipboard>,
+    shelf: &mut Shelf,
+    peers: &mut HashMap<String, Peer>,
+    connecting: &mut HashSet<SocketAddr>,
+    connected: &mut HashSet<SocketAddr>,
+    client_config: &Arc<ClientConfig>,
+    conn_tx: &Sender<Established>,
+    clip: &mut ClipHashes,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let Some(cb) = clipboard else {
+        log::warn!("cannot push to shelf: clipboard unavailable");
+        return;
+    };
+    let content = if let Some(text) = cb.get_text().await.filter(|t| !t.is_empty()) {
+        ShelfContent::Text(text)
+    } else if let Some(img) = cb.get_image().await {
+        shelf::image_content(img)
+    } else {
+        log::info!("shelf push: clipboard is empty");
+        return;
+    };
+    // keep the validate-on-send/validate-on-receive symmetry: never shelve or
+    // broadcast a malformed image, even from a buggy local clipboard backend.
+    if !content.valid_dims() {
+        log::warn!("shelf push: clipboard image has mismatched dimensions; skipping");
+        return;
+    }
+    // adopt the just-read clipboard content as already-seen so the next poll
+    // tick doesn't *also* re-broadcast it as a live clipboard change (which
+    // would send the same payload twice — notable for large images).
+    match &content {
+        ShelfContent::Text(text) => {
+            clip.text = Some(hash_text(text));
+            clip.image = cb
+                .get_image()
+                .await
+                .map(|img| hash_image(img.width, img.height, &img.rgba));
+        }
+        ShelfContent::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            clip.image = Some(hash_image(*width, *height, rgba));
+        }
+    }
+    shelf.push(&content);
+    emit_shelf_changed(shelf, event_tx);
+    // propagate to peers; best-effort like a clipboard broadcast (a peer mid
+    // large transfer may miss it — re-pushing re-delivers).
+    broadcast(
+        peers,
+        connecting,
+        connected,
+        client_config,
+        conn_tx,
+        DataMsg::ShelfItem(content),
+        event_tx,
+    );
+}
+
+/// Place the shelf entry with `id` onto the local clipboard. The clipboard
+/// echo-hashes are updated so the poll loop doesn't re-broadcast it as a fresh
+/// live-clipboard change.
+async fn apply_shelf_item(
+    clipboard: &Option<Clipboard>,
+    shelf: &Shelf,
+    clip: &mut ClipHashes,
+    id: u64,
+) {
+    let Some(cb) = clipboard else {
+        log::warn!("cannot apply shelf item: clipboard unavailable");
+        return;
+    };
+    let Some(content) = shelf.get(id) else {
+        log::warn!("shelf apply: no entry with id {id}");
+        return;
+    };
+    match content {
+        ShelfContent::Text(text) => {
+            clip.text = Some(hash_text(text));
+            cb.set_text(text.clone());
+            // adopt the image currently on the clipboard as already-seen so
+            // applying text doesn't make the next poll re-broadcast a surviving
+            // local image (mirrors apply_inbound / poll_clipboard).
+            clip.image = cb
+                .get_image()
+                .await
+                .map(|img| hash_image(img.width, img.height, &img.rgba));
+        }
+        ShelfContent::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            // defense in depth: entries are validated at ingestion, but never
+            // hand an image with a mismatched buffer to the clipboard backend
+            // (it may panic / read out of bounds).
+            if !content.valid_dims() {
+                log::warn!("shelf apply: dropping image with mismatched dimensions");
+                return;
+            }
+            clip.image = Some(hash_image(*width, *height, rgba));
+            cb.set_image(Image {
+                width: *width,
+                height: *height,
+                rgba: rgba.clone(),
+            });
+        }
     }
 }
 
@@ -793,15 +1051,17 @@ fn broadcast(
     let mut dead = Vec::new();
     for (fp, peer) in peers.iter() {
         // non-blocking on purpose: broadcast runs on the service loop, so we must
-        // not `await` here. A closed queue means the writer/socket is gone (dead).
-        // A *full* queue means this peer is mid-transfer and behind; drop this
-        // clipboard update for it rather than stalling the loop (latest-wins, and
-        // the value re-syncs on the next change).
-        match peer.tx.try_send(Arc::clone(&msg)) {
+        // not `await` here. Clipboard goes on the dedicated control queue (never
+        // shared with file chunks), so a *full* queue here means clipboard
+        // updates are arriving faster than they drain; drop this one rather than
+        // stalling the loop (latest-wins, the value re-syncs on the next change).
+        // A *closed* queue means the writer (and so both queues, they share one
+        // writer task) is gone — the socket is dead.
+        match peer.control_tx.try_send(Arc::clone(&msg)) {
             Ok(()) => {}
             Err(bounded::error::TrySendError::Closed(_)) => dead.push(fp.clone()),
             Err(bounded::error::TrySendError::Full(_)) => {
-                log::debug!("peer {fp} writer queue full; dropping clipboard broadcast")
+                log::debug!("peer {fp} control queue full; dropping clipboard broadcast")
             }
         }
     }

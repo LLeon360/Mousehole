@@ -15,8 +15,10 @@ pub mod clipboard;
 pub mod clipboard_files;
 pub mod manager;
 pub mod protocol;
+pub mod shelf;
 pub mod transfer;
 
 pub use clipboard::Image;
 pub use manager::{ShareEvent, ShareManager};
-pub use protocol::DataMsg;
+pub use protocol::{DataMsg, ShelfContent};
+pub use shelf::{Shelf, ShelfEntry};

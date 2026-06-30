@@ -45,6 +45,8 @@ pub struct Window {
     pub input_capture_button: TemplateChild<Button>,
     #[template_child]
     pub authorized_list: TemplateChild<ListBox>,
+    #[template_child]
+    pub shelf_list: TemplateChild<ListBox>,
     pub clients: RefCell<Option<gio::ListStore>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
     pub frontend_request_writer: RefCell<Option<FrontendRequestWriter>>,
@@ -174,6 +176,16 @@ impl Window {
     #[template_callback]
     fn handle_add_cert_fingerprint(&self, _button: &Button) {
         self.obj().open_fingerprint_dialog(None);
+    }
+
+    #[template_callback]
+    fn handle_shelf_push(&self, _button: &Button) {
+        self.obj().request_shelf_push();
+    }
+
+    #[template_callback]
+    fn handle_shelf_clear(&self, _button: &Button) {
+        self.obj().request_shelf_clear();
     }
 
     pub fn set_port(&self, port: u16) {

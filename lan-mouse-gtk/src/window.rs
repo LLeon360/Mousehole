@@ -13,7 +13,7 @@ use gtk::{
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position,
+    Position, ShelfItem,
 };
 
 use crate::{
@@ -446,6 +446,87 @@ impl Window {
 
     fn request_client_create(&self) {
         self.request(FrontendRequest::Create);
+    }
+
+    fn request_shelf_push(&self) {
+        self.request(FrontendRequest::ShelfPush);
+    }
+
+    fn request_shelf_clear(&self) {
+        self.request(FrontendRequest::ShelfClear);
+    }
+
+    /// Rebuild the clipboard-shelf list from the latest snapshot (newest first).
+    /// Each row shows the preview + kind and offers apply / pin / remove; an
+    /// empty shelf shows a single hint row.
+    pub(super) fn update_shelf(&self, items: Vec<ShelfItem>) {
+        let list = self.imp().shelf_list.get();
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+        if items.is_empty() {
+            let row = adw::ActionRow::builder()
+                .title("Shelf is empty")
+                .subtitle("push the current clipboard with the Push button")
+                .build();
+            list.append(&row);
+            return;
+        }
+        for item in items {
+            let row = adw::ActionRow::builder()
+                // the preview is plain text; escape it so it isn't parsed as
+                // Pango markup by the row title.
+                .title(glib::markup_escape_text(&item.preview))
+                .subtitle(&item.kind)
+                .build();
+
+            let pin = gtk::Button::builder()
+                .icon_name(if item.pinned {
+                    "starred-symbolic"
+                } else {
+                    "non-starred-symbolic"
+                })
+                .tooltip_text(if item.pinned { "Unpin" } else { "Pin" })
+                .valign(gtk::Align::Center)
+                .build();
+            pin.add_css_class("flat");
+            let pinned = item.pinned;
+            let id = item.id;
+            pin.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| window.request(FrontendRequest::ShelfPin(id, !pinned))
+            ));
+
+            let apply = gtk::Button::builder()
+                .icon_name("edit-paste-symbolic")
+                .tooltip_text("Copy to clipboard")
+                .valign(gtk::Align::Center)
+                .build();
+            apply.add_css_class("flat");
+            apply.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| window.request(FrontendRequest::ShelfApply(id))
+            ));
+
+            let remove = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Remove from shelf")
+                .valign(gtk::Align::Center)
+                .build();
+            remove.add_css_class("flat");
+            remove.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                move |_| window.request(FrontendRequest::ShelfRemove(id))
+            ));
+
+            row.add_suffix(&pin);
+            row.add_suffix(&apply);
+            row.add_suffix(&remove);
+            list.append(&row);
+        }
     }
 
     fn open_fingerprint_dialog(&self, fp: Option<String>) {

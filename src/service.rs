@@ -11,7 +11,7 @@ use crate::{
 use futures::StreamExt;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, Status,
+    IpcListenerCreationError, Position, ShelfItem, Status,
 };
 use lan_mouse_share::{ShareEvent, ShareManager};
 use log;
@@ -74,6 +74,9 @@ pub struct Service {
     /// fingerprint -> remote ip of currently connected data-plane peers, used to
     /// route a directed file send to the client at that address
     share_peers: HashMap<String, IpAddr>,
+    /// latest clipboard-shelf snapshot, cached so a (re)connecting frontend can
+    /// be synced its current state in `sync_frontend`
+    shelf: Vec<ShelfItem>,
 }
 
 #[derive(Debug)]
@@ -144,6 +147,7 @@ impl Service {
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             share_peers: Default::default(),
+            shelf: Default::default(),
         };
         Ok(service)
     }
@@ -241,6 +245,11 @@ impl Service {
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
             FrontendRequest::SendFilesTo(handle, paths) => self.send_files_to(handle, paths),
+            FrontendRequest::ShelfPush => self.share.push_clipboard_to_shelf(),
+            FrontendRequest::ShelfApply(id) => self.share.apply_shelf_item(id),
+            FrontendRequest::ShelfRemove(id) => self.share.remove_shelf_item(id),
+            FrontendRequest::ShelfPin(id, pinned) => self.share.pin_shelf_item(id, pinned),
+            FrontendRequest::ShelfClear => self.share.clear_shelf(),
         }
     }
 
@@ -351,6 +360,18 @@ impl Service {
             ShareEvent::FilesSendFailed(reason) => {
                 log::warn!("send-files failed: {reason}");
                 self.notify_frontend(FrontendEvent::FilesSendFailed(reason));
+            }
+            ShareEvent::ShelfChanged(items) => {
+                self.shelf = items
+                    .into_iter()
+                    .map(|i| ShelfItem {
+                        id: i.id,
+                        kind: i.kind,
+                        preview: i.preview,
+                        pinned: i.pinned,
+                    })
+                    .collect();
+                self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
             }
         }
     }
@@ -500,6 +521,7 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;

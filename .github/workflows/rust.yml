@@ -2,9 +2,9 @@ name: Rust
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "develop" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "develop" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,7 +30,10 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - windows-latest
+          # pinned to 2022: the `windows-latest` image moved to Server 2025 +
+          # VS2026, which gvsbuild can't yet detect ("Unable to find applicable
+          # Visual Studio"). 2022 ships VS2022, which gvsbuild builds GTK with.
+          - windows-2022
           - macos-latest
           - macos-15-intel
         job:
@@ -58,8 +61,11 @@ jobs:
         id: cache
         with:
           path: c:/gtk-build/gtk/x64/release/**
-          key: gtk-windows-build
-          restore-keys: gtk-windows-build
+          # keyed on the runner image: a GTK build is ABI-tied to its toolchain
+          # (VS version), so a different runner must not restore a stale build.
+          # exact-match only (no restore-keys): a prefix fallback would risk
+          # restoring another image's ABI-incompatible build.
+          key: gtk-windows-build-${{ matrix.os }}
       - name: Install Windows Dependencies - update PATH
         if: runner.os == 'Windows'
         run: |

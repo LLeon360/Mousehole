@@ -84,6 +84,27 @@ enum CliSubcommand {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// manage the shared clipboard shelf
+    #[command(subcommand)]
+    Shelf(ShelfCommand),
+}
+
+#[derive(Clone, Subcommand, Debug, PartialEq, Eq)]
+enum ShelfCommand {
+    /// push the current clipboard contents onto the shelf (and to peers)
+    Push,
+    /// list the current shelf entries
+    List,
+    /// place a shelf entry onto the local clipboard
+    Apply { id: u64 },
+    /// remove a shelf entry
+    Remove { id: u64 },
+    /// pin a shelf entry so it survives capacity eviction
+    Pin { id: u64 },
+    /// unpin a shelf entry
+    Unpin { id: u64 },
+    /// remove all non-pinned shelf entries
+    Clear,
 }
 
 pub async fn run(args: CliArgs) -> Result<(), CliError> {
@@ -190,6 +211,30 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 .collect::<Result<Vec<_>, _>>()?;
             tx.request(FrontendRequest::SendFiles(paths)).await?
         }
+        CliSubcommand::Shelf(sub) => match sub {
+            ShelfCommand::Push => tx.request(FrontendRequest::ShelfPush).await?,
+            ShelfCommand::Apply { id } => tx.request(FrontendRequest::ShelfApply(id)).await?,
+            ShelfCommand::Remove { id } => tx.request(FrontendRequest::ShelfRemove(id)).await?,
+            ShelfCommand::Pin { id } => tx.request(FrontendRequest::ShelfPin(id, true)).await?,
+            ShelfCommand::Unpin { id } => tx.request(FrontendRequest::ShelfPin(id, false)).await?,
+            ShelfCommand::Clear => tx.request(FrontendRequest::ShelfClear).await?,
+            ShelfCommand::List => {
+                // the daemon emits the current shelf as part of its on-connect
+                // welcome sync, so just read until that snapshot arrives.
+                while let Some(e) = rx.next().await {
+                    if let FrontendEvent::ShelfUpdated(items) = e? {
+                        if items.is_empty() {
+                            println!("shelf is empty");
+                        }
+                        for item in items {
+                            let pin = if item.pinned { " [pinned]" } else { "" };
+                            println!("id {}: ({}){pin} {}", item.id, item.kind, item.preview);
+                        }
+                        break;
+                    }
+                }
+            }
+        },
     }
     Ok(())
 }

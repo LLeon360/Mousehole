@@ -311,6 +311,7 @@ fn build_ui(app: &Application) {
                     FrontendEvent::FilesSendFailed(reason) => {
                         window.show_toast(format!("send failed: {reason}").as_str());
                     }
+                    FrontendEvent::ShelfUpdated(items) => window.update_shelf(items),
                 }
             }
         }

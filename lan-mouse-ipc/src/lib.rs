@@ -227,6 +227,22 @@ pub enum FrontendEvent {
     FilesSent { count: usize },
     /// an outbound batch failed to stream
     FilesSendFailed(String),
+    /// the clipboard shelf changed; carries the current entries, newest first
+    ShelfUpdated(Vec<ShelfItem>),
+}
+
+/// Frontend-facing description of one clipboard-shelf entry. The raw image
+/// bytes are never sent to frontends — only a short preview and a kind tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShelfItem {
+    /// stable, daemon-local id used to address the entry (apply/remove/pin)
+    pub id: u64,
+    /// `"text"` or `"image"`
+    pub kind: String,
+    /// short, one-line preview for display
+    pub preview: String,
+    /// whether the entry is pinned (protected from capacity eviction)
+    pub pinned: bool,
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -269,6 +285,16 @@ pub enum FrontendRequest {
     SendFiles(Vec<PathBuf>),
     /// send the given files only to the given client over the data plane
     SendFilesTo(ClientHandle, Vec<PathBuf>),
+    /// push the current local clipboard contents onto the shared shelf
+    ShelfPush,
+    /// place the shelf entry with this id onto the local clipboard
+    ShelfApply(u64),
+    /// remove the shelf entry with this id
+    ShelfRemove(u64),
+    /// pin/unpin the shelf entry with this id (protect from eviction)
+    ShelfPin(u64, bool),
+    /// clear all non-pinned shelf entries
+    ShelfClear,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -312,4 +338,67 @@ pub fn default_socket_path() -> Result<PathBuf, SocketPathError> {
         .join("Library")
         .join("Caches")
         .join(LAN_MOUSE_SOCKET_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The IPC channel is newline-delimited JSON (serde, externally tagged by
+    /// variant *name* — see `connect.rs`/`listen.rs`). Unlike the bincode data
+    /// plane, reordering variants is therefore harmless, but *renaming* one (or
+    /// changing its shape) silently breaks a skewed-version CLI/daemon. Pin the
+    /// on-the-wire JSON of the shelf requests so an accidental rename or arity
+    /// change fails loudly here.
+    #[test]
+    fn shelf_frontend_request_json_shape_is_stable() {
+        let cases = [
+            (FrontendRequest::ShelfPush, r#""ShelfPush""#),
+            (FrontendRequest::ShelfApply(7), r#"{"ShelfApply":7}"#),
+            (FrontendRequest::ShelfRemove(7), r#"{"ShelfRemove":7}"#),
+            (
+                FrontendRequest::ShelfPin(7, true),
+                r#"{"ShelfPin":[7,true]}"#,
+            ),
+            (FrontendRequest::ShelfClear, r#""ShelfClear""#),
+        ];
+        for (req, json) in cases {
+            assert_eq!(
+                serde_json::to_string(&req).unwrap(),
+                json,
+                "encoding of {req:?}"
+            );
+            let back: FrontendRequest = serde_json::from_str(json).unwrap();
+            assert_eq!(back, req, "round-trip of {json}");
+        }
+    }
+
+    #[test]
+    fn shelf_updated_event_round_trips() {
+        let ev = FrontendEvent::ShelfUpdated(vec![ShelfItem {
+            id: 3,
+            kind: "text".into(),
+            preview: "hello".into(),
+            pinned: true,
+        }]);
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(
+            json.starts_with(r#"{"ShelfUpdated":"#),
+            "tagged by variant name: {json}"
+        );
+        match serde_json::from_str::<FrontendEvent>(&json).unwrap() {
+            FrontendEvent::ShelfUpdated(items) => {
+                assert_eq!(
+                    items,
+                    vec![ShelfItem {
+                        id: 3,
+                        kind: "text".into(),
+                        preview: "hello".into(),
+                        pinned: true,
+                    }]
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
 }
