@@ -32,6 +32,24 @@ const RETRY_DELAY: Duration = Duration::from_secs(3);
 /// number of dial attempts before giving up (peer may simply be offline)
 const DIAL_ATTEMPTS: usize = 5;
 
+/// Whether local clipboard changes are broadcast to peers automatically.
+///
+/// In [`ClipboardSyncMode::Manual`] the local clipboard is still polled (so the
+/// last-seen hashes stay current and switching back to `Auto` doesn't re-send
+/// unchanged content), but changes are *not* transmitted until the user issues
+/// an explicit [`ShareManager::sync_clipboard_now`]. Inbound clipboard from
+/// peers is always applied regardless of this mode — it only gates *outbound*
+/// sync. This is a privacy control: auto-sync silently leaks whatever you copy
+/// (passwords, tokens) to every peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardSyncMode {
+    /// broadcast every local clipboard change to peers (default)
+    #[default]
+    Auto,
+    /// only broadcast on an explicit user action
+    Manual,
+}
+
 /// Events surfaced to the service for logging / frontend notification.
 #[derive(Debug, Clone)]
 pub enum ShareEvent {
@@ -79,6 +97,10 @@ enum ShareCmd {
     SendFiles(Vec<PathBuf>),
     /// stream the given files only to the peer with this fingerprint
     SendFilesTo(String, Vec<PathBuf>),
+    /// switch automatic vs on-demand outbound clipboard sync
+    SetClipboardSyncMode(ClipboardSyncMode),
+    /// broadcast the current clipboard contents now (on-demand trigger)
+    SyncClipboardNow,
     /// push the current local clipboard contents onto the shelf and broadcast
     PushClipboardToShelf,
     /// place the shelf entry with this id onto the local clipboard
@@ -152,6 +174,7 @@ impl ShareManager {
         fingerprint: String,
         server_config: Arc<ServerConfig>,
         client_config: Arc<ClientConfig>,
+        clipboard_sync_mode: ClipboardSyncMode,
     ) -> Self {
         let (event_tx, event_rx) = channel::<ShareEvent>();
         let (cmd_tx, cmd_rx) = channel::<ShareCmd>();
@@ -170,6 +193,7 @@ impl ShareManager {
             server_config,
             client_config,
             clipboard,
+            clipboard_sync_mode,
             cmd_rx,
             event_tx.clone(),
         ));
@@ -203,6 +227,17 @@ impl ShareManager {
     /// same port number as the input plane after a port change.
     pub fn change_port(&self, port: u16) {
         let _ = self.cmd_tx.send(ShareCmd::ChangePort(port));
+    }
+
+    /// Switch between automatic and on-demand outbound clipboard sync.
+    pub fn set_clipboard_sync_mode(&self, mode: ClipboardSyncMode) {
+        let _ = self.cmd_tx.send(ShareCmd::SetClipboardSyncMode(mode));
+    }
+
+    /// Broadcast the clipboard's current contents to all peers right now,
+    /// regardless of the sync mode (the on-demand trigger).
+    pub fn sync_clipboard_now(&self) {
+        let _ = self.cmd_tx.send(ShareCmd::SyncClipboardNow);
     }
 
     /// Push the current local clipboard contents onto the shelf and broadcast
@@ -245,12 +280,14 @@ impl ShareManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     port: u16,
     our_fingerprint: String,
     server_config: Arc<ServerConfig>,
     client_config: Arc<ClientConfig>,
     clipboard: Option<Clipboard>,
+    clipboard_sync_mode: ClipboardSyncMode,
     mut cmd_rx: Receiver<ShareCmd>,
     event_tx: Sender<ShareEvent>,
 ) {
@@ -271,6 +308,8 @@ async fn run(
     // per-representation hashes of the last clipboard content sent or received,
     // to avoid echoing
     let mut clip = ClipHashes::default();
+    // whether local clipboard changes are auto-broadcast (vs. on-demand only)
+    let mut clip_mode = clipboard_sync_mode;
     // the explicit-push clipboard shelf (see `crate::shelf`)
     let mut shelf = Shelf::default();
     // monotonic source of per-connection ids
@@ -337,6 +376,25 @@ async fn run(
                         )));
                     }
                 },
+                Some(ShareCmd::SetClipboardSyncMode(mode)) => {
+                    if clip_mode != mode {
+                        log::info!("clipboard sync mode -> {mode:?}");
+                        clip_mode = mode;
+                    }
+                }
+                Some(ShareCmd::SyncClipboardNow) => {
+                    sync_clipboard_now(
+                        &clipboard,
+                        &mut peers,
+                        &mut connecting,
+                        &mut connected,
+                        &client_config,
+                        &conn_tx,
+                        &mut clip,
+                        &event_tx,
+                    )
+                    .await
+                }
                 Some(ShareCmd::PushClipboardToShelf) => {
                     push_clipboard_to_shelf(
                         &clipboard,
@@ -450,6 +508,7 @@ async fn run(
                     &client_config,
                     &conn_tx,
                     &mut clip,
+                    clip_mode,
                     &event_tx,
                 )
                 .await
@@ -975,6 +1034,10 @@ async fn apply_shelf_item(
 }
 
 /// Poll the local clipboard and broadcast any change to all connected peers.
+///
+/// In [`ClipboardSyncMode::Manual`] the last-seen hashes are still advanced (so
+/// returning to `Auto` does not re-broadcast content that changed while in
+/// manual mode), but nothing is transmitted — only [`sync_clipboard_now`] sends.
 #[allow(clippy::too_many_arguments)]
 async fn poll_clipboard(
     clipboard: &Option<Clipboard>,
@@ -984,12 +1047,14 @@ async fn poll_clipboard(
     client_config: &Arc<ClientConfig>,
     conn_tx: &Sender<Established>,
     clip: &mut ClipHashes,
+    mode: ClipboardSyncMode,
     event_tx: &Sender<ShareEvent>,
 ) {
     let Some(cb) = clipboard else { return };
     if peers.is_empty() {
         return;
     }
+    let auto = matches!(mode, ClipboardSyncMode::Auto);
     // Text takes precedence when both representations change in the same tick, but
     // *unchanged* text must not mask a new image, so each is tracked separately.
     if let Some(text) = cb.get_text().await {
@@ -1003,15 +1068,17 @@ async fn poll_clipboard(
                     .get_image()
                     .await
                     .map(|img| hash_image(img.width, img.height, &img.rgba));
-                broadcast(
-                    peers,
-                    connecting,
-                    connected,
-                    client_config,
-                    conn_tx,
-                    DataMsg::ClipboardText(text),
-                    event_tx,
-                );
+                if auto {
+                    broadcast(
+                        peers,
+                        connecting,
+                        connected,
+                        client_config,
+                        conn_tx,
+                        DataMsg::ClipboardText(text),
+                        event_tx,
+                    );
+                }
                 return;
             }
         }
@@ -1020,6 +1087,68 @@ async fn poll_clipboard(
         let h = hash_image(img.width, img.height, &img.rgba);
         if clip.image != Some(h) {
             clip.image = Some(h);
+            if auto {
+                broadcast(
+                    peers,
+                    connecting,
+                    connected,
+                    client_config,
+                    conn_tx,
+                    DataMsg::ClipboardImage {
+                        width: img.width,
+                        height: img.height,
+                        rgba: img.rgba,
+                    },
+                    event_tx,
+                );
+            }
+        }
+    }
+}
+
+/// Broadcast the clipboard's current contents to every connected peer right
+/// now, independent of the sync mode (the on-demand trigger). Updates the
+/// last-seen hashes so a subsequent `Auto` poll does not immediately re-send the
+/// same content.
+#[allow(clippy::too_many_arguments)]
+async fn sync_clipboard_now(
+    clipboard: &Option<Clipboard>,
+    peers: &mut HashMap<String, Peer>,
+    connecting: &mut HashSet<SocketAddr>,
+    connected: &mut HashSet<SocketAddr>,
+    client_config: &Arc<ClientConfig>,
+    conn_tx: &Sender<Established>,
+    clip: &mut ClipHashes,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let Some(cb) = clipboard else { return };
+    if peers.is_empty() {
+        log::warn!("sync-clipboard: no connected peer to send to");
+        return;
+    }
+    let mut sent = false;
+    if let Some(text) = cb.get_text().await {
+        if !text.is_empty() {
+            clip.text = Some(hash_text(&text));
+            broadcast(
+                peers,
+                connecting,
+                connected,
+                client_config,
+                conn_tx,
+                DataMsg::ClipboardText(text),
+                event_tx,
+            );
+            sent = true;
+        }
+    }
+    // Text takes precedence over image, mirroring `poll_clipboard` and
+    // `push_clipboard_to_shelf`: sending both would make the image overwrite the
+    // text on the receiver (messages apply in order). Only fall back to the
+    // image when no text was sent.
+    if !sent {
+        if let Some(img) = cb.get_image().await {
+            clip.image = Some(hash_image(img.width, img.height, &img.rgba));
             broadcast(
                 peers,
                 connecting,
@@ -1033,7 +1162,20 @@ async fn poll_clipboard(
                 },
                 event_tx,
             );
+            sent = true;
         }
+    } else {
+        // Text was sent; adopt the current image as already-seen so a subsequent
+        // `Auto` poll does not re-broadcast it (mirrors `poll_clipboard`). Assign
+        // unconditionally — including `None` when there is no image — so a stale
+        // hash from a prior image can't suppress a later re-copy of that image.
+        clip.image = cb
+            .get_image()
+            .await
+            .map(|img| hash_image(img.width, img.height, &img.rgba));
+    }
+    if !sent {
+        log::info!("sync-clipboard: clipboard is empty, nothing to send");
     }
 }
 

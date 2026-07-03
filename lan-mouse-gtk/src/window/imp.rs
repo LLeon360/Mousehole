@@ -54,6 +54,10 @@ pub struct Window {
     pub capture_active: Cell<bool>,
     pub emulation_active: Cell<bool>,
     pub authorization_window: RefCell<Option<AuthorizationWindow>>,
+    /// The persistent "control is on <machine>" toast shown while the pointer
+    /// has crossed to a remote client, held so it can be dismissed when control
+    /// returns (see `Window::set_control_status`).
+    pub control_toast: RefCell<Option<adw::Toast>>,
 }
 
 #[glib::object_subclass]

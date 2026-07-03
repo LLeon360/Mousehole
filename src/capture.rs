@@ -9,12 +9,13 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
+use lan_mouse_ipc::DeviceLostReason;
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::LanMouseConnection;
+use crate::connect::{LanMouseConnection, LanMouseConnectionError};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -37,6 +38,18 @@ pub(crate) enum ICaptureEvent {
     /// either the remote client leaving its device region,
     /// a new device entering the screen or the release bind.
     ClientEntered(u64),
+    /// the active (controlled) client became unavailable and capture was
+    /// released automatically — i.e. an input send failed because the peer
+    /// disconnected or reported it can no longer emulate input. Distinct from
+    /// a deliberate release (edge-cross / release-bind), which does not emit
+    /// this. Surfaced to the user as a desktop notification.
+    ActiveClientLost(CaptureHandle, DeviceLostReason),
+    /// Control returned to this machine: the capture was released for the
+    /// currently-active client (edge-cross back, a peer taking over, the
+    /// release bind, or a send error). Emitted only when a client was
+    /// actually active, so the frontend can clear its control-location
+    /// indicator. Counterpart to [`ICaptureEvent::ClientEntered`].
+    ClientLeft(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +256,21 @@ impl CaptureTask {
 
         let r = self.do_capture_session(&mut capture).await;
 
+        // A capture session can end (backend error or stream close) while
+        // control is still on a remote client. Emit ClientLeft + clear the
+        // per-task state so (a) the ClientEntered/ClientLeft pairing stays
+        // balanced and the frontend clears its control-location indicator
+        // rather than leaving a stuck toast, and (b) a stale
+        // active_client / state doesn't survive into the next session — which
+        // would otherwise drop events from other handles and suppress the next
+        // ClientEntered for the same handle.
+        if let Some(handle) = self.active_client.take() {
+            self.state = State::default();
+            self.event_tx
+                .send(ICaptureEvent::ClientLeft(handle))
+                .expect("channel closed");
+        }
+
         // FIXME replace with async drop when stabilized
         capture.terminate().await?;
 
@@ -301,6 +329,15 @@ impl CaptureTask {
                         capture.create(h, p).await?;
                     }
                     CaptureRequest::Destroy(h) => {
+                        // If we're destroying the client control is currently
+                        // on (deactivate/remove while crossed), release first so
+                        // the pointer returns local, the peer gets key-up/Leave,
+                        // and ClientLeft is emitted — otherwise the barrier just
+                        // vanishes with active_client left set, stranding the
+                        // control-location indicator.
+                        if self.active_client == Some(h) {
+                            self.release_capture(capture).await?;
+                        }
                         self.remove_capture(h);
                         capture.destroy(h).await?;
                     }
@@ -347,6 +384,22 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+            // Belt-and-suspenders: refuse to cross onto a client we have
+            // already confirmed cannot emulate input (last `Pong(false)`),
+            // instead of activating it and grabbing the pointer for one event
+            // until the first `send` bounces. A never-pinged client is allowed
+            // through so the lazy connect + first Ping/Pong can happen.
+            if self.conn.known_unusable(handle) {
+                debounce!(
+                    PREV_LOG_UNUSABLE,
+                    Duration::from_millis(500),
+                    log::warn!(
+                        "not crossing onto client {handle}: it reports input \
+                         emulation is unavailable"
+                    )
+                );
+                return self.release_capture(capture).await;
+            }
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.event_tx
@@ -367,7 +420,48 @@ impl CaptureTask {
 
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
-            debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
+            let reason = match e {
+                LanMouseConnectionError::TargetEmulationDisabled => {
+                    DeviceLostReason::EmulationUnavailable
+                }
+                // The handshake hadn't been acknowledged yet — usually the peer
+                // is offline / unreachable (wrong address, powered off), though
+                // it can also be a reachable peer dropping mid-handshake. We
+                // label it "couldn't reach" since that's the common case and
+                // only affects the notification wording.
+                _ if self.state != State::Sending => DeviceLostReason::Unreachable,
+                _ => DeviceLostReason::Disconnected,
+            };
+            // debounce both the log and the user-facing notification so a
+            // burst of failing sends produces at most one of each per window
+            debounce!(PREV_LOG, DUR, {
+                log::warn!("releasing capture: {e}");
+                self.event_tx
+                    .send(ICaptureEvent::ActiveClientLost(handle, reason))
+                    .expect("channel closed");
+            });
+            // Clear the active client so a subsequent barrier-cross restarts
+            // the handshake cleanly (re-emitting `ClientEntered`). We
+            // deliberately use the bare `release()` + clear rather than
+            // `release_capture()`: the send just failed, so pushing key-ups /
+            // `Leave` down the same broken connection would only fail again.
+            // Reset `state` explicitly too: the next activation guard already
+            // forces `WaitingForAck`, but resetting here keeps the field from
+            // being observably left in `Sending` after the client is gone.
+            let was_active = self.active_client.take();
+            self.state = State::WaitingForAck;
+            // `ActiveClientLost` drives the desktop notification; the
+            // control-location indicator instead listens for
+            // `ClientLeft`, so emit that too — directly rather than via
+            // `release_capture()` to avoid pushing key-ups / `Leave` down the
+            // just-failed connection. Emitted once (not debounced) and only if
+            // a client was actually active, keeping it paired with the prior
+            // `ClientEntered`.
+            if let Some(handle) = was_active {
+                self.event_tx
+                    .send(ICaptureEvent::ClientLeft(handle))
+                    .expect("channel closed");
+            }
             capture.release().await?;
         }
         Ok(())
@@ -415,6 +509,12 @@ impl CaptureTask {
             if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
+
+            // Control has returned to this machine — let the frontend clear
+            // its control-location indicator.
+            self.event_tx
+                .send(ICaptureEvent::ClientLeft(handle))
+                .expect("channel closed");
         }
         capture.release().await
     }
@@ -422,6 +522,7 @@ impl CaptureTask {
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PREV_LOG_UNUSABLE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

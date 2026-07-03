@@ -120,6 +120,29 @@ impl LanMouseConnection {
         self.recv_rx.recv().await.expect("channel closed")
     }
 
+    /// True when we have received at least one `Pong` from `handle` and its
+    /// most recent one reported that input emulation is **unavailable**
+    /// (`Pong(false)` — see the pong liveness). Used to refuse
+    /// crossing onto a client we already know can't be controlled,
+    /// rather than grabbing the pointer for one event before the first `send`
+    /// bounces via `TargetEmulationDisabled`.
+    ///
+    /// A client that has never answered a `Pong` (no `active_addr` yet) is
+    /// **not** considered unusable here: the input-plane connection is
+    /// established lazily on the first cross, so that first cross must be
+    /// allowed through to trigger the connect and learn liveness.
+    ///
+    /// Note the narrow window right after `connect_to_handle` sets
+    /// `active_addr` but before the first `Pong` arrives: `alive` is still its
+    /// default `false`, so this returns `true` for up to ~one ping cycle.
+    /// That's harmless — `send()` gates on `alive` too and would bounce the
+    /// event anyway; going through this path is in fact cleaner (it releases
+    /// via `release_capture`). It only affects a *reconnect*, since the very
+    /// first cross has no `active_addr` yet.
+    pub(crate) fn known_unusable(&self, handle: ClientHandle) -> bool {
+        self.client_manager.active_addr(handle).is_some() && !self.client_manager.alive(handle)
+    }
+
     pub(crate) async fn send(
         &self,
         event: ProtoEvent,
@@ -307,4 +330,34 @@ async fn disconnect(
     client_manager.set_peer_commit(handle, None);
     let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
     log::info!("active connections: {active:?}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The edge-cross gate must refuse only clients we have *confirmed*
+    /// cannot emulate (a `Pong(false)`), never a client that simply hasn't been
+    /// pinged yet — otherwise the lazy first cross could never establish the
+    /// connection that produces the first `Pong`.
+    #[test]
+    fn known_unusable_only_for_confirmed_dead_clients() {
+        let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
+        let client_manager = ClientManager::default();
+        let conn = LanMouseConnection::new(cert, client_manager.clone());
+        let handle = client_manager.add_client();
+
+        // never pinged (no active_addr): allowed through so connect can happen
+        assert!(!conn.known_unusable(handle));
+
+        // pinged and reported emulation-capable
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        client_manager.set_active_addr(handle, Some(addr));
+        client_manager.set_alive(handle, true);
+        assert!(!conn.known_unusable(handle));
+
+        // pinged and reported unavailable -> refuse crossing
+        client_manager.set_alive(handle, false);
+        assert!(conn.known_unusable(handle));
+    }
 }

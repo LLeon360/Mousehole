@@ -601,6 +601,71 @@ impl Window {
         self.add_toast(toast);
     }
 
+    /// Best-effort system/desktop notification (banner shown by the OS even when
+    /// the window is unfocused or hidden), raised *in addition* to the in-app
+    /// [`show_toast`](Self::show_toast) for events the user must notice while
+    /// controlling another machine.
+    ///
+    /// This goes through GIO's notification backend, which is freedesktop-first:
+    /// it works on **Linux** (a correctly-named `.desktop` file is shipped), is
+    /// partial and bundle-dependent on **macOS**, and is a **no-op on Windows**
+    /// (GIO has no backend there). The in-app toast is therefore the reliable
+    /// cross-platform surface; treat this banner as a Linux-first enhancement.
+    ///
+    /// `id` is the notification id: reusing the same id for a recurring event
+    /// replaces the previous banner instead of stacking a new one each time.
+    pub(super) fn notify_desktop(&self, id: &str, title: &str, body: &str) {
+        let Some(app) = self.application() else {
+            return;
+        };
+        let notification = gio::Notification::new(title);
+        notification.set_body(Some(body));
+        app.send_notification(Some(id), &notification);
+    }
+
+    /// Reflect whether control (pointer/keyboard) is currently on a remote
+    /// client. While remote, show a persistent corner toast naming the machine
+    /// and the shortcut that returns control; when control comes back, dismiss
+    /// it. Driven by `FrontendEvent::ControlStatus`.
+    pub(super) fn set_control_status(
+        &self,
+        active_client: Option<ClientHandle>,
+        release_bind: Option<String>,
+    ) {
+        // Replace any prior indicator so toasts don't stack across crossings.
+        if let Some(prev) = self.imp().control_toast.borrow_mut().take() {
+            prev.dismiss();
+        }
+        let Some(handle) = active_client else {
+            return;
+        };
+        let name = self.control_target_name(handle);
+        let bind = release_bind.unwrap_or_else(|| "the release shortcut".to_string());
+        let toast = adw::Toast::builder()
+            .title(format!("Controlling {name} — press {bind} to return"))
+            // 0 = stay until dismissed; control being remote is persistent state.
+            .timeout(0)
+            .build();
+        self.add_toast(toast.clone());
+        self.imp().control_toast.replace(Some(toast));
+    }
+
+    /// Human-readable name for the client control has crossed to: its hostname,
+    /// falling back to its screen position, then the raw handle.
+    fn control_target_name(&self, handle: ClientHandle) -> String {
+        self.clients()
+            .iter::<ClientObject>()
+            .flatten()
+            .find(|c| c.handle() == handle)
+            .map(|c| {
+                let data = c.get_data();
+                data.hostname
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| format!("the {} machine", data.position))
+            })
+            .unwrap_or_else(|| format!("client {handle}"))
+    }
+
     pub(super) fn add_toast(&self, toast: adw::Toast) {
         let toast_overlay = &self.imp().toast_overlay;
         toast_overlay.add_toast(toast);

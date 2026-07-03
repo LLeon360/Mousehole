@@ -227,8 +227,47 @@ pub enum FrontendEvent {
     FilesSent { count: usize },
     /// an outbound batch failed to stream
     FilesSendFailed(String),
+    /// the active (controlled) device became unavailable and capture was
+    /// released automatically (peer disconnected or can no longer emulate
+    /// input) — surfaced as a desktop notification so the user learns why
+    /// control snapped back to the local machine.
+    ActiveDeviceLost {
+        client: String,
+        reason: DeviceLostReason,
+    },
+    /// echo of a [`FrontendRequest::Ping`] carrying the same nonce. Broadcast
+    /// to every frontend (like all events), so a client must match on its own
+    /// nonce; used by the CLI to prove a prior request was read by the daemon
+    /// before exiting.
+    Pong(u64),
     /// the clipboard shelf changed; carries the current entries, newest first
     ShelfUpdated(Vec<ShelfItem>),
+    /// control (pointer/keyboard) crossed to a remote client, or returned home.
+    /// `active_client` is `Some(handle)` while control is on that client and
+    /// `None` once it has returned to this machine, so the frontend can show a
+    /// "control is remote" indicator. `release_bind` is a human-readable
+    /// description of the shortcut that returns control (populated only while
+    /// control is remote) so the indicator can name it. Emitted only when the
+    /// `show_control_indicator` setting is enabled.
+    ControlStatus {
+        active_client: Option<ClientHandle>,
+        release_bind: Option<String>,
+    },
+}
+
+/// Why an active (controlled) device was lost, triggering an automatic
+/// capture release. Used to phrase the user-facing notification.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum DeviceLostReason {
+    /// the peer reported (via the Ping/Pong heartbeat) that it can no longer
+    /// inject input — e.g. missing/revoked Accessibility / Input Monitoring
+    /// permission on macOS
+    EmulationUnavailable,
+    /// an established connection to the peer dropped or timed out
+    Disconnected,
+    /// the peer could not be reached at all (e.g. offline / wrong address)
+    /// before a session was established
+    Unreachable,
 }
 
 /// Frontend-facing description of one clipboard-shelf entry. The raw image
@@ -285,6 +324,17 @@ pub enum FrontendRequest {
     SendFiles(Vec<PathBuf>),
     /// send the given files only to the given client over the data plane
     SendFilesTo(ClientHandle, Vec<PathBuf>),
+    /// enable (`true`) or disable (`false`) automatic outbound clipboard sync;
+    /// when disabled, the clipboard is only sent on an explicit `SyncClipboard`
+    SetClipboardAutoSync(bool),
+    /// broadcast the current clipboard contents to peers now (on-demand sync)
+    SyncClipboard,
+    /// liveness/round-trip probe: the daemon replies with a
+    /// [`FrontendEvent::Pong`] echoing this nonce. Because the daemon reads a
+    /// connection's request stream strictly in order, observing the matching
+    /// `Pong` proves every earlier request on that connection was already read
+    /// — a delivery guarantee robust to the broadcast event model.
+    Ping(u64),
     /// push the current local clipboard contents onto the shared shelf
     ShelfPush,
     /// place the shelf entry with this id onto the local clipboard
@@ -361,6 +411,12 @@ mod tests {
                 r#"{"ShelfPin":[7,true]}"#,
             ),
             (FrontendRequest::ShelfClear, r#""ShelfClear""#),
+            (
+                FrontendRequest::SetClipboardAutoSync(true),
+                r#"{"SetClipboardAutoSync":true}"#,
+            ),
+            (FrontendRequest::SyncClipboard, r#""SyncClipboard""#),
+            (FrontendRequest::Ping(42), r#"{"Ping":42}"#),
         ];
         for (req, json) in cases {
             assert_eq!(
@@ -371,6 +427,29 @@ mod tests {
             let back: FrontendRequest = serde_json::from_str(json).unwrap();
             assert_eq!(back, req, "round-trip of {json}");
         }
+    }
+
+    /// The CLI's delivery guarantee hinges on the daemon echoing the exact
+    /// `Pong(nonce)` for a `Ping(nonce)`. Pin both shapes so a rename or arity
+    /// change that would break a skewed CLI/daemon fails loudly here.
+    #[test]
+    fn ping_pong_json_shape_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&FrontendRequest::Ping(42)).unwrap(),
+            r#"{"Ping":42}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FrontendEvent::Pong(42)).unwrap(),
+            r#"{"Pong":42}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendRequest>(r#"{"Ping":42}"#).unwrap(),
+            FrontendRequest::Ping(42)
+        );
+        assert!(matches!(
+            serde_json::from_str::<FrontendEvent>(r#"{"Pong":42}"#).unwrap(),
+            FrontendEvent::Pong(42)
+        ));
     }
 
     #[test]
@@ -397,6 +476,54 @@ mod tests {
                         pinned: true,
                     }]
                 );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    /// The control-location indicator is driven entirely by this event,
+    /// so pin its JSON shape: both the "control is remote" and "control
+    /// returned" forms must round-trip so a skewed frontend/daemon can't
+    /// mis-parse it (leaving a stale indicator up).
+    #[test]
+    fn control_status_event_shape_is_stable() {
+        let remote = FrontendEvent::ControlStatus {
+            active_client: Some(5),
+            release_bind: Some("LeftCtrl+LeftAlt".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&remote).unwrap(),
+            r#"{"ControlStatus":{"active_client":5,"release_bind":"LeftCtrl+LeftAlt"}}"#
+        );
+        let home = FrontendEvent::ControlStatus {
+            active_client: None,
+            release_bind: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&home).unwrap(),
+            r#"{"ControlStatus":{"active_client":null,"release_bind":null}}"#
+        );
+        // round-trip both forms back into the correct variant/fields
+        match serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&remote).unwrap())
+            .unwrap()
+        {
+            FrontendEvent::ControlStatus {
+                active_client,
+                release_bind,
+            } => {
+                assert_eq!(active_client, Some(5));
+                assert_eq!(release_bind.as_deref(), Some("LeftCtrl+LeftAlt"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        match serde_json::from_str::<FrontendEvent>(&serde_json::to_string(&home).unwrap()).unwrap()
+        {
+            FrontendEvent::ControlStatus {
+                active_client,
+                release_bind,
+            } => {
+                assert_eq!(active_client, None);
+                assert_eq!(release_bind, None);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

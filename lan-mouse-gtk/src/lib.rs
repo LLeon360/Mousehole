@@ -32,7 +32,7 @@ pub(crate) fn local_commit_str() -> String {
         .to_string()
 }
 
-use lan_mouse_ipc::FrontendEvent;
+use lan_mouse_ipc::{DeviceLostReason, FrontendEvent};
 
 use adw::Application;
 use gtk::{IconTheme, gdk::Display, glib::clone, prelude::*};
@@ -311,7 +311,30 @@ fn build_ui(app: &Application) {
                     FrontendEvent::FilesSendFailed(reason) => {
                         window.show_toast(format!("send failed: {reason}").as_str());
                     }
+                    FrontendEvent::ActiveDeviceLost { client, reason } => {
+                        let msg = match reason {
+                            DeviceLostReason::EmulationUnavailable => format!(
+                                "Control returned — {client} isn't accepting input \
+                                 (check Accessibility / Input Monitoring permissions)"
+                            ),
+                            DeviceLostReason::Disconnected => {
+                                format!("Control returned — lost connection to {client}")
+                            }
+                            DeviceLostReason::Unreachable => {
+                                format!("Control returned — couldn't reach {client}")
+                            }
+                        };
+                        window.show_toast(&msg);
+                        window.notify_desktop("active-device-lost", "Mousehole", &msg);
+                    }
+                    // Pong is the CLI's delivery-probe echo; other
+                    // frontends just ignore it.
+                    FrontendEvent::Pong(_) => {}
                     FrontendEvent::ShelfUpdated(items) => window.update_shelf(items),
+                    FrontendEvent::ControlStatus {
+                        active_client,
+                        release_bind,
+                    } => window.set_control_status(active_client, release_bind),
                 }
             }
         }

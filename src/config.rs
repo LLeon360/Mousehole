@@ -69,6 +69,11 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    clipboard_auto_sync: Option<bool>,
+    /// show a control-location indicator (toast + status) on the machine you
+    /// are physically at when the pointer/keyboard crosses to another machine.
+    /// Defaults to `true` (a safety/discoverability win); set `false` to opt out.
+    show_control_indicator: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -492,6 +497,34 @@ impl Config {
             .as_ref()
             .and_then(|c| c.release_bind.clone())
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
+    }
+
+    /// whether local clipboard changes are auto-synced to peers (default `true`)
+    pub fn clipboard_auto_sync(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard_auto_sync)
+            .unwrap_or(true)
+    }
+
+    /// set whether local clipboard changes are auto-synced to peers
+    pub fn set_clipboard_auto_sync(&mut self, auto: bool) {
+        if self.config_toml.is_none() {
+            self.config_toml = Some(Default::default());
+        }
+        self.config_toml
+            .as_mut()
+            .expect("config")
+            .clipboard_auto_sync = Some(auto);
+    }
+
+    /// whether to surface a control-location indicator when control crosses to
+    /// another machine (defaults to `true`)
+    pub fn show_control_indicator(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.show_control_indicator)
+            .unwrap_or(true)
     }
 
     /// set configured clients

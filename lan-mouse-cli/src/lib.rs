@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 
 use std::{net::IpAddr, path::PathBuf, time::Duration};
@@ -8,6 +8,34 @@ use lan_mouse_ipc::{
     ClientHandle, ConnectionError, FrontendEvent, FrontendRequest, IpcError, Position,
     connect_async,
 };
+
+/// Upper bound on how long the CLI waits for the daemon's delivery `Pong`. The
+/// daemon echoes a `Ping` near-instantly (it does not depend on any transfer),
+/// so this only protects against a hung/dead daemon, letting the CLI exit
+/// instead of blocking forever.
+const DAEMON_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on how long `send-files` waits for the transfer *outcome*
+/// (`FilesSent`/`FilesSendFailed`) after delivery has already been proven. The
+/// transfer time is unbounded (large files / slow peers) and a peer can stall
+/// mid-stream, so the wait must be bounded: on timeout the send has been
+/// guaranteed-delivered to the daemon (it continues in the background), we just
+/// stop blocking the CLI. Generous so ordinary transfers still report inline.
+const SEND_FILES_OUTCOME_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Produce a per-invocation nonce for the delivery `Ping`/`Pong` round-trip.
+/// `Pong` is broadcast to *every* frontend, so the value only needs to be
+/// unlikely to collide with another concurrently-running CLI within the same
+/// brief window — wall-clock nanos mixed with the pid is more than enough (no
+/// crypto-randomness dependency needed).
+fn delivery_nonce() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ ((std::process::id() as u64) << 32)
+}
 
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -21,6 +49,8 @@ pub enum CliError {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
+    #[error("send failed: {0}")]
+    SendFailed(String),
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
@@ -28,6 +58,20 @@ pub enum CliError {
 pub struct CliArgs {
     #[command(subcommand)]
     command: CliSubcommand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ClipboardSyncArg {
+    /// broadcast every local clipboard change to peers
+    Auto,
+    /// only send the clipboard on an explicit `sync-clipboard`
+    Manual,
+}
+
+impl ClipboardSyncArg {
+    fn is_auto(self) -> bool {
+        matches!(self, ClipboardSyncArg::Auto)
+    }
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -84,6 +128,13 @@ enum CliSubcommand {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// set automatic vs on-demand clipboard sync to peers
+    ClipboardSync {
+        /// `auto` broadcasts every change; `manual` only sends on `sync-clipboard`
+        mode: ClipboardSyncArg,
+    },
+    /// send the current clipboard contents to peers now (on-demand sync)
+    SyncClipboard,
     /// manage the shared clipboard shelf
     #[command(subcommand)]
     Shelf(ShelfCommand),
@@ -166,6 +217,11 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                     break;
                 }
             }
+            // `list` is read-only: it just needs *a* current snapshot, which
+            // the first `Enumerate` (the daemon's on-connect welcome sync, or
+            // the reply to the request above) provides. There's no state change
+            // to guarantee delivery of, so skip the trailing `ensure_delivered`.
+            return Ok(());
         }
         CliSubcommand::SetHost { id, host } => {
             tx.request(FrontendRequest::UpdateHostname(id, host))
@@ -209,8 +265,14 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                         .map_err(|source| CliError::InvalidPath { path: p, source })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            tx.request(FrontendRequest::SendFiles(paths)).await?
+            tx.request(FrontendRequest::SendFiles(paths)).await?;
+            return await_send_outcome(&mut rx, &mut tx).await;
         }
+        CliSubcommand::ClipboardSync { mode } => {
+            tx.request(FrontendRequest::SetClipboardAutoSync(mode.is_auto()))
+                .await?
+        }
+        CliSubcommand::SyncClipboard => tx.request(FrontendRequest::SyncClipboard).await?,
         CliSubcommand::Shelf(sub) => match sub {
             ShelfCommand::Push => tx.request(FrontendRequest::ShelfPush).await?,
             ShelfCommand::Apply { id } => tx.request(FrontendRequest::ShelfApply(id)).await?,
@@ -220,7 +282,9 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
             ShelfCommand::Clear => tx.request(FrontendRequest::ShelfClear).await?,
             ShelfCommand::List => {
                 // the daemon emits the current shelf as part of its on-connect
-                // welcome sync, so just read until that snapshot arrives.
+                // welcome sync, so just read until that snapshot arrives. Like
+                // `Enumerate`, this already waits on a daemon reply, so there's
+                // no fire-and-forget request to guarantee — skip `ensure_delivered`.
                 while let Some(e) = rx.next().await {
                     if let FrontendEvent::ShelfUpdated(items) = e? {
                         if items.is_empty() {
@@ -233,8 +297,175 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                         break;
                     }
                 }
+                return Ok(());
             }
         },
     }
+    // Ensure the daemon has consumed our request before we exit and tear down
+    // the IPC socket. Requests are fire-and-forget writes; on Windows the IPC is
+    // a TCP loopback connection and closing it immediately after the write can
+    // discard bytes the daemon has not read yet, so the request is silently
+    // dropped.
+    ensure_delivered(&mut rx, &mut tx).await?;
     Ok(())
+}
+
+/// Prove the daemon has read every request issued on this connection so far,
+/// so the CLI doesn't exit (tearing down the IPC socket) before its fire-and-
+/// forget request is read — on Windows the IPC is a TCP loopback and closing it
+/// with unread bytes pending silently drops them.
+///
+/// The proof is a correlation-id round-trip: we send `Ping(nonce)` and wait for
+/// the matching `Pong(nonce)`. Because the daemon reads this connection's stream
+/// strictly in order, observing *our* `Pong` guarantees the earlier request was
+/// already read. This is robust to the broadcast event model — events (incl.
+/// `Pong`) are delivered to every frontend, but a foreign `Pong` carries a
+/// different nonce and is ignored, so an unrelated GTK/CLI/internal event can no
+/// longer be miscredited as our delivery (the flaw of the old `Enumerate`
+/// counter). The timeout only guards against a hung/dead daemon.
+async fn ensure_delivered(
+    rx: &mut lan_mouse_ipc::AsyncFrontendEventReader,
+    tx: &mut lan_mouse_ipc::AsyncFrontendRequestWriter,
+) -> Result<(), CliError> {
+    let nonce = delivery_nonce();
+    tx.request(FrontendRequest::Ping(nonce)).await?;
+    match tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, await_pong(rx, nonce)).await {
+        Ok(res) => res,
+        Err(_) => {
+            // No Pong within the window means the daemon is hung or far older
+            // than this CLI. The request was still written (and is buffered by a
+            // Unix socket), so we proceed rather than fail the mutating one-shot,
+            // but surface it at warn so a genuinely dead daemon isn't silent.
+            log::warn!(
+                "daemon did not acknowledge the request within {DAEMON_RESPONSE_TIMEOUT:?}; \
+                 proceeding (it may not have been processed)"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Read events until our own `Pong(nonce)` is seen (ignoring all others) or the
+/// connection ends. Returns `Ok(())` either way — the caller bounds the wait.
+async fn await_pong(
+    rx: &mut lan_mouse_ipc::AsyncFrontendEventReader,
+    nonce: u64,
+) -> Result<(), CliError> {
+    while let Some(e) = rx.next().await {
+        if matches!(e?, FrontendEvent::Pong(n) if n == nonce) {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Block on a `send-files` until (a) the daemon has provably read the send
+/// request and (b) — best effort — the transfer outcome is known.
+///
+/// Delivery (a) is the hard guarantee and is proven *only* by our own
+/// `Pong(nonce)`; we never treat a `FilesSent`/`FilesSendFailed` as delivery,
+/// since those broadcast events carry no correlation id and could belong to a
+/// concurrent send from another frontend. Once delivery is proven the transfer
+/// runs daemon-side independent of this CLI, so we then wait — bounded by
+/// [`SEND_FILES_OUTCOME_TIMEOUT`], because the transfer time is unbounded and a
+/// peer can stall mid-stream — to report the outcome inline. On timeout the
+/// send is *not* a failure (it was delivered and continues in the background).
+///
+/// Cross-talk caveat: the reported outcome can, under multiple concurrent
+/// frontends, reflect another frontend's send (no per-send id on the outcome
+/// events yet — a follow-up). This never affects the delivery guarantee.
+async fn await_send_outcome(
+    rx: &mut lan_mouse_ipc::AsyncFrontendEventReader,
+    tx: &mut lan_mouse_ipc::AsyncFrontendRequestWriter,
+) -> Result<(), CliError> {
+    let nonce = delivery_nonce();
+    tx.request(FrontendRequest::Ping(nonce)).await?;
+    // Phase 1: prove *our* SendFiles request was read (bounded). Delivery is
+    // proven *only* by our own `Pong(nonce)` — a transfer outcome
+    // (`FilesSent`/`FilesSendFailed`) is a broadcast with no correlation id, so
+    // it may belong to a concurrent frontend's send and does NOT prove our
+    // request was read. An outcome for our own send can, however, race ahead of
+    // the `Pong` (a no-peer send fails immediately and the daemon's `select!`
+    // may broadcast `FilesSendFailed` before it reads the Ping), so we remember
+    // the first outcome we see but keep draining until the `Pong` arrives —
+    // never exiting (and tearing down the socket) while our SendFiles might
+    // still be unread on the wire (the Windows data-loss bug).
+    let mut outcome: Option<Result<usize, String>> = None;
+    let proven = tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, async {
+        while let Some(e) = rx.next().await {
+            match e? {
+                FrontendEvent::Pong(n) if n == nonce => return Ok::<bool, CliError>(true),
+                FrontendEvent::FilesSent { count } => {
+                    outcome.get_or_insert(Ok(count));
+                }
+                FrontendEvent::FilesSendFailed(reason) => {
+                    outcome.get_or_insert(Err(reason));
+                }
+                _ => {}
+            }
+        }
+        // connection ended before our Pong
+        Ok(false)
+    })
+    .await;
+    match proven {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            return Err(CliError::SendFailed(
+                "daemon closed the connection before acknowledging the send".into(),
+            ));
+        }
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            // No `Pong` within the window: our request was not provably read,
+            // even if we observed a (possibly foreign) transfer outcome. Report
+            // failure rather than falsely claiming delivery.
+            return Err(CliError::SendFailed(
+                "daemon did not acknowledge the send request".into(),
+            ));
+        }
+    }
+    // Phase 2: delivery proven. Report an outcome that already arrived alongside
+    // the `Pong`; otherwise wait (bounded) for the transfer to finish.
+    let outcome = match outcome {
+        Some(o) => Some(o),
+        None => wait_for_send_outcome(rx).await?,
+    };
+    match outcome {
+        Some(Ok(count)) => {
+            println!("sent {count} file(s)");
+            Ok(())
+        }
+        Some(Err(reason)) => Err(CliError::SendFailed(reason)),
+        None => {
+            // delivery proven but no outcome inside the window (large/slow/stalled
+            // transfer or the connection ended) — the daemon still owns the send,
+            // so it continues in the background; this is not a failure.
+            println!("send accepted; transfer continues in the background");
+            Ok(())
+        }
+    }
+}
+
+/// Wait (bounded by [`SEND_FILES_OUTCOME_TIMEOUT`]) for the transfer outcome
+/// after delivery has already been proven. `None` means no outcome arrived in
+/// the window (timeout or the connection ended) — the send continues in the
+/// background daemon-side, so the caller treats it as accepted, not failed.
+async fn wait_for_send_outcome(
+    rx: &mut lan_mouse_ipc::AsyncFrontendEventReader,
+) -> Result<Option<Result<usize, String>>, CliError> {
+    let outcome = async {
+        while let Some(e) = rx.next().await {
+            match e? {
+                FrontendEvent::FilesSent { count } => return Ok::<_, CliError>(Some(Ok(count))),
+                FrontendEvent::FilesSendFailed(reason) => return Ok(Some(Err(reason))),
+                _ => {}
+            }
+        }
+        Ok(None)
+    };
+    match tokio::time::timeout(SEND_FILES_OUTCOME_TIMEOUT, outcome).await {
+        Ok(res) => res,
+        Err(_) => Ok(None),
+    }
 }

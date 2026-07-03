@@ -13,7 +13,7 @@ use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, ShelfItem, Status,
 };
-use lan_mouse_share::{ShareEvent, ShareManager};
+use lan_mouse_share::{ClipboardSyncMode, ShareEvent, ShareManager};
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -24,6 +24,15 @@ use std::{
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
+
+/// Map the persisted `clipboard_auto_sync` boolean to the data-plane mode.
+fn clipboard_sync_mode(auto: bool) -> ClipboardSyncMode {
+    if auto {
+        ClipboardSyncMode::Auto
+    } else {
+        ClipboardSyncMode::Manual
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -77,6 +86,10 @@ pub struct Service {
     /// latest clipboard-shelf snapshot, cached so a (re)connecting frontend can
     /// be synced its current state in `sync_frontend`
     shelf: Vec<ShelfItem>,
+    /// the client control is currently on, if any (pointer/keyboard has crossed
+    /// to it). Cached so a (re)connecting frontend and a live config toggle can
+    /// be synced the control-location indicator state.
+    active_control: Option<ClientHandle>,
 }
 
 #[derive(Debug)]
@@ -121,6 +134,7 @@ impl Service {
             public_key_fingerprint.clone(),
             share_server_config,
             share_client_config,
+            clipboard_sync_mode(config.clipboard_auto_sync()),
         )
         .await;
 
@@ -148,6 +162,7 @@ impl Service {
             next_trigger_handle: 0,
             share_peers: Default::default(),
             shelf: Default::default(),
+            active_control: None,
         };
         Ok(service)
     }
@@ -245,6 +260,16 @@ impl Service {
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
             FrontendRequest::SendFilesTo(handle, paths) => self.send_files_to(handle, paths),
+            FrontendRequest::SetClipboardAutoSync(auto) => {
+                self.config.set_clipboard_auto_sync(auto);
+                self.share
+                    .set_clipboard_sync_mode(clipboard_sync_mode(auto));
+                self.save_config();
+            }
+            FrontendRequest::SyncClipboard => self.share.sync_clipboard_now(),
+            // Echo the nonce back so the sender can prove this connection's
+            // request stream was read up to here (delivery guarantee).
+            FrontendRequest::Ping(nonce) => self.notify_frontend(FrontendEvent::Pong(nonce)),
             FrontendRequest::ShelfPush => self.share.push_clipboard_to_shelf(),
             FrontendRequest::ShelfApply(id) => self.share.apply_shelf_item(id),
             FrontendRequest::ShelfRemove(id) => self.share.remove_shelf_item(id),
@@ -328,6 +353,8 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        self.share
+            .set_clipboard_sync_mode(clipboard_sync_mode(self.config.clipboard_auto_sync()));
         self.sync_frontend();
     }
 
@@ -474,8 +501,39 @@ impl Service {
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
                 self.spawn_hook_command(handle);
+                self.active_control = Some(handle);
+                self.emit_control_status();
+            }
+            ICaptureEvent::ClientLeft(handle) => {
+                log::info!("control returned from client {handle}");
+                self.active_control = None;
+                self.emit_control_status();
+            }
+            ICaptureEvent::ActiveClientLost(handle, reason) => {
+                let client = self
+                    .client_manager
+                    .get_hostname(handle)
+                    .unwrap_or_else(|| format!("device {handle}"));
+                log::warn!("active device {client} lost ({reason:?}); released capture");
+                self.notify_frontend(FrontendEvent::ActiveDeviceLost { client, reason });
             }
         }
+    }
+
+    /// Emit the current control-location state to the frontend, honoring
+    /// the `show_control_indicator` config flag. When the flag is off we still
+    /// emit a "control is home" event so any indicator already showing is
+    /// dismissed — e.g. the user toggled the flag off (config reload) while
+    /// control was on a remote machine.
+    fn emit_control_status(&mut self) {
+        let active_client = self
+            .active_control
+            .filter(|_| self.config.show_control_indicator());
+        let release_bind = active_client.map(|_| format_release_bind(&self.config.release_bind()));
+        self.notify_frontend(FrontendEvent::ControlStatus {
+            active_client,
+            release_bind,
+        });
     }
 
     fn handle_resolver_event(&mut self, event: DnsEvent) {
@@ -522,6 +580,10 @@ impl Service {
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
         self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
+        // reflect the current control-location so a (re)connecting frontend
+        // shows the indicator if control is remote, and a config reload that
+        // flipped `show_control_indicator` off dismisses a stale one
+        self.emit_control_status();
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
@@ -742,5 +804,35 @@ impl Service {
                 Err(e) => log::warn!("{cmd}: {e}"),
             }
         });
+    }
+}
+
+/// Render a release-bind chord as a human-readable string (e.g.
+/// `LeftCtrl+LeftShift+LeftMeta+LeftAlt`) for the control-location indicator.
+/// Uses the scancode `Debug` name with the `Key` prefix trimmed; falls back to
+/// a generic phrase when no bind is configured.
+fn format_release_bind(keys: &[input_event::scancode::Linux]) -> String {
+    if keys.is_empty() {
+        return "the release shortcut".to_string();
+    }
+    keys.iter()
+        .map(|k| format!("{k:?}").trim_start_matches("Key").to_string())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_release_bind;
+    use input_event::scancode::Linux::{KeyLeftAlt, KeyLeftCtrl, KeyLeftMeta, KeyLeftShift};
+
+    #[test]
+    fn release_bind_is_rendered_human_readable() {
+        assert_eq!(
+            format_release_bind(&[KeyLeftCtrl, KeyLeftShift, KeyLeftMeta, KeyLeftAlt]),
+            "LeftCtrl+LeftShift+LeftMeta+LeftAlt"
+        );
+        // empty bind falls back to a generic phrase rather than an empty string
+        assert_eq!(format_release_bind(&[]), "the release shortcut");
     }
 }
