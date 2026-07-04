@@ -33,7 +33,11 @@ pub struct ClientRow {
     #[template_child]
     pub send_files_button: TemplateChild<gtk::Button>,
     #[template_child]
+    pub send_clipboard_files_button: TemplateChild<gtk::Button>,
+    #[template_child]
     pub dns_loading_indicator: TemplateChild<gtk::Spinner>,
+    #[template_child]
+    pub controllable_indicator: TemplateChild<gtk::Image>,
     pub bindings: RefCell<Vec<Binding>>,
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,
@@ -156,6 +160,7 @@ impl ObjectImpl for ClientRow {
                     .param_types([u32::static_type()])
                     .build(),
                 Signal::builder("request-send-files").build(),
+                Signal::builder("request-send-clipboard-files").build(),
                 Signal::builder("request-send-files-paths")
                     .param_types([Vec::<String>::static_type()])
                     .build(),
@@ -185,6 +190,12 @@ impl ClientRow {
     #[template_callback]
     fn handle_request_send_files(&self, _button: &Button) {
         self.obj().emit_by_name::<()>("request-send-files", &[]);
+    }
+
+    #[template_callback]
+    fn handle_request_send_clipboard_files(&self, _button: &Button) {
+        self.obj()
+            .emit_by_name::<()>("request-send-clipboard-files", &[]);
     }
 
     fn handle_port_changed(&self, port_entry: &Entry) {
@@ -256,11 +267,34 @@ impl ClientRow {
         self.enable_switch.unblock_signal(handler);
     }
 
-    pub(super) fn set_dns_state(&self, resolved: bool) {
-        if resolved {
+    pub(super) fn set_connection_state(&self, connected: bool) {
+        if connected {
             self.dns_button.set_css_classes(&["success"])
         } else {
             self.dns_button.set_css_classes(&["warning"])
+        }
+    }
+
+    /// The "controllable" indicator, distinct from the "connected" dot
+    /// above: it reflects the pong `alive` flag — whether the peer can
+    /// actually accept input right now (Accessibility granted, not asleep,
+    /// backend not `dummy`). Green when controllable; dimmed otherwise, with a
+    /// tooltip that explains the "connected but not pilotable" case so the user
+    /// isn't surprised by a refused cross.
+    pub(super) fn set_controllable_state(&self, controllable: bool) {
+        let indicator = &self.controllable_indicator;
+        indicator.remove_css_class("success");
+        indicator.remove_css_class("dim-label");
+        if controllable {
+            indicator.add_css_class("success");
+            indicator.set_tooltip_text(Some("Controllable — this machine can accept input"));
+        } else {
+            indicator.add_css_class("dim-label");
+            indicator.set_tooltip_text(Some(
+                "Not controllable — reachable for clipboard/files, but can't be piloted right \
+                 now (asleep, input permission revoked, or no emulation backend). Crossing to it \
+                 is blocked until it can accept input.",
+            ));
         }
     }
 }

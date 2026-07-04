@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -74,6 +75,8 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// set the dedicated snap-back / return bind
+    SetReturnBind(Vec<scancode::Linux>),
 }
 
 impl Capture {
@@ -81,6 +84,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        return_bind: Vec<scancode::Linux>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -91,10 +95,13 @@ impl Capture {
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
             conn,
+            cross_cooldown: Default::default(),
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
+            return_bind: Rc::new(RefCell::new(return_bind)),
             state: Default::default(),
+            waiting_since: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -150,6 +157,10 @@ impl Capture {
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
+
+    pub(crate) fn set_return_bind(&mut self, bind: Vec<scancode::Linux>) {
+        let _ = self.request_tx.send(CaptureRequest::SetReturnBind(bind));
+    }
 }
 
 /// debounce a statement `$st`, i.e. the statement is executed only if the
@@ -175,10 +186,27 @@ struct CaptureTask {
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
     conn: LanMouseConnection,
+    /// per-client instant until which we refuse to (re)cross onto a client
+    /// that just failed to accept input (unreachable / unresolved / dropped
+    /// mid-handshake). Without this, the pointer hitting the edge of an
+    /// unreachable client spins enter->send-fails->release->enter hundreds of
+    /// times a second. We instead back off for `CROSS_RETRY_COOLDOWN`
+    /// and let the pointer stay local, retrying only once per interval so a
+    /// client that comes back online is picked up again.
+    cross_cooldown: HashMap<CaptureHandle, Instant>,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
+    return_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    /// when the current capture entered `WaitingForAck`, i.e. the pointer has
+    /// crossed onto a client and grabbed local input but the client hasn't
+    /// acknowledged the handshake yet. The watchdog auto-releases if this
+    /// exceeds `ACK_TIMEOUT` so a client that never acks (transport up but
+    /// emulation wedged / packets dropped) can't trap the cursor at the edge
+    /// with only the release-bind to recover. `None` once acked or
+    /// released.
+    waiting_since: Option<Instant>,
 }
 
 impl CaptureTask {
@@ -227,6 +255,9 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::SetReturnBind(bind) => {
+                            self.return_bind.borrow_mut().clone_from(&bind);
+                        }
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
@@ -266,6 +297,7 @@ impl CaptureTask {
         // ClientEntered for the same handle.
         if let Some(handle) = self.active_client.take() {
             self.state = State::default();
+            self.waiting_since = None;
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
@@ -292,12 +324,15 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        let mut watchdog = tokio::time::interval(WATCHDOG_TICK);
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
                 },
+                _ = watchdog.tick() => self.check_ack_watchdog(capture).await?,
                 (handle, event) = self.conn.recv() => {
                     if let Some(active) = self.active_client {
                         if handle != active {
@@ -312,6 +347,11 @@ impl CaptureTask {
                         ProtoEvent::Ack(_) => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
+                            // handshake completed: disarm the trap watchdog
+                            self.waiting_since = None;
+                            // a healthy handshake clears any prior cross backoff
+                            // so a client that recovered isn't held off
+                            self.cross_cooldown.remove(&handle);
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
@@ -344,6 +384,9 @@ impl CaptureTask {
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
+                    CaptureRequest::SetReturnBind(bind) => {
+                        self.return_bind.borrow_mut().clone_from(&bind);
+                    }
                 },
                 _ = self.cancellation_token.cancelled() => break,
             }
@@ -359,8 +402,23 @@ impl CaptureTask {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
 
-        if capture.keys_pressed(&self.release_bind.borrow()) {
+        let release_pressed = {
+            let release_bind = self.release_bind.borrow();
+            bind_triggered(&release_bind, |b| capture.keys_pressed(b))
+        };
+        if release_pressed {
             log::info!("releasing capture: release-bind pressed");
+            return self.release_capture(capture).await;
+        }
+
+        // Dedicated snap-back / return bind: a separate, opt-in
+        // convenience shortcut that returns control home.
+        let snap_back = {
+            let return_bind = self.return_bind.borrow();
+            bind_triggered(&return_bind, |b| capture.keys_pressed(b))
+        };
+        if snap_back {
+            log::info!("releasing capture: return-bind (snap-back) pressed");
             return self.release_capture(capture).await;
         }
 
@@ -400,7 +458,35 @@ impl CaptureTask {
                 );
                 return self.release_capture(capture).await;
             }
+            // Back off from a client that just failed to accept input
+            // (unreachable / unresolved / dropped mid-handshake). Without
+            // this the pointer pinned against its edge spins
+            // enter->send-fails->release->enter hundreds of times a second
+            //. We stay local until the cooldown elapses, then retry
+            // once — so a client that comes back online is picked up again.
+            if in_cross_cooldown(&self.cross_cooldown, handle, Instant::now()) {
+                debounce!(
+                    PREV_LOG_COOLDOWN,
+                    Duration::from_millis(500),
+                    log::debug!(
+                        "not crossing onto client {handle}: backing off after a \
+                         recent failed connection attempt"
+                    )
+                );
+                return self.release_capture(capture).await;
+            }
+            // Direct edge-to-edge switch (A→B) with no intervening release:
+            // clean up the outgoing client first (drain held keys as key-ups +
+            // zero modifiers + Leave + ClientLeft) so it isn't left with
+            // phantom-held modifiers until its watchdog times out. We
+            // keep the local capture held — control moves straight to B — so
+            // this is `cleanup_active_client`, not `release_capture`. A no-op
+            // when nothing was active (the plain local→B cross).
+            self.cleanup_active_client(capture).await;
             self.state = State::WaitingForAck;
+            // start the dead-man's-switch clock: if the client doesn't ack
+            // within `ACK_TIMEOUT`, the watchdog auto-releases the grab.
+            self.waiting_since = Some(Instant::now());
             self.active_client.replace(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
@@ -450,6 +536,11 @@ impl CaptureTask {
             // being observably left in `Sending` after the client is gone.
             let was_active = self.active_client.take();
             self.state = State::WaitingForAck;
+            self.waiting_since = None;
+            // arm the cross backoff so we don't immediately re-enter this
+            // client on the next edge hit
+            self.cross_cooldown
+                .insert(handle, Instant::now() + CROSS_RETRY_COOLDOWN);
             // `ActiveClientLost` drives the desktop notification; the
             // control-location indicator instead listens for
             // `ClientLeft`, so emit that too — directly rather than via
@@ -467,7 +558,49 @@ impl CaptureTask {
         Ok(())
     }
 
-    async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+    /// Dead-man's switch: if the pointer has been grabbed and waiting for
+    /// the client's handshake ack longer than `ACK_TIMEOUT`, release the grab
+    /// locally so a client that never acks — transport up but emulation wedged,
+    /// or its ack silently dropped — can't confine the cursor at the screen
+    /// edge and swallow all input until the user hunts for the release-bind.
+    /// The client is backed off (`cross_cooldown`) like an unreachable one so
+    /// the next edge hit doesn't immediately re-trap the pointer, and reported
+    /// lost so the frontend/notification reflects it.
+    async fn check_ack_watchdog(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        if !ack_watchdog_expired(self.state, self.waiting_since, Instant::now()) {
+            return Ok(());
+        }
+        if let Some(handle) = self.active_client {
+            log::warn!(
+                "releasing capture: client {handle} did not acknowledge within \
+                 {ACK_TIMEOUT:?}; auto-releasing so the cursor isn't trapped at the \
+                 screen edge"
+            );
+            self.cross_cooldown
+                .insert(handle, Instant::now() + CROSS_RETRY_COOLDOWN);
+            self.event_tx
+                .send(ICaptureEvent::ActiveClientLost(
+                    handle,
+                    DeviceLostReason::Unreachable,
+                ))
+                .expect("channel closed");
+        }
+        // release_capture clears `waiting_since`, drains held keys, and emits
+        // `ClientLeft` (balancing the earlier `ClientEntered`).
+        self.release_capture(capture).await
+    }
+
+    /// Drain the held-key/modifier state and notify the currently-active
+    /// client (if any) that control is leaving it: synthesized key-ups for
+    /// every still-pressed key, a zeroed modifier mask, a `Leave`, and a
+    /// `ClientLeft` for the frontend. Takes the client out of `active_client`.
+    ///
+    /// This is the cleanup half of [`release_capture`], split out so it can
+    /// also run on a *direct* edge-to-edge switch (A→B) where the pointer never
+    /// returns local: the outgoing client must still be cleaned up, but
+    /// the local capture stays held for the incoming client. Callers that want
+    /// the pointer back on this machine must call `capture.release()` after.
+    async fn cleanup_active_client(&mut self, capture: &mut InputCapture) {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Synthesize key-up events for every key still held in the
@@ -510,12 +643,18 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
 
-            // Control has returned to this machine — let the frontend clear
-            // its control-location indicator.
+            // Control has left this client — let the frontend clear its
+            // control-location indicator (paired with `ClientEntered`).
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
         }
+    }
+
+    async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        // whatever the reason for releasing, we're no longer waiting on an ack
+        self.waiting_since = None;
+        self.cleanup_active_client(capture).await;
         capture.release().await
     }
 }
@@ -523,6 +662,40 @@ impl CaptureTask {
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
     static PREV_LOG_UNUSABLE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PREV_LOG_COOLDOWN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// how long to wait before retrying a cross onto a client that just failed to
+/// accept input, so an unreachable/unresolved client doesn't busy-loop the
+/// pointer at its screen edge.
+const CROSS_RETRY_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// dead-man's switch: how long the pointer may stay grabbed in `WaitingForAck`
+/// (crossed onto a client but not yet acknowledged) before we auto-release it
+/// locally. Without this, a client whose transport is up but whose emulation is
+/// wedged (or whose ack is silently dropped) confines the cursor and swallows
+/// all input until the user finds the release-bind.
+const ACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// how often the capture watchdog checks the `WaitingForAck` dwell time.
+const WATCHDOG_TICK: Duration = Duration::from_millis(200);
+
+/// whether `handle` is still within its cross-retry backoff window at `now`.
+fn in_cross_cooldown(
+    cooldown: &HashMap<CaptureHandle, Instant>,
+    handle: CaptureHandle,
+    now: Instant,
+) -> bool {
+    cooldown.get(&handle).is_some_and(|&until| now < until)
+}
+
+/// whether the ack watchdog should fire: we're still `WaitingForAck` and the
+/// pointer has been grabbed without an ack for at least `ACK_TIMEOUT`.
+/// Once acked (`state == Sending`) or released (`waiting_since == None`) it
+/// never fires.
+fn ack_watchdog_expired(state: State, waiting_since: Option<Instant>, now: Instant) -> bool {
+    state == State::WaitingForAck
+        && waiting_since.is_some_and(|since| now.duration_since(since) >= ACK_TIMEOUT)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -539,6 +712,21 @@ fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
         lan_mouse_ipc::Position::Top => input_capture::Position::Top,
         lan_mouse_ipc::Position::Bottom => input_capture::Position::Bottom,
     }
+}
+
+/// Whether a release-style key bind (the emergency `release_bind` or the
+/// dedicated snap-back `return_bind`) should fire and return control
+/// home.
+///
+/// An empty bind means the shortcut is disabled — this must be treated as
+/// "never fire" rather than delegated to the key check, because the underlying
+/// `keys_pressed(&[])` is vacuously `true` (every key in an empty set is
+/// pressed) and would otherwise release capture on *every* input event.
+fn bind_triggered(
+    bind: &[scancode::Linux],
+    keys_pressed: impl FnOnce(&[scancode::Linux]) -> bool,
+) -> bool {
+    !bind.is_empty() && keys_pressed(bind)
 }
 
 fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
@@ -568,5 +756,94 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::scancode::Linux::{KeyHome, KeyLeftAlt, KeyLeftCtrl};
+
+    #[test]
+    fn bind_disabled_when_empty() {
+        // an empty bind is "disabled" and must never fire, even though the
+        // underlying key check is vacuously true for an empty set. This guards
+        // both release_bind and return_bind against `release_bind = []`.
+        assert!(!bind_triggered(&[], |_| true));
+        assert!(!bind_triggered(&[], |_| false));
+    }
+
+    #[test]
+    fn bind_fires_only_when_all_keys_pressed() {
+        let bind = [KeyLeftCtrl, KeyLeftAlt, KeyHome];
+        // the bind is forwarded verbatim to the key check
+        assert!(bind_triggered(&bind, |b| {
+            assert_eq!(b, bind);
+            true
+        }));
+        assert!(!bind_triggered(&bind, |_| false));
+    }
+
+    #[test]
+    fn cross_cooldown_gates_reentry() {
+        let now = Instant::now();
+        let mut cooldown = HashMap::new();
+
+        // no entry -> may cross
+        assert!(!in_cross_cooldown(&cooldown, 0, now));
+
+        // arm the backoff for handle 0
+        cooldown.insert(0, now + CROSS_RETRY_COOLDOWN);
+        assert!(in_cross_cooldown(&cooldown, 0, now));
+        // an unrelated client is unaffected
+        assert!(!in_cross_cooldown(&cooldown, 1, now));
+        // still blocked just before expiry, free once it elapses
+        assert!(in_cross_cooldown(
+            &cooldown,
+            0,
+            now + CROSS_RETRY_COOLDOWN - Duration::from_millis(1)
+        ));
+        assert!(!in_cross_cooldown(
+            &cooldown,
+            0,
+            now + CROSS_RETRY_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn ack_watchdog_fires_only_after_timeout_while_waiting() {
+        let start = Instant::now();
+
+        // not grabbed / not waiting on an ack -> never fires
+        assert!(!ack_watchdog_expired(State::WaitingForAck, None, start));
+        assert!(!ack_watchdog_expired(
+            State::Sending,
+            Some(start),
+            start + ACK_TIMEOUT * 2
+        ));
+
+        // grabbed and waiting: blocked until the timeout elapses, then fires
+        assert!(!ack_watchdog_expired(
+            State::WaitingForAck,
+            Some(start),
+            start
+        ));
+        assert!(!ack_watchdog_expired(
+            State::WaitingForAck,
+            Some(start),
+            start + ACK_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(ack_watchdog_expired(
+            State::WaitingForAck,
+            Some(start),
+            start + ACK_TIMEOUT
+        ));
+
+        // once acked (Sending) the same dwell time no longer trips it
+        assert!(!ack_watchdog_expired(
+            State::Sending,
+            Some(start),
+            start + ACK_TIMEOUT
+        ));
     }
 }

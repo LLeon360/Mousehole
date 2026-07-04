@@ -66,6 +66,35 @@ impl ShelfContent {
     }
 }
 
+/// Which screen edge a peer sits on, relative to the machine describing it.
+/// Carried by [`DataMsg::ReciprocalPosition`] so two paired machines agree on
+/// their shared edge instead of each configuring it independently.
+///
+/// Kept as a self-contained enum (rather than reusing `lan_mouse_ipc::Position`)
+/// so the `lan-mouse-share` crate stays free of an IPC dependency; `Service`
+/// converts to/from its own `Position` at the boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EdgePosition {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl EdgePosition {
+    /// The edge as seen from the other side of the same shared boundary: a peer
+    /// on my `Left` has me on its `Right`, and so on. Used to derive the
+    /// position each side should assign the other so the edge geometry matches.
+    pub fn opposite(self) -> Self {
+        match self {
+            EdgePosition::Left => EdgePosition::Right,
+            EdgePosition::Right => EdgePosition::Left,
+            EdgePosition::Top => EdgePosition::Bottom,
+            EdgePosition::Bottom => EdgePosition::Top,
+        }
+    }
+}
+
 /// A single data-plane message exchanged between two peers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum DataMsg {
@@ -98,6 +127,29 @@ pub enum DataMsg {
     /// of existing messages (clipboard / file transfer) stable for peers running
     /// an older build.
     ShelfItem(ShelfContent),
+    /// data-plane liveness probe. Sent periodically to every peer that
+    /// negotiated the heartbeat ALPN (`channel::DATA_PLANE_ALPN`); the receiver
+    /// answers with a [`DataMsg::Pong`]. Lets a peer detect a silently-dead
+    /// connection (abrupt power-off / cable pull, where TCP never sends a FIN)
+    /// by timing out on the absence of any inbound frame. Crucially it is
+    /// only ever sent to peers that advertised support via ALPN, so a peer
+    /// running an older build (no ALPN) is never sent a `Ping`/`Pong` it
+    /// couldn't decode — keeping mixed-version connections alive.
+    Ping,
+    /// reply to a [`DataMsg::Ping`].
+    Pong,
+    /// the sender's view of where *this* receiver should place *the sender* on
+    /// screen, so both machines agree on their shared edge. Sent whenever
+    /// a machine changes a peer's position locally; the receiver applies it
+    /// verbatim to that peer and does not echo it back.
+    ///
+    /// NOTE: appended last for the same `bincode` positional-index compatibility
+    /// reason as `ShelfItem` above. An older peer that cannot decode this variant
+    /// keeps its independently-configured position, but note the decode error
+    /// closes its data-plane connection (the reader loop treats any decode error
+    /// as a close); the automatic redial re-establishes it, so the disruption is
+    /// transient and only recurs on an actual position change.
+    ReciprocalPosition(EdgePosition),
 }
 
 /// Errors that can occur while framing/deframing [`DataMsg`]s.
@@ -184,6 +236,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_roundtrip() {
+        assert!(matches!(roundtrip(DataMsg::Ping).await, DataMsg::Ping));
+        assert!(matches!(roundtrip(DataMsg::Pong).await, DataMsg::Pong));
+    }
+
+    #[tokio::test]
     async fn rejects_oversized_length_prefix() {
         let mut buf: &[u8] = &(MAX_FRAME_SIZE + 1).to_be_bytes()[..];
         let err = read_frame(&mut buf).await.expect_err("should reject");
@@ -265,5 +323,36 @@ mod tests {
             tag(DataMsg::ShelfItem(ShelfContent::Text(String::new()))),
             5
         );
+        assert_eq!(tag(DataMsg::Ping), 6);
+        assert_eq!(tag(DataMsg::Pong), 7);
+        assert_eq!(tag(DataMsg::ReciprocalPosition(EdgePosition::Left)), 8);
+    }
+
+    #[tokio::test]
+    async fn reciprocal_position_roundtrip() {
+        for pos in [
+            EdgePosition::Left,
+            EdgePosition::Right,
+            EdgePosition::Top,
+            EdgePosition::Bottom,
+        ] {
+            match roundtrip(DataMsg::ReciprocalPosition(pos)).await {
+                DataMsg::ReciprocalPosition(got) => assert_eq!(got, pos),
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn edge_position_opposite_is_involutive() {
+        for pos in [
+            EdgePosition::Left,
+            EdgePosition::Right,
+            EdgePosition::Top,
+            EdgePosition::Bottom,
+        ] {
+            assert_eq!(pos.opposite().opposite(), pos);
+            assert_ne!(pos.opposite(), pos);
+        }
     }
 }

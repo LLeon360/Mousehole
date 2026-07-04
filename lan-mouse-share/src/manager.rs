@@ -8,10 +8,10 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::{ClientConfig, ServerConfig};
@@ -21,16 +21,31 @@ use tokio::task::{JoinHandle, spawn_local};
 use crate::channel as transport;
 use crate::channel::Connection;
 use crate::clipboard::{Clipboard, Image};
-use crate::protocol::{self, DataMsg, ShelfContent};
+use crate::clipboard_files::FileClipboardError;
+use crate::protocol::{self, DataMsg, EdgePosition, ShelfContent};
 use crate::shelf::{self, Shelf};
 use crate::transfer::{self, IncomingBatch};
 
-/// how often the local clipboard is polled for changes
+/// how often the local clipboard is polled for changes, and the tick on which
+/// desired-but-unconnected peers are re-dialed (subject to per-peer backoff)
 const POLL_INTERVAL: Duration = Duration::from_millis(700);
-/// delay between outbound dial attempts
-const RETRY_DELAY: Duration = Duration::from_secs(3);
-/// number of dial attempts before giving up (peer may simply be offline)
-const DIAL_ATTEMPTS: usize = 5;
+/// first delay after a failed dial before it is re-armed on a poll tick
+const DIAL_BACKOFF_MIN: Duration = Duration::from_secs(1);
+/// cap on the exponential per-peer dial backoff, so a peer that is simply
+/// offline is retried at most this often (rather than giving up entirely)
+const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Grace window after a connection is registered during which a *more canonical*
+/// duplicate may still replace it, so a simultaneous mutual dial converges onto
+/// one socket. Once a connection has survived this long it is treated as the
+/// live one and any later duplicate is dropped instead of tearing it down — this
+/// is what stops the connect/disconnect flap.
+const DEDUP_GRACE: Duration = Duration::from_millis(750);
+/// A `Ping` is enqueued to every peer on each poll tick; if no frame (a `Pong`,
+/// or any real traffic) is received from a peer within this window the
+/// connection is declared dead and torn down, flipping status and driving a
+/// reconnect. Comfortably larger than several `POLL_INTERVAL`s so a single
+/// dropped ping doesn't cause a false disconnect.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Whether local clipboard changes are broadcast to peers automatically.
 ///
@@ -75,6 +90,13 @@ pub enum ShareEvent {
     /// the clipboard shelf changed (item pushed/removed/pinned, locally or from
     /// a peer). Carries a snapshot of the current entries, newest first.
     ShelfChanged(Vec<ShelfItemInfo>),
+    /// the peer with this fingerprint told us where it wants to sit on our
+    /// screen. The service applies `pos` to that peer's client without
+    /// echoing it back, so both machines converge on the same shared edge.
+    ReciprocalPositionReceived {
+        fingerprint: String,
+        pos: EdgePosition,
+    },
 }
 
 /// Frontend-facing description of one shelf entry (never the raw image bytes).
@@ -89,14 +111,22 @@ pub struct ShelfItemInfo {
 }
 
 enum ShareCmd {
-    /// ensure a reliable channel to `addr` exists (dial if necessary)
+    /// ensure a reliable channel to `addr` exists (dial if necessary, and keep
+    /// re-dialing with backoff until it does)
     EnsurePeer(SocketAddr),
+    /// stop re-dialing `addr` (the client was deactivated / removed). Any live
+    /// connection is left intact until it drops on its own.
+    StopPeer(SocketAddr),
     /// rebind the inbound TCP listener to a new port (follows the input plane)
     ChangePort(u16),
     /// stream the given files to every connected peer
     SendFiles(Vec<PathBuf>),
     /// stream the given files only to the peer with this fingerprint
     SendFilesTo(String, Vec<PathBuf>),
+    /// read the file list off the OS clipboard and stream it (`None` =>
+    /// broadcast, `Some(fingerprint)` => directed). The blocking clipboard read
+    /// runs on a worker thread so it never stalls the event loop.
+    SendClipboardFiles { to: Option<String> },
     /// switch automatic vs on-demand outbound clipboard sync
     SetClipboardSyncMode(ClipboardSyncMode),
     /// broadcast the current clipboard contents now (on-demand trigger)
@@ -111,6 +141,9 @@ enum ShareCmd {
     PinShelfItem(u64, bool),
     /// clear all non-pinned shelf entries
     ClearShelf,
+    /// tell the peer with this fingerprint where it should place us on its
+    /// screen, so both sides agree on the shared edge
+    SendReciprocalPosition(String, EdgePosition),
     /// shut the data plane down
     Shutdown,
 }
@@ -133,6 +166,15 @@ const PEER_QUEUE_BOUND: usize = 32;
 /// is latest-wins, so a tiny depth is plenty; broadcasts drop rather than block.
 const CONTROL_QUEUE_BOUND: usize = 8;
 
+/// Per-peer exponential backoff for re-dialing. Kept keyed by dial address in
+/// the main loop; reset once a connection to that address establishes.
+struct DialBackoff {
+    /// earliest instant the next dial to this address may be started
+    next_attempt: Instant,
+    /// current delay, doubled on each consecutive failure up to `DIAL_BACKOFF_MAX`
+    delay: Duration,
+}
+
 struct Peer {
     // Two priority classes share the peer's single TLS stream via separate
     // bounded queues, drained by one writer that prefers `control_tx`. This keeps
@@ -153,6 +195,21 @@ struct Peer {
     /// address we dialed for this peer, if any — used to avoid redundant dials
     /// to an already-connected peer.
     addr: Option<SocketAddr>,
+    /// the peer's real IP (source IP of the socket, dialed or inbound). Used to
+    /// suppress redundant outbound dials to a peer we already have a live
+    /// connection to, even when that connection is inbound-only.
+    remote_ip: IpAddr,
+    /// when this connection was registered, for the dedup grace window.
+    since: Instant,
+    /// last instant any frame was received on this connection (incl. `Pong`).
+    /// A connection with no inbound frame for `HEARTBEAT_TIMEOUT` is considered
+    /// dead even if the socket never closed (silent peer death).
+    last_seen: Instant,
+    /// whether the peer negotiated the data-plane heartbeat ALPN, i.e. it
+    /// understands `DataMsg::Ping`/`Pong`. Only such peers are probed and
+    /// heartbeat-timed-out; an older peer (no ALPN) is never sent a `Ping` it
+    /// couldn't decode, so mixed-version connections stay up.
+    heartbeat_capable: bool,
 }
 
 /// Handle to the data-plane task. Cheap to construct; never fails the daemon
@@ -206,9 +263,16 @@ impl ShareManager {
         }
     }
 
-    /// Ensure a reliable channel to `addr` exists (dials if not already).
+    /// Ensure a reliable channel to `addr` exists (dials if not already, and
+    /// keeps re-dialing with backoff until one is established).
     pub fn ensure_peer(&self, addr: SocketAddr) {
         let _ = self.cmd_tx.send(ShareCmd::EnsurePeer(addr));
+    }
+
+    /// Stop re-dialing `addr` (e.g. its client was deactivated or removed). A
+    /// live connection is left intact until it drops on its own.
+    pub fn stop_peer(&self, addr: SocketAddr) {
+        let _ = self.cmd_tx.send(ShareCmd::StopPeer(addr));
     }
 
     /// Stream `paths` to every currently connected peer. In the common
@@ -221,6 +285,15 @@ impl ShareManager {
     /// `fingerprint` (directed quickshare to a specific client).
     pub fn send_files_to(&self, fingerprint: String, paths: Vec<PathBuf>) {
         let _ = self.cmd_tx.send(ShareCmd::SendFilesTo(fingerprint, paths));
+    }
+
+    /// Read the files currently on the OS clipboard and stream them — to every
+    /// connected peer when `to` is `None`, or to the peer with the given
+    /// fingerprint otherwise ("copy files to send"). The clipboard read happens
+    /// on the data-plane task (on a blocking worker thread), keeping the
+    /// potentially-blocking syscall off the service's event loop.
+    pub fn send_clipboard_files(&self, to: Option<String>) {
+        let _ = self.cmd_tx.send(ShareCmd::SendClipboardFiles { to });
     }
 
     /// Rebind the inbound TCP listener to `port`, keeping the data plane on the
@@ -266,6 +339,17 @@ impl ShareManager {
         let _ = self.cmd_tx.send(ShareCmd::ClearShelf);
     }
 
+    /// Tell the peer with `fingerprint` where it should place *us* on its
+    /// screen, so both machines agree on their shared edge. Best-effort:
+    /// if the peer is not connected the update is simply dropped (each side's
+    /// own position still applies locally). Callers pass the *opposite* of the
+    /// position they just set for that peer.
+    pub fn send_reciprocal_position(&self, fingerprint: String, pos: EdgePosition) {
+        let _ = self
+            .cmd_tx
+            .send(ShareCmd::SendReciprocalPosition(fingerprint, pos));
+    }
+
     /// Await the next data-plane event (pends forever when idle/disabled).
     pub async fn event(&mut self) -> ShareEvent {
         match self.event_rx.recv().await {
@@ -305,6 +389,12 @@ async fn run(
     let mut connecting: HashSet<SocketAddr> = HashSet::new();
     // addresses of peers we already dialed and connected to
     let mut connected: HashSet<SocketAddr> = HashSet::new();
+    // addresses we want to keep a data-plane connection to: re-dialed on each
+    // poll tick (with per-address backoff) until connected, so a peer that was
+    // offline at startup or dropped later reconnects without an app restart
+    let mut desired: HashSet<SocketAddr> = HashSet::new();
+    // per-address exponential backoff for those re-dials
+    let mut backoff: HashMap<SocketAddr, DialBackoff> = HashMap::new();
     // per-representation hashes of the last clipboard content sent or received,
     // to avoid echoing
     let mut clip = ClipHashes::default();
@@ -321,6 +411,11 @@ async fn run(
     // monotonic source of outbound batch ids
     let mut next_batch: u64 = 0;
 
+    // results of `SendClipboardFiles` clipboard reads, sent back from a blocking
+    // worker thread (so a `tokio` channel, not the loop-local one)
+    let (clip_read_tx, mut clip_read_rx) =
+        bounded::unbounded_channel::<(Option<String>, Result<Vec<PathBuf>, FileClipboardError>)>();
+
     let mut poll = tokio::time::interval(POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -328,14 +423,21 @@ async fn run(
         tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
                 Some(ShareCmd::EnsurePeer(addr)) => {
-                    if !connecting.contains(&addr) && !connected.contains(&addr) {
-                        connecting.insert(addr);
-                        let client_config = client_config.clone();
-                        let conn_tx = conn_tx.clone();
-                        spawn_local(async move {
-                            let _ = conn_tx.send(dial_with_retry(addr, client_config).await);
-                        });
-                    }
+                    desired.insert(addr);
+                    maybe_dial(
+                        addr,
+                        &mut connecting,
+                        &connected,
+                        &peers,
+                        &mut backoff,
+                        &client_config,
+                        &conn_tx,
+                        Instant::now(),
+                    );
+                }
+                Some(ShareCmd::StopPeer(addr)) => {
+                    desired.remove(&addr);
+                    backoff.remove(&addr);
                 }
                 Some(ShareCmd::ChangePort(new_port)) => {
                     if let Some(task) = accept_task.take() {
@@ -345,37 +447,20 @@ async fn run(
                         spawn_accept(new_port, server_config.clone(), conn_tx.clone()).await;
                 }
                 Some(ShareCmd::SendFiles(paths)) => {
-                    // snapshot every connected peer's bulk queue; the stream task
-                    // pushes each framed message to all of them. Files use the
-                    // bulk queue so they don't starve clipboard updates.
-                    let targets: Vec<bounded::Sender<Arc<DataMsg>>> =
-                        peers.values().map(|p| p.bulk_tx.clone()).collect();
-                    if targets.is_empty() {
-                        // surface this to the frontend; otherwise a send with no
-                        // paired machine looks like a silent no-op (no toast).
-                        log::warn!("send-files: no connected peer to send to");
-                        let _ = event_tx.send(ShareEvent::FilesSendFailed(
-                            "no connected peer to send to".into(),
-                        ));
-                    } else {
-                        let batch = next_batch;
-                        next_batch += 1;
-                        spawn_send_batch(batch, paths, targets, event_tx.clone());
-                    }
+                    dispatch_send(None, paths, &peers, &mut next_batch, &event_tx);
                 }
-                Some(ShareCmd::SendFilesTo(fp, paths)) => match peers.get(&fp) {
-                    Some(peer) => {
-                        let batch = next_batch;
-                        next_batch += 1;
-                        spawn_send_batch(batch, paths, vec![peer.bulk_tx.clone()], event_tx.clone());
-                    }
-                    None => {
-                        log::warn!("send-files: peer {fp} is not connected");
-                        let _ = event_tx.send(ShareEvent::FilesSendFailed(format!(
-                            "peer {fp} is not connected"
-                        )));
-                    }
-                },
+                Some(ShareCmd::SendFilesTo(fp, paths)) => {
+                    dispatch_send(Some(fp), paths, &peers, &mut next_batch, &event_tx);
+                }
+                Some(ShareCmd::SendClipboardFiles { to }) => {
+                    // read the clipboard on a blocking worker (the Linux helpers
+                    // shell out to wl-paste/xclip) and hand the result back to
+                    // this loop, which owns `peers`, via `clip_read_tx`.
+                    let clip_read_tx = clip_read_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = clip_read_tx.send((to, crate::clipboard_files::get_files()));
+                    });
+                }
                 Some(ShareCmd::SetClipboardSyncMode(mode)) => {
                     if clip_mode != mode {
                         log::info!("clipboard sync mode -> {mode:?}");
@@ -383,27 +468,15 @@ async fn run(
                     }
                 }
                 Some(ShareCmd::SyncClipboardNow) => {
-                    sync_clipboard_now(
-                        &clipboard,
-                        &mut peers,
-                        &mut connecting,
-                        &mut connected,
-                        &client_config,
-                        &conn_tx,
-                        &mut clip,
-                        &event_tx,
-                    )
-                    .await
+                    sync_clipboard_now(&clipboard, &mut peers, &mut connected, &mut clip, &event_tx)
+                        .await
                 }
                 Some(ShareCmd::PushClipboardToShelf) => {
                     push_clipboard_to_shelf(
                         &clipboard,
                         &mut shelf,
                         &mut peers,
-                        &mut connecting,
                         &mut connected,
-                        &client_config,
-                        &conn_tx,
                         &mut clip,
                         &event_tx,
                     )
@@ -427,19 +500,63 @@ async fn run(
                         emit_shelf_changed(&shelf, &event_tx);
                     }
                 }
+                Some(ShareCmd::SendReciprocalPosition(fp, pos)) => {
+                    // Directed control message: goes on the peer's high-priority
+                    // control queue (never behind file chunks). Best-effort —
+                    // an unconnected/full/dead peer simply misses it and re-syncs
+                    // on the next local position change.
+                    match peers.get(&fp) {
+                        Some(peer) => {
+                            let msg = Arc::new(DataMsg::ReciprocalPosition(pos));
+                            match peer.control_tx.try_send(msg) {
+                                Ok(()) => {}
+                                Err(bounded::error::TrySendError::Full(_)) => log::debug!(
+                                    "peer {fp} control queue full; dropping position update"
+                                ),
+                                Err(bounded::error::TrySendError::Closed(_)) => {
+                                    // Writer task gone → socket dead; drop the peer
+                                    // (the poll-tick re-dial will reconnect it).
+                                    remove_peer(&fp, &mut peers, &mut connected, &event_tx);
+                                }
+                            }
+                        }
+                        None => log::debug!("reciprocal-position: peer {fp} not connected"),
+                    }
+                }
                 Some(ShareCmd::Shutdown) | None => break,
+            },
+            clip_read = clip_read_rx.recv() => if let Some((to, result)) = clip_read {
+                match result {
+                    Ok(paths) => dispatch_send(to, paths, &peers, &mut next_batch, &event_tx),
+                    Err(e) => {
+                        log::warn!("copy-files-to-send: {e}");
+                        let _ = event_tx.send(ShareEvent::FilesSendFailed(format!(
+                            "no files on the clipboard to send ({e})"
+                        )));
+                    }
+                }
             },
             established = conn_rx.recv() => match established {
                 Some(Established::Conn(conn, dialed)) => {
                     connecting.remove(&conn.peer);
+                    // a connection to this address (or the peer behind it) now
+                    // exists — reset its dial backoff
+                    backoff.remove(&conn.peer);
                     let id = next_id;
                     next_id += 1;
                     register_connection(
                         conn, dialed, id, &our_fingerprint,
                         &mut peers, &mut connected, &inbound_tx, &event_tx,
+                        Instant::now(),
                     );
                 }
-                Some(Established::DialFailed(addr)) => { connecting.remove(&addr); }
+                Some(Established::DialFailed(addr)) => {
+                    connecting.remove(&addr);
+                    // arm/extend the backoff so the poll-tick re-dial waits
+                    // increasingly long for a peer that's simply offline,
+                    // rather than either giving up or hammering it.
+                    bump_backoff(&mut backoff, addr, Instant::now());
+                }
                 None => {}
             },
             inbound = inbound_rx.recv() => {
@@ -449,15 +566,9 @@ async fn run(
                             // only act on a disconnect from the *current* connection;
                             // a superseded connection's reader is ignored.
                             if peers.get(&fp).is_some_and(|p| p.id == id) {
-                                handle_disconnect(
-                                    &fp,
-                                    &mut peers,
-                                    &mut connecting,
-                                    &mut connected,
-                                    &client_config,
-                                    &conn_tx,
-                                    &event_tx,
-                                );
+                                // reconnect (for peers we dialed) is handled by
+                                // the poll-tick re-dial via `desired`.
+                                remove_peer(&fp, &mut peers, &mut connected, &event_tx);
                                 // drop any in-flight inbound transfers from this peer;
                                 // a FileEnd can no longer arrive on the dead connection
                                 let stale: Vec<_> = batches
@@ -472,7 +583,25 @@ async fn run(
                                 }
                             }
                         }
-                        Some(msg) => match msg {
+                        Some(msg) => {
+                            // any frame from the current connection proves it is
+                            // still alive — refresh the heartbeat deadline.
+                            if let Some(p) = peers.get_mut(&fp) {
+                                if p.id == id {
+                                    p.last_seen = Instant::now();
+                                }
+                            }
+                            match msg {
+                            DataMsg::Ping => {
+                                // answer liveness probes on the priority queue so
+                                // they aren't starved behind a large file transfer
+                                if let Some(p) = peers.get(&fp) {
+                                    let _ = p.control_tx.try_send(Arc::new(DataMsg::Pong));
+                                }
+                            }
+                            // `Pong` needs no handling beyond the `last_seen`
+                            // refresh above.
+                            DataMsg::Pong => {}
                             DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } => {
                                 apply_inbound(msg, &clipboard, &mut clip, &event_tx).await
                             }
@@ -489,24 +618,73 @@ async fn run(
                                     );
                                 }
                             }
+                            DataMsg::ReciprocalPosition(pos) => {
+                                // The peer told us where it wants to sit on our
+                                // screen. Hand it to the service to apply to that
+                                // peer's client; we never echo it back (the
+                                // service applies it via a non-broadcasting path),
+                                // so there is no feedback loop.
+                                let _ = event_tx.send(ShareEvent::ReciprocalPositionReceived {
+                                    fingerprint: fp.clone(),
+                                    pos,
+                                });
+                            }
                             file_msg => {
                                 handle_file_msg(
                                     &fp, file_msg, &mut batches, &dest_dir, &event_tx,
                                 )
                                 .await
                             }
-                        },
+                            }
+                        }
                     }
                 }
             },
             _ = poll.tick() => {
+                // re-dial any desired peer we don't have a live connection to,
+                // subject to its backoff — the reconnect engine.
+                let now = Instant::now();
+                for addr in &desired {
+                    maybe_dial(
+                        *addr,
+                        &mut connecting,
+                        &connected,
+                        &peers,
+                        &mut backoff,
+                        &client_config,
+                        &conn_tx,
+                        now,
+                    );
+                }
+                // data-plane heartbeat: probe every peer, then tear down
+                // any whose last inbound frame is older than the timeout. A
+                // silently-dead peer (power-off / cable pull, no TCP FIN) is
+                // detected here rather than lingering "connected" forever; the
+                // resulting `remove_peer` flips status and, for peers we dialed,
+                // the `desired` re-dial above reconnects when it returns.
+                for peer in peers.values() {
+                    if peer.heartbeat_capable {
+                        let _ = peer.control_tx.try_send(Arc::new(DataMsg::Ping));
+                    }
+                }
+                // only time out peers we actually probe; an older peer without
+                // heartbeat support relies on TCP-level close detection.
+                let dead: Vec<String> = peers
+                    .iter()
+                    .filter(|(_, p)| {
+                        p.heartbeat_capable
+                            && now.duration_since(p.last_seen) > HEARTBEAT_TIMEOUT
+                    })
+                    .map(|(fp, _)| fp.clone())
+                    .collect();
+                for fp in dead {
+                    log::warn!("data-plane peer {fp} heartbeat timed out; disconnecting");
+                    remove_peer(&fp, &mut peers, &mut connected, &event_tx);
+                }
                 poll_clipboard(
                     &clipboard,
                     &mut peers,
-                    &mut connecting,
                     &mut connected,
-                    &client_config,
-                    &conn_tx,
                     &mut clip,
                     clip_mode,
                     &event_tx,
@@ -519,6 +697,46 @@ async fn run(
     if let Some(task) = accept_task.take() {
         task.abort();
     }
+}
+
+/// Resolve the send targets for a file batch and spawn the streaming task.
+/// `to == None` broadcasts to every connected peer; `Some(fingerprint)` sends to
+/// that peer only. A send with no reachable target is surfaced to the frontend
+/// as a [`ShareEvent::FilesSendFailed`] rather than a silent no-op. Shared by
+/// the directed/broadcast file commands and the clipboard-files command.
+fn dispatch_send(
+    to: Option<String>,
+    paths: Vec<PathBuf>,
+    peers: &HashMap<String, Peer>,
+    next_batch: &mut u64,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let targets: Vec<bounded::Sender<Arc<DataMsg>>> = match &to {
+        // files use the bulk queue so they don't starve clipboard updates
+        None => peers.values().map(|p| p.bulk_tx.clone()).collect(),
+        Some(fp) => match peers.get(fp) {
+            Some(peer) => vec![peer.bulk_tx.clone()],
+            None => {
+                log::warn!("send-files: peer {fp} is not connected");
+                let _ = event_tx.send(ShareEvent::FilesSendFailed(format!(
+                    "peer {fp} is not connected"
+                )));
+                return;
+            }
+        },
+    };
+    if targets.is_empty() {
+        // surface this to the frontend; otherwise a send with no paired machine
+        // looks like a silent no-op (no toast).
+        log::warn!("send-files: no connected peer to send to");
+        let _ = event_tx.send(ShareEvent::FilesSendFailed(
+            "no connected peer to send to".into(),
+        ));
+        return;
+    }
+    let batch = *next_batch;
+    *next_batch += 1;
+    spawn_send_batch(batch, paths, targets, event_tx.clone());
 }
 
 /// Spawn a task that streams `paths` as `batch` to the given peer writer
@@ -604,9 +822,14 @@ async fn spawn_accept(
 /// connection to the same peer.
 ///
 /// On a simultaneous mutual dial both peers briefly hold two TCP connections.
-/// We pick a single canonical one deterministically: the connection *dialed by
-/// the peer with the smaller fingerprint*. Both ends evaluate the same rule and
-/// therefore keep the same physical socket.
+/// We pick a single one deterministically so both ends keep the *same* physical
+/// socket. Within a short grace window ([`DEDUP_GRACE`]) after the existing
+/// connection registered, the canonical connection — the one *dialed by the
+/// peer with the smaller fingerprint* — wins; both ends evaluate the identical
+/// rule and converge. Once the existing connection has outlived the grace
+/// window it is treated as the live one and any later duplicate is dropped
+/// rather than replacing it, which is what stops the connect/disconnect flap
+/// seen when redials keep arriving.
 ///
 /// This assumes peers have *distinct* fingerprints, which holds because every
 /// device generates its own key pair. The strict `<` tie-break is undefined for
@@ -622,18 +845,22 @@ fn register_connection(
     connected: &mut HashSet<SocketAddr>,
     inbound_tx: &Sender<(String, u64, Option<DataMsg>)>,
     event_tx: &Sender<ShareEvent>,
+    now: Instant,
 ) {
     let fp = conn.fingerprint.clone();
     let addr = conn.peer;
-    // the canonical connection is the one dialed by the smaller fingerprint:
-    // if our fingerprint is smaller we keep the one we dialed, else the inbound.
-    let we_should_keep_dialed = our_fingerprint < fp.as_str();
-    let is_canonical = dialed == we_should_keep_dialed;
+    let heartbeat = conn.heartbeat;
 
     if let Some(existing) = peers.get(&fp) {
-        let existing_is_canonical = existing.dialed == we_should_keep_dialed;
         let existing_addr = existing.addr;
-        if existing_is_canonical || !is_canonical {
+        let existing_settled = now.duration_since(existing.since) >= DEDUP_GRACE;
+        if keep_existing_connection(
+            our_fingerprint,
+            &fp,
+            dialed,
+            existing.dialed,
+            existing_settled,
+        ) {
             // keep the existing connection; drop the new one (closes its socket)
             if dialed {
                 // We dialed this peer but are keeping an existing (canonical
@@ -681,6 +908,10 @@ fn register_connection(
             dialed,
             id,
             addr: dialed.then_some(addr),
+            remote_ip: addr.ip(),
+            since: now,
+            last_seen: now,
+            heartbeat_capable: heartbeat,
         },
     );
 
@@ -821,11 +1052,15 @@ async fn apply_inbound(
                 let _ = event_tx.send(ShareEvent::ClipboardImageReceived);
             }
         }
-        // file and shelf messages are routed elsewhere, never here
+        // file, shelf, heartbeat, and position messages are routed elsewhere,
+        // never here
         DataMsg::ShelfItem(_)
         | DataMsg::FileOffer { .. }
         | DataMsg::FileChunk { .. }
-        | DataMsg::FileEnd { .. } => {}
+        | DataMsg::FileEnd { .. }
+        | DataMsg::Ping
+        | DataMsg::Pong
+        | DataMsg::ReciprocalPosition(_) => {}
     }
 }
 
@@ -896,8 +1131,13 @@ async fn handle_file_msg(
                 }
             }
         }
-        // clipboard and shelf messages are handled elsewhere
-        DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } | DataMsg::ShelfItem(_) => {}
+        // clipboard, shelf, heartbeat, and position messages are handled elsewhere
+        DataMsg::ClipboardText(_)
+        | DataMsg::ClipboardImage { .. }
+        | DataMsg::ShelfItem(_)
+        | DataMsg::Ping
+        | DataMsg::Pong
+        | DataMsg::ReciprocalPosition(_) => {}
     }
 }
 
@@ -918,15 +1158,11 @@ fn emit_shelf_changed(shelf: &Shelf, event_tx: &Sender<ShareEvent>) {
 /// Read the current local clipboard, push it onto the shelf, and broadcast the
 /// item to connected peers. Text takes precedence over an image when both are
 /// present (mirrors the live-sync precedence).
-#[allow(clippy::too_many_arguments)]
 async fn push_clipboard_to_shelf(
     clipboard: &Option<Clipboard>,
     shelf: &mut Shelf,
     peers: &mut HashMap<String, Peer>,
-    connecting: &mut HashSet<SocketAddr>,
     connected: &mut HashSet<SocketAddr>,
-    client_config: &Arc<ClientConfig>,
-    conn_tx: &Sender<Established>,
     clip: &mut ClipHashes,
     event_tx: &Sender<ShareEvent>,
 ) {
@@ -971,15 +1207,7 @@ async fn push_clipboard_to_shelf(
     emit_shelf_changed(shelf, event_tx);
     // propagate to peers; best-effort like a clipboard broadcast (a peer mid
     // large transfer may miss it — re-pushing re-delivers).
-    broadcast(
-        peers,
-        connecting,
-        connected,
-        client_config,
-        conn_tx,
-        DataMsg::ShelfItem(content),
-        event_tx,
-    );
+    broadcast(peers, connected, DataMsg::ShelfItem(content), event_tx);
 }
 
 /// Place the shelf entry with `id` onto the local clipboard. The clipboard
@@ -1038,14 +1266,10 @@ async fn apply_shelf_item(
 /// In [`ClipboardSyncMode::Manual`] the last-seen hashes are still advanced (so
 /// returning to `Auto` does not re-broadcast content that changed while in
 /// manual mode), but nothing is transmitted — only [`sync_clipboard_now`] sends.
-#[allow(clippy::too_many_arguments)]
 async fn poll_clipboard(
     clipboard: &Option<Clipboard>,
     peers: &mut HashMap<String, Peer>,
-    connecting: &mut HashSet<SocketAddr>,
     connected: &mut HashSet<SocketAddr>,
-    client_config: &Arc<ClientConfig>,
-    conn_tx: &Sender<Established>,
     clip: &mut ClipHashes,
     mode: ClipboardSyncMode,
     event_tx: &Sender<ShareEvent>,
@@ -1069,15 +1293,7 @@ async fn poll_clipboard(
                     .await
                     .map(|img| hash_image(img.width, img.height, &img.rgba));
                 if auto {
-                    broadcast(
-                        peers,
-                        connecting,
-                        connected,
-                        client_config,
-                        conn_tx,
-                        DataMsg::ClipboardText(text),
-                        event_tx,
-                    );
+                    broadcast(peers, connected, DataMsg::ClipboardText(text), event_tx);
                 }
                 return;
             }
@@ -1090,10 +1306,7 @@ async fn poll_clipboard(
             if auto {
                 broadcast(
                     peers,
-                    connecting,
                     connected,
-                    client_config,
-                    conn_tx,
                     DataMsg::ClipboardImage {
                         width: img.width,
                         height: img.height,
@@ -1110,14 +1323,10 @@ async fn poll_clipboard(
 /// now, independent of the sync mode (the on-demand trigger). Updates the
 /// last-seen hashes so a subsequent `Auto` poll does not immediately re-send the
 /// same content.
-#[allow(clippy::too_many_arguments)]
 async fn sync_clipboard_now(
     clipboard: &Option<Clipboard>,
     peers: &mut HashMap<String, Peer>,
-    connecting: &mut HashSet<SocketAddr>,
     connected: &mut HashSet<SocketAddr>,
-    client_config: &Arc<ClientConfig>,
-    conn_tx: &Sender<Established>,
     clip: &mut ClipHashes,
     event_tx: &Sender<ShareEvent>,
 ) {
@@ -1130,15 +1339,7 @@ async fn sync_clipboard_now(
     if let Some(text) = cb.get_text().await {
         if !text.is_empty() {
             clip.text = Some(hash_text(&text));
-            broadcast(
-                peers,
-                connecting,
-                connected,
-                client_config,
-                conn_tx,
-                DataMsg::ClipboardText(text),
-                event_tx,
-            );
+            broadcast(peers, connected, DataMsg::ClipboardText(text), event_tx);
             sent = true;
         }
     }
@@ -1151,10 +1352,7 @@ async fn sync_clipboard_now(
             clip.image = Some(hash_image(img.width, img.height, &img.rgba));
             broadcast(
                 peers,
-                connecting,
                 connected,
-                client_config,
-                conn_tx,
                 DataMsg::ClipboardImage {
                     width: img.width,
                     height: img.height,
@@ -1179,13 +1377,9 @@ async fn sync_clipboard_now(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn broadcast(
     peers: &mut HashMap<String, Peer>,
-    connecting: &mut HashSet<SocketAddr>,
     connected: &mut HashSet<SocketAddr>,
-    client_config: &Arc<ClientConfig>,
-    conn_tx: &Sender<Established>,
     msg: DataMsg,
     event_tx: &Sender<ShareEvent>,
 ) {
@@ -1207,67 +1401,88 @@ fn broadcast(
             }
         }
     }
-    // A dead writer means the socket is gone; route through the same disconnect
-    // path as a reader-detected close so dialed peers are transparently redialed
-    // (the reader's later `None` is then a no-op — the peer is already removed).
+    // A dead writer means the socket is gone; remove the peer (the reader's
+    // later `None` is then a no-op). If we dialed it, its address stays in
+    // `desired` and the poll-tick re-dial re-establishes the channel.
     for fp in dead {
-        handle_disconnect(
-            &fp,
-            peers,
-            connecting,
-            connected,
-            client_config,
-            conn_tx,
-            event_tx,
-        );
+        remove_peer(&fp, peers, connected, event_tx);
     }
 }
 
-/// Remove a disconnected peer and, if we originally dialed it, transparently
-/// re-establish the channel so clipboard sync survives transient network drops.
-/// Inbound-only peers have no known dial address, so the remote side (which
-/// dialed us) is responsible for redialing them. Used by both the reader-detected
-/// close path and `broadcast`'s dead-writer cleanup.
+/// Decide whether an already-registered connection to a peer should be kept in
+/// favour of a freshly established duplicate. Pure so it can be unit-tested.
+///
+/// Once the existing connection has outlived the dedup grace window
+/// (`existing_settled`) it is always kept: a live connection is never torn down
+/// for a late/duplicate dial, which is what stops the connect/disconnect flap
+///. Within the grace window we keep the *canonical* connection — the one
+/// dialed by the peer with the smaller fingerprint — so both ends of a
+/// simultaneous mutual dial converge onto the same socket.
+fn keep_existing_connection(
+    our_fingerprint: &str,
+    peer_fingerprint: &str,
+    new_dialed: bool,
+    existing_dialed: bool,
+    existing_settled: bool,
+) -> bool {
+    if existing_settled {
+        return true;
+    }
+    let we_should_keep_dialed = our_fingerprint < peer_fingerprint;
+    let new_is_canonical = new_dialed == we_should_keep_dialed;
+    let existing_is_canonical = existing_dialed == we_should_keep_dialed;
+    existing_is_canonical || !new_is_canonical
+}
+
+/// Start a single dial to `addr` unless we're already connecting to it, already
+/// connected to it, already have a live connection to the peer behind that IP
+/// (e.g. an inbound-only connection — this is what stops the redial storm that
+/// fed the flap), or its backoff hasn't elapsed yet. The result is
+/// delivered back to the main loop via `conn_tx`.
 #[allow(clippy::too_many_arguments)]
-fn handle_disconnect(
-    fp: &str,
-    peers: &mut HashMap<String, Peer>,
+fn maybe_dial(
+    addr: SocketAddr,
     connecting: &mut HashSet<SocketAddr>,
-    connected: &mut HashSet<SocketAddr>,
+    connected: &HashSet<SocketAddr>,
+    peers: &HashMap<String, Peer>,
+    backoff: &mut HashMap<SocketAddr, DialBackoff>,
     client_config: &Arc<ClientConfig>,
     conn_tx: &Sender<Established>,
-    event_tx: &Sender<ShareEvent>,
+    now: Instant,
 ) {
-    let redial = peers.get(fp).and_then(|p| p.addr);
-    remove_peer(fp, peers, connected, event_tx);
-    if let Some(addr) = redial {
-        // `connecting` guard avoids a double dial if both the writer and reader
-        // observe the same drop.
-        if connecting.insert(addr) {
-            let client_config = client_config.clone();
-            let conn_tx = conn_tx.clone();
-            spawn_local(async move {
-                let _ = conn_tx.send(dial_with_retry(addr, client_config).await);
-            });
-        }
+    if connecting.contains(&addr) || connected.contains(&addr) {
+        return;
     }
+    if peers.values().any(|p| p.remote_ip == addr.ip()) {
+        return;
+    }
+    if backoff.get(&addr).is_some_and(|b| now < b.next_attempt) {
+        return;
+    }
+    connecting.insert(addr);
+    let client_config = client_config.clone();
+    let conn_tx = conn_tx.clone();
+    spawn_local(async move {
+        let established = match transport::dial(addr, client_config).await {
+            Ok(conn) => Established::Conn(conn, true),
+            Err(e) => {
+                log::debug!("data-plane dial {addr} failed: {e}");
+                Established::DialFailed(addr)
+            }
+        };
+        let _ = conn_tx.send(established);
+    });
 }
 
-async fn dial_with_retry(addr: SocketAddr, client_config: Arc<ClientConfig>) -> Established {
-    for attempt in 1..=DIAL_ATTEMPTS {
-        match transport::dial(addr, client_config.clone()).await {
-            Ok(conn) => return Established::Conn(conn, true),
-            Err(e) => {
-                log::debug!(
-                    "data-plane dial {addr} failed (attempt {attempt}/{DIAL_ATTEMPTS}): {e}"
-                );
-                if attempt < DIAL_ATTEMPTS {
-                    tokio::time::sleep(RETRY_DELAY).await;
-                }
-            }
-        }
-    }
-    Established::DialFailed(addr)
+/// Arm (or extend) the exponential backoff for a failed dial to `addr`, capping
+/// at `DIAL_BACKOFF_MAX` so an offline peer is still retried periodically.
+fn bump_backoff(backoff: &mut HashMap<SocketAddr, DialBackoff>, addr: SocketAddr, now: Instant) {
+    let entry = backoff.entry(addr).or_insert(DialBackoff {
+        next_attempt: now,
+        delay: DIAL_BACKOFF_MIN,
+    });
+    entry.next_attempt = now + entry.delay;
+    entry.delay = (entry.delay * 2).min(DIAL_BACKOFF_MAX);
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -1335,5 +1550,72 @@ mod tests {
         }
         assert_eq!(events.len(), 1, "only the valid image should emit an event");
         assert!(matches!(events[0], ShareEvent::ClipboardImageReceived));
+    }
+
+    // on a simultaneous mutual dial (both ends within the grace window),
+    // both peers must converge onto the *same* physical socket — the connection
+    // dialed by the peer with the smaller fingerprint. "small" and "big" are the
+    // two ends; evaluating the rule from each side must pick the same socket.
+    #[test]
+    fn dedup_converges_on_canonical_within_grace() {
+        let small = "aaaa";
+        let big = "bbbb";
+
+        // The canonical socket is the one dialed by `small`. From `small`'s
+        // point of view that is its *outbound* (dialed) connection; from `big`'s
+        // point of view it is its *inbound* (accepted) connection. Each side,
+        // when a duplicate arrives, keeps the canonical one.
+
+        // small already holds its inbound (non-canonical); its own dial arrives:
+        // it must replace (keep the new canonical dialed one).
+        assert!(!keep_existing_connection(small, big, true, false, false));
+        // small already holds its (canonical) dialed conn; a later inbound
+        // duplicate arrives: keep the existing canonical one.
+        assert!(keep_existing_connection(small, big, false, true, false));
+
+        // big already holds its outbound (non-canonical) dial; small's dial
+        // arrives inbound (canonical): replace with the canonical inbound.
+        assert!(!keep_existing_connection(big, small, false, true, false));
+        // big already holds its (canonical) inbound; a later outbound duplicate:
+        // keep the canonical inbound.
+        assert!(keep_existing_connection(big, small, true, false, false));
+    }
+
+    // once the existing connection has outlived the grace window it is the
+    // live one and any later duplicate (even a "more canonical" one) is dropped
+    // rather than tearing it down — this is what stops the connect/disconnect
+    // flap fed by repeated redials.
+    #[test]
+    fn dedup_keeps_settled_connection_regardless_of_canonicality() {
+        // existing is non-canonical but settled; a canonical duplicate arrives.
+        // Within grace this would replace (see test above); settled → keep.
+        assert!(keep_existing_connection("aaaa", "bbbb", true, false, true));
+        assert!(keep_existing_connection("bbbb", "aaaa", false, true, true));
+    }
+
+    // the dial backoff grows exponentially from the floor and is capped, so
+    // an offline peer keeps being retried (never permanently given up on) but is
+    // not hammered.
+    #[test]
+    fn dial_backoff_is_exponential_and_capped() {
+        let mut backoff = HashMap::new();
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        let t0 = Instant::now();
+
+        bump_backoff(&mut backoff, addr, t0);
+        let first = backoff.get(&addr).unwrap();
+        assert_eq!(first.next_attempt, t0 + DIAL_BACKOFF_MIN);
+
+        // each subsequent failure at least doubles the wait, until the cap.
+        let mut prev = DIAL_BACKOFF_MIN;
+        for _ in 0..10 {
+            let before = backoff.get(&addr).unwrap().delay;
+            bump_backoff(&mut backoff, addr, t0);
+            let after = backoff.get(&addr).unwrap().delay;
+            assert!(after >= before, "delay must not shrink");
+            assert!(after <= DIAL_BACKOFF_MAX, "delay must be capped");
+            prev = after;
+        }
+        assert_eq!(prev, DIAL_BACKOFF_MAX, "delay must reach the cap");
     }
 }

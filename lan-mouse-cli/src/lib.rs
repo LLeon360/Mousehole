@@ -128,6 +128,12 @@ enum CliSubcommand {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// send the files currently on the OS clipboard ("copy files to send")
+    SendClipboardFiles {
+        /// only send to this client (default: every connected peer)
+        #[arg(long)]
+        to: Option<ClientHandle>,
+    },
     /// set automatic vs on-demand clipboard sync to peers
     ClipboardSync {
         /// `auto` broadcasts every change; `manual` only sends on `sync-clipboard`
@@ -266,6 +272,22 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             tx.request(FrontendRequest::SendFiles(paths)).await?;
+            return await_send_outcome(&mut rx, &mut tx).await;
+        }
+        CliSubcommand::SendClipboardFiles { to } => {
+            // the daemon reads the clipboard (it owns the session's clipboard
+            // helpers), so the CLI just triggers it.
+            let request = match to {
+                Some(handle) => FrontendRequest::SendClipboardFilesTo(handle),
+                None => FrontendRequest::SendClipboardFiles,
+            };
+            tx.request(request).await?;
+            // Report the outcome like `send-files`: the daemon reads the
+            // clipboard asynchronously and emits `FilesSent`/`FilesSendFailed`
+            // (an empty/unsupported clipboard is reported as the latter). Fall
+            // through to plain `ensure_delivered` would prove only that the
+            // request was read, so an empty clipboard / dead peer / success
+            // would all look like a silent exit.
             return await_send_outcome(&mut rx, &mut tx).await;
         }
         CliSubcommand::ClipboardSync { mode } => {

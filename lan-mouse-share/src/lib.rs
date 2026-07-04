@@ -20,5 +20,5 @@ pub mod transfer;
 
 pub use clipboard::Image;
 pub use manager::{ClipboardSyncMode, ShareEvent, ShareManager};
-pub use protocol::{DataMsg, ShelfContent};
+pub use protocol::{DataMsg, EdgePosition, ShelfContent};
 pub use shelf::{Shelf, ShelfEntry};

@@ -179,11 +179,14 @@ pub fn rustls_server_config(
 ) -> Result<Arc<ServerConfig>, Error> {
     let verifier = Arc::new(FingerprintVerifier::new(authorized_keys));
     let (chain, key) = cert_chain_and_key(cert);
-    let config =
+    let mut config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)?;
+    // advertise data-plane heartbeat capability; older peers omit it and
+    // negotiation yields no protocol, disabling the heartbeat toward them.
+    config.alpn_protocols = vec![lan_mouse_share::channel::DATA_PLANE_ALPN.to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -196,12 +199,14 @@ pub fn rustls_client_config(
 ) -> Result<Arc<ClientConfig>, Error> {
     let verifier = Arc::new(FingerprintVerifier::new(authorized_keys));
     let (chain, key) = cert_chain_and_key(cert);
-    let config =
+    let mut config =
         ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(chain, key)?;
+    // advertise data-plane heartbeat capability; see server config.
+    config.alpn_protocols = vec![lan_mouse_share::channel::DATA_PLANE_ALPN.to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -296,6 +301,67 @@ mod tests {
         assert_eq!(client_peer_fp, fingerprint);
         assert!(matches!(got, DataMsg::ClipboardText(t) if t == "ping"));
         assert!(matches!(reply, DataMsg::ClipboardText(t) if t == "pong"));
+    }
+
+    /// Two current builds negotiate the data-plane heartbeat ALPN, while a peer
+    /// that advertises no ALPN (an older build) is not marked heartbeat-capable
+    /// on either side — so `Ping` is never sent to a peer that couldn't decode
+    /// it.
+    #[tokio::test]
+    async fn heartbeat_alpn_is_negotiated_and_backward_compatible() {
+        let cert = test_cert();
+        let fingerprint = certificate_fingerprint(&cert);
+        let authorized = Arc::new(RwLock::new(HashMap::from([(
+            fingerprint,
+            "test".to_string(),
+        )])));
+        let server_config = rustls_server_config(&cert, authorized.clone()).unwrap();
+        let client_config = rustls_client_config(&cert, authorized.clone()).unwrap();
+        // simulate an older client that predates the heartbeat: no ALPN offered.
+        let mut legacy = (*client_config).clone();
+        legacy.alpn_protocols.clear();
+        let legacy_client_config = Arc::new(legacy);
+
+        // both current -> heartbeat negotiated on both ends
+        {
+            let listener = channel::bind(0).await.unwrap();
+            let addr = SocketAddr::new(
+                Ipv4Addr::LOCALHOST.into(),
+                listener.local_addr().unwrap().port(),
+            );
+            let server = async {
+                channel::accept(&listener, server_config.clone())
+                    .await
+                    .unwrap()
+            };
+            let client = async { channel::dial(addr, client_config.clone()).await.unwrap() };
+            let (s, c) = tokio::join!(server, client);
+            assert!(s.heartbeat, "server should see heartbeat-capable peer");
+            assert!(c.heartbeat, "client should see heartbeat-capable peer");
+        }
+
+        // legacy client (no ALPN) -> neither side enables the heartbeat, and the
+        // handshake still succeeds (must not fail closed).
+        {
+            let listener = channel::bind(0).await.unwrap();
+            let addr = SocketAddr::new(
+                Ipv4Addr::LOCALHOST.into(),
+                listener.local_addr().unwrap().port(),
+            );
+            let server = async {
+                channel::accept(&listener, server_config.clone())
+                    .await
+                    .unwrap()
+            };
+            let client = async {
+                channel::dial(addr, legacy_client_config.clone())
+                    .await
+                    .unwrap()
+            };
+            let (s, c) = tokio::join!(server, client);
+            assert!(!s.heartbeat, "server must not probe a legacy peer");
+            assert!(!c.heartbeat, "legacy client must not be marked capable");
+        }
     }
 
     /// A peer whose fingerprint is not authorized must be rejected at handshake.

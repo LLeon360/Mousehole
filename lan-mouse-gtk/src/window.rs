@@ -23,6 +23,11 @@ use crate::{
 
 use super::{client_object::ClientObject, client_row::ClientRow};
 
+/// Notification id for the persistent "controlling …" OS banner. Reusing
+/// one id means each crossing replaces the previous banner rather than stacking,
+/// and lets us withdraw it by id when control returns.
+const CONTROL_NOTIFICATION_ID: &str = "mousehole-control-remote";
+
 #[cfg(target_os = "macos")]
 fn set_button_content_label(button: &gtk::Button, label: &str) {
     // The Reenable/Grant/Relaunch button wraps its icon+label in an
@@ -253,6 +258,21 @@ impl Window {
                         ),
                     );
                     row.connect_closure(
+                        "request-send-clipboard-files",
+                        false,
+                        closure_local!(
+                            #[strong]
+                            window,
+                            move |row: ClientRow| {
+                                if let Some(client) = window.client_by_idx(row.index() as u32) {
+                                    window.request(FrontendRequest::SendClipboardFilesTo(
+                                        client.handle(),
+                                    ));
+                                }
+                            }
+                        ),
+                    );
+                    row.connect_closure(
                         "request-send-files-paths",
                         false,
                         closure_local!(
@@ -324,7 +344,8 @@ impl Window {
         let client = ClientObject::new(handle, client, state.clone());
         self.clients().append(&client);
         self.update_placeholder_visibility();
-        self.update_dns_state(handle, !state.ips.is_empty());
+        self.update_connection_state(handle, state.data_connected);
+        self.update_controllable_state(handle, state.alive);
     }
 
     pub(super) fn update_client_list(
@@ -392,7 +413,10 @@ impl Window {
         /* dns state */
         client_object.set_resolving(state.resolving);
 
-        self.update_dns_state(handle, !state.ips.is_empty());
+        /* connection status dot reflects live data-plane reachability */
+        self.update_connection_state(handle, state.data_connected);
+        /* controllable indicator reflects pong emulation availability */
+        self.update_controllable_state(handle, state.alive);
         let ips = state
             .ips
             .into_iter()
@@ -418,9 +442,15 @@ impl Window {
             .and_then(|i| self.row_by_idx(i as i32))
     }
 
-    fn update_dns_state(&self, handle: ClientHandle, resolved: bool) {
+    fn update_connection_state(&self, handle: ClientHandle, connected: bool) {
         if let Some(client_row) = self.row_for_handle(handle) {
-            client_row.set_dns_state(resolved);
+            client_row.set_connection_state(connected);
+        }
+    }
+
+    fn update_controllable_state(&self, handle: ClientHandle, controllable: bool) {
+        if let Some(client_row) = self.row_for_handle(handle) {
+            client_row.set_controllable_state(controllable);
         }
     }
 
@@ -637,17 +667,45 @@ impl Window {
             prev.dismiss();
         }
         let Some(handle) = active_client else {
+            // Control is home again — withdraw the OS-level banner so it doesn't
+            // linger in the notification centre after the pointer returned.
+            self.withdraw_control_notification();
             return;
         };
         let name = self.control_target_name(handle);
         let bind = release_bind.unwrap_or_else(|| "the release shortcut".to_string());
+        let msg = format!("Controlling {name} — press {bind} to return");
         let toast = adw::Toast::builder()
-            .title(format!("Controlling {name} — press {bind} to return"))
+            .title(&msg)
             // 0 = stay until dismissed; control being remote is persistent state.
             .timeout(0)
             .build();
         self.add_toast(toast.clone());
         self.imp().control_toast.replace(Some(toast));
+        // The in-window toast above is only visible while the Mousehole window
+        // is focused — which is exactly *not* the case once control has crossed
+        // to another machine and the user is looking at that machine's screen.
+        // Raise an OS-level banner as well so the cue is visible with the window
+        // backgrounded/hidden. It reuses the same notification id on every
+        // crossing (replacing rather than stacking) and is withdrawn when
+        // control returns. High priority keeps it resident on shells that
+        // support it (a GNOME "glow" in the message tray), rather than
+        // auto-expiring like a transient banner.
+        let notification = gio::Notification::new("Mousehole");
+        notification.set_body(Some(&msg));
+        notification.set_priority(gio::NotificationPriority::High);
+        if let Some(app) = self.application() {
+            app.send_notification(Some(CONTROL_NOTIFICATION_ID), &notification);
+        }
+    }
+
+    /// Withdraw the persistent "controlling …" OS banner raised by
+    /// [`set_control_status`](Self::set_control_status). Safe to call when
+    /// none is showing.
+    fn withdraw_control_notification(&self) {
+        if let Some(app) = self.application() {
+            app.withdraw_notification(CONTROL_NOTIFICATION_ID);
+        }
     }
 
     /// Human-readable name for the client control has crossed to: its hostname,

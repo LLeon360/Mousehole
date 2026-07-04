@@ -25,6 +25,14 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 type BoxRead = Box<dyn AsyncRead + Unpin>;
 type BoxWrite = Box<dyn AsyncWrite + Unpin>;
 
+/// ALPN protocol id advertised by builds that speak the data-plane heartbeat
+/// (`DataMsg::Ping`/`Pong`). It is negotiated during the TLS handshake, so
+/// two peers only enable the heartbeat when *both* advertise it. A peer running
+/// an older build advertises no ALPN, negotiation yields `None`, and neither
+/// side ever sends it a `Ping` it couldn't decode — keeping the heartbeat fully
+/// backward compatible without a separate application-level version handshake.
+pub const DATA_PLANE_ALPN: &[u8] = b"mh-dp/1";
+
 /// An authenticated, established reliable connection to a peer, split into its
 /// read and write halves so reading and writing can be driven independently.
 pub struct Connection {
@@ -33,6 +41,9 @@ pub struct Connection {
     pub fingerprint: String,
     /// remote socket address
     pub peer: SocketAddr,
+    /// whether the peer negotiated [`DATA_PLANE_ALPN`], i.e. it understands the
+    /// data-plane heartbeat and can be safely probed with `Ping`.
+    pub heartbeat: bool,
     pub read: BoxRead,
     pub write: BoxWrite,
 }
@@ -60,10 +71,12 @@ pub async fn accept(
     let _ = tcp.set_nodelay(true);
     let stream = TlsAcceptor::from(server_config).accept(tcp).await?;
     let fingerprint = peer_fingerprint(stream.get_ref().1.peer_certificates())?;
+    let heartbeat = stream.get_ref().1.alpn_protocol() == Some(DATA_PLANE_ALPN);
     let (read, write) = tokio::io::split(stream);
     Ok(Connection {
         fingerprint,
         peer,
+        heartbeat,
         read: Box::new(read),
         write: Box::new(write),
     })
@@ -84,10 +97,12 @@ pub async fn dial(
         .connect(server_name, tcp)
         .await?;
     let fingerprint = peer_fingerprint(stream.get_ref().1.peer_certificates())?;
+    let heartbeat = stream.get_ref().1.alpn_protocol() == Some(DATA_PLANE_ALPN);
     let (read, write) = tokio::io::split(stream);
     Ok(Connection {
         fingerprint,
         peer: addr,
+        heartbeat,
         read: Box::new(read),
         write: Box::new(write),
     })

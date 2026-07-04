@@ -174,6 +174,14 @@ pub struct ClientState {
     pub has_pressed_keys: bool,
     /// dns resolving in progress
     pub resolving: bool,
+    /// whether a live reliable data-plane connection (clipboard / files, TCP)
+    /// currently exists to this client. Drives the connection indicator:
+    /// unlike `active`/`ips` (mere configuration), this reflects actual
+    /// reachability, so the status can no longer stay "green" after the peer
+    /// dies. `serde(default)` so a frontend can still decode state from a
+    /// daemon predating this field (defaults to "not connected").
+    #[serde(default)]
+    pub data_connected: bool,
     /// Peer's build short commit hash from the [`Hello`] proto
     /// event. `None` means we haven't received a Hello yet — either
     /// the connection is fresh, or the peer is on an older build
@@ -324,6 +332,12 @@ pub enum FrontendRequest {
     SendFiles(Vec<PathBuf>),
     /// send the given files only to the given client over the data plane
     SendFilesTo(ClientHandle, Vec<PathBuf>),
+    /// read the files currently on the OS clipboard and send them to every
+    /// connected peer over the data plane ("copy files to send")
+    SendClipboardFiles,
+    /// read the files currently on the OS clipboard and send them only to the
+    /// given client over the data plane
+    SendClipboardFilesTo(ClientHandle),
     /// enable (`true`) or disable (`false`) automatic outbound clipboard sync;
     /// when disabled, the clipboard is only sent on an explicit `SyncClipboard`
     SetClipboardAutoSync(bool),
@@ -417,6 +431,32 @@ mod tests {
             ),
             (FrontendRequest::SyncClipboard, r#""SyncClipboard""#),
             (FrontendRequest::Ping(42), r#"{"Ping":42}"#),
+        ];
+        for (req, json) in cases {
+            assert_eq!(
+                serde_json::to_string(&req).unwrap(),
+                json,
+                "encoding of {req:?}"
+            );
+            let back: FrontendRequest = serde_json::from_str(json).unwrap();
+            assert_eq!(back, req, "round-trip of {json}");
+        }
+    }
+
+    /// Same rationale as the shelf test: pin the on-the-wire JSON of the
+    /// copy-files-to-send requests so an accidental rename/arity change of these
+    /// IPC variants fails loudly rather than silently breaking a skewed CLI/daemon.
+    #[test]
+    fn send_clipboard_files_request_json_shape_is_stable() {
+        let cases = [
+            (
+                FrontendRequest::SendClipboardFiles,
+                r#""SendClipboardFiles""#,
+            ),
+            (
+                FrontendRequest::SendClipboardFilesTo(7),
+                r#"{"SendClipboardFilesTo":7}"#,
+            ),
         ];
         for (req, json) in cases {
             assert_eq!(

@@ -20,6 +20,17 @@
 				<property name="tooltip-text" translatable="yes">resolve host</property>
 			</object>
 		</child>
+		<!-- controllable (pong `alive`) indicator, distinct from the
+		     dns_button "connected" (data-plane) dot: green when the peer can
+		     actually accept input, dimmed when reachable but not pilotable -->
+		<child type="suffix">
+			<object class="GtkImage" id="controllable_indicator">
+				<property name="icon-name">input-mouse-symbolic</property>
+				<property name="valign">center</property>
+				<property name="halign">end</property>
+				<property name="tooltip-text" translatable="yes">controllable</property>
+			</object>
+		</child>
 		<child type="suffix">
 			<object class="GtkSpinner" id="dns_loading_indicator">
 			</object>
@@ -73,7 +84,17 @@
 		<child>
 			<object class="AdwActionRow" id="send_files_row">
 				<property name="title">send files to this client</property>
-				<property name="subtitle">drop files here or use the button</property>
+				<property name="subtitle">drop files, pick them, or send what you copied</property>
+				<child>
+					<object class="GtkButton" id="send_clipboard_files_button">
+						<signal name="clicked" handler="handle_request_send_clipboard_files" swapped="true"/>
+						<property name="icon-name">edit-paste-symbolic</property>
+						<property name="valign">center</property>
+						<property name="halign">center</property>
+						<property name="name">send-clipboard-files-button</property>
+						<property name="tooltip-text" translatable="yes">send copied files (from clipboard)</property>
+					</object>
+				</child>
 				<child>
 					<object class="GtkButton" id="send_files_button">
 						<signal name="clicked" handler="handle_request_send_files" swapped="true"/>

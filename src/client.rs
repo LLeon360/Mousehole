@@ -107,6 +107,17 @@ impl ClientManager {
             .map(|p| p as ClientHandle)
     }
 
+    /// Find a client by one of its ip addresses, regardless of whether it is
+    /// currently active. Used to map a data-plane peer (identified only by ip)
+    /// back to its configured client — e.g. to apply a reciprocal position
+    /// update, which can arrive while the client is inactive.
+    pub fn handle_for_ip(&self, ip: IpAddr) -> Option<ClientHandle> {
+        self.clients
+            .borrow()
+            .iter()
+            .find_map(|(k, (_, s))| s.ips.contains(&ip).then_some(k as ClientHandle))
+    }
+
     /// get the client at the given position
     pub fn client_at(&self, pos: Position) -> Option<ClientHandle> {
         self.clients
@@ -243,6 +254,14 @@ impl ClientManager {
         }
     }
 
+    /// whether a dns resolution is currently in flight for the client
+    pub(crate) fn resolving(&self, handle: ClientHandle) -> bool {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .is_some_and(|(_, s)| s.resolving)
+    }
+
     /// get the enter hook command
     pub(crate) fn get_enter_cmd(&self, handle: ClientHandle) -> Option<String> {
         self.clients
@@ -276,10 +295,40 @@ impl ClientManager {
         }
     }
 
-    pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) {
+    /// Update the pong emulation-availability flag. Returns
+    /// `true` when the value actually changed, so the caller can broadcast the
+    /// new "controllable" state to the frontend only on a flip rather
+    /// than on every ~2 Hz pong.
+    pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) -> bool {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            let changed = s.alive != alive;
             s.alive = alive;
+            changed
+        } else {
+            false
         }
+    }
+
+    /// Mark the client reachable at `ip` as (dis)connected on the reliable
+    /// data plane and return its handle, so the caller can broadcast the new
+    /// state to the frontend. Matches any registered client (active or
+    /// not) whose ip set contains `ip`; a data-plane peer is authenticated by
+    /// its pinned fingerprint, so the ip is only used to associate it with a
+    /// configured client row.
+    pub(crate) fn set_data_connected_by_ip(
+        &self,
+        ip: IpAddr,
+        connected: bool,
+    ) -> Option<ClientHandle> {
+        let mut clients = self.clients.borrow_mut();
+        let handle = clients
+            .iter()
+            .find(|(_, (_, s))| s.ips.contains(&ip))
+            .map(|(k, _)| k as ClientHandle)?;
+        if let Some((_, s)) = clients.get_mut(handle as usize) {
+            s.data_connected = connected;
+        }
+        Some(handle)
     }
 
     pub(crate) fn set_peer_commit(&self, handle: ClientHandle, commit: Option<[u8; 8]>) {
@@ -323,5 +372,38 @@ impl ClientManager {
             .borrow()
             .get(handle as usize)
             .map(|(_, s)| s.ips.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `set_alive` must report whether the pong flag actually changed,
+    /// so the service broadcasts the "controllable" state only on a flip
+    /// rather than on every ~2 Hz pong.
+    #[test]
+    fn set_alive_reports_only_real_changes() {
+        let client_manager = ClientManager::default();
+        let handle = client_manager.add_client();
+
+        // default is false; setting false again is a no-op
+        assert!(!client_manager.set_alive(handle, false));
+        // false -> true is a change
+        assert!(client_manager.set_alive(handle, true));
+        assert!(client_manager.alive(handle));
+        // repeated true is a no-op (no broadcast)
+        assert!(!client_manager.set_alive(handle, true));
+        // true -> false is a change
+        assert!(client_manager.set_alive(handle, false));
+        assert!(!client_manager.alive(handle));
+    }
+
+    /// A handle that was never registered has no state to change, so
+    /// `set_alive` reports no change (and must not panic).
+    #[test]
+    fn set_alive_on_unknown_handle_is_noop() {
+        let client_manager = ClientManager::default();
+        assert!(!client_manager.set_alive(42, true));
     }
 }

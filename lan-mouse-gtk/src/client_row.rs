@@ -153,8 +153,17 @@ impl ClientRow {
         self.imp().set_pos(pos);
     }
 
-    pub fn set_dns_state(&self, resolved: bool) {
-        self.imp().set_dns_state(resolved);
+    /// Set the per-client status dot: green when a live data-plane connection
+    /// exists, otherwise a warning colour.
+    pub fn set_connection_state(&self, connected: bool) {
+        self.imp().set_connection_state(connected);
+    }
+
+    /// Set the per-client "controllable" indicator (pong `alive`):
+    /// green when the peer can actually accept input, dimmed when reachable but
+    /// not pilotable. Distinct from the `set_connection_state` "connected" dot.
+    pub fn set_controllable_state(&self, controllable: bool) {
+        self.imp().set_controllable_state(controllable);
     }
 
     /// Recompute the collapsed subtitle (Pango markup) based on the
@@ -162,9 +171,9 @@ impl ClientRow {
     /// Soft-warn semantics: a missing or mismatched peer commit
     /// surfaces as orange text but never blocks traffic. Called by
     /// the window after `update_client_state` writes the new
-    /// `peer-commit`. The dns-status icon is left to its existing
-    /// `set_dns_state` handler so the two indicators don't fight
-    /// for the same CSS class.
+    /// `peer-commit`. The connection-status dot is left to its
+    /// `set_connection_state` handler so the two indicators don't
+    /// fight for the same CSS class.
     pub fn refresh_version_status(&self) {
         let peer: Option<String> = self
             .imp()

@@ -13,7 +13,7 @@ use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, Position, ShelfItem, Status,
 };
-use lan_mouse_share::{ClipboardSyncMode, ShareEvent, ShareManager};
+use lan_mouse_share::{ClipboardSyncMode, EdgePosition, ShareEvent, ShareManager};
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -21,9 +21,13 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
+
+/// how often to re-resolve active clients that still have no address.
+const RESOLVE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Map the persisted `clipboard_auto_sync` boolean to the data-plane mode.
 fn clipboard_sync_mode(auto: bool) -> ClipboardSyncMode {
@@ -90,6 +94,15 @@ pub struct Service {
     /// to it). Cached so a (re)connecting frontend and a live config toggle can
     /// be synced the control-location indicator state.
     active_control: Option<ClientHandle>,
+    /// data-plane addresses we've asked the share manager to keep dialing, per
+    /// client. Tracked so a DNS re-resolution (or deactivation) can `StopPeer`
+    /// the addresses that are no longer current instead of leaving them to be
+    /// re-dialed forever after the client's ip set changed.
+    share_desired: HashMap<ClientHandle, HashSet<SocketAddr>>,
+    /// receives a client handle whenever its pong `alive`
+    /// (emulation-availability) flag flips, so the per-client "controllable"
+    /// indicator can be rebroadcast to the frontend.
+    alive_rx: local_channel::mpsc::Receiver<ClientHandle>,
 }
 
 #[derive(Debug)]
@@ -117,11 +130,19 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        // notifies the service loop when a client's pong `alive` flag
+        // flips, so the "controllable" indicator is rebroadcast
+        let (alive_tx, alive_rx) = local_channel::mpsc::channel();
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), alive_tx);
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
-        let capture = Capture::new(capture_backend, conn, config.release_bind());
+        let capture = Capture::new(
+            capture_backend,
+            conn,
+            config.release_bind(),
+            config.return_bind(),
+        );
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
 
@@ -163,6 +184,8 @@ impl Service {
             share_peers: Default::default(),
             shelf: Default::default(),
             active_control: None,
+            share_desired: Default::default(),
+            alive_rx,
         };
         Ok(service)
     }
@@ -180,6 +203,14 @@ impl Service {
             self.activate_client(handle);
         }
 
+        // periodically re-resolve active clients that still have no address, so
+        // a name that failed to resolve at activation (e.g. a `.local` peer not
+        // yet up, or a transient Windows mDNS "no such host") is retried on an
+        // interval instead of never — pairs with the capture-side cross backoff
+        // so an unresolved active client neither busy-loops nor stays stuck.
+        let mut resolve_retry = tokio::time::interval(RESOLVE_RETRY_INTERVAL);
+        resolve_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -187,7 +218,9 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.share.event() => self.handle_share_event(event),
+                handle = self.alive_rx.recv() => self.broadcast_client(handle.expect("channel closed")),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                _ = resolve_retry.tick() => self.retry_unresolved_clients(),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
@@ -245,8 +278,9 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::UpdatePosition(handle, pos) => {
-                self.update_pos(handle, pos);
-                self.save_config();
+                if self.update_pos(handle, pos) {
+                    self.save_config();
+                }
             }
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => self.sync_frontend(),
@@ -260,6 +294,10 @@ impl Service {
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
             FrontendRequest::SendFilesTo(handle, paths) => self.send_files_to(handle, paths),
+            FrontendRequest::SendClipboardFiles => self.send_clipboard_files(None),
+            FrontendRequest::SendClipboardFilesTo(handle) => {
+                self.send_clipboard_files(Some(handle))
+            }
             FrontendRequest::SetClipboardAutoSync(auto) => {
                 self.config.set_clipboard_auto_sync(auto);
                 self.share
@@ -278,6 +316,45 @@ impl Service {
         }
     }
 
+    /// Trigger a "copy files to send": the data-plane task reads the OS
+    /// clipboard (on a blocking worker, so the event loop never stalls) and
+    /// streams the files — to every peer when `to` is `None`, or to a single
+    /// client otherwise. An empty/unsupported clipboard is reported to the
+    /// frontend by the manager rather than failing silently.
+    fn send_clipboard_files(&mut self, to: Option<ClientHandle>) {
+        match to {
+            None => self.share.send_clipboard_files(None),
+            Some(handle) => match self.peer_fingerprint_for(handle) {
+                Some(fp) => self.share.send_clipboard_files(Some(fp)),
+                None => {
+                    log::warn!(
+                        "send-clipboard-files: client {handle} not connected on the data plane"
+                    );
+                    self.notify_frontend(FrontendEvent::FilesSendFailed(
+                        "target client is not connected on the data plane".into(),
+                    ));
+                }
+            },
+        }
+    }
+
+    /// Resolve a client handle to the certificate fingerprint of its connected
+    /// data-plane peer, if any. A directed send matches by fingerprint so the
+    /// bytes always reach the right machine.
+    fn peer_fingerprint_for(&self, handle: ClientHandle) -> Option<String> {
+        let mut ips: HashSet<IpAddr> = HashSet::new();
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            ips.insert(addr.ip());
+        }
+        if let Some(client_ips) = self.client_manager.get_ips(handle) {
+            ips.extend(client_ips);
+        }
+        self.share_peers
+            .iter()
+            .find(|(_, ip)| ips.contains(ip))
+            .map(|(fp, _)| fp.clone())
+    }
+
     /// Route a directed file send to the data-plane peer that matches the given
     /// client's address. If the client is not currently reachable on the data
     /// plane the send fails (reported to the frontend) rather than broadcasting
@@ -288,19 +365,7 @@ impl Service {
     /// added twice) the match is by arbitrary IP order, but that only affects
     /// which logical row is credited, not which machine receives the files.
     fn send_files_to(&mut self, handle: ClientHandle, paths: Vec<PathBuf>) {
-        let mut ips: HashSet<IpAddr> = HashSet::new();
-        if let Some(addr) = self.client_manager.active_addr(handle) {
-            ips.insert(addr.ip());
-        }
-        if let Some(client_ips) = self.client_manager.get_ips(handle) {
-            ips.extend(client_ips);
-        }
-        match self
-            .share_peers
-            .iter()
-            .find(|(_, ip)| ips.contains(ip))
-            .map(|(fp, _)| fp.clone())
-        {
+        match self.peer_fingerprint_for(handle) {
             Some(fp) => self.share.send_files_to(fp, paths),
             None => {
                 log::warn!("send-files: client {handle} not connected on the data plane");
@@ -348,6 +413,8 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        let return_bind = self.config.return_bind();
+        self.capture.set_return_bind(return_bind);
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -369,10 +436,23 @@ impl Service {
             ShareEvent::PeerConnected { fingerprint, addr } => {
                 log::info!("data-plane connected: {fingerprint} ({addr})");
                 self.share_peers.insert(fingerprint, addr.ip());
+                // reflect real reachability in the status indicator
+                if let Some(handle) = self
+                    .client_manager
+                    .set_data_connected_by_ip(addr.ip(), true)
+                {
+                    self.broadcast_client(handle);
+                }
             }
             ShareEvent::PeerDisconnected(fp) => {
                 log::info!("data-plane disconnected: {fp}");
-                self.share_peers.remove(&fp);
+                if let Some(ip) = self.share_peers.remove(&fp) {
+                    // status green -> not-connected the moment the socket closes
+                    // or the heartbeat times out
+                    if let Some(handle) = self.client_manager.set_data_connected_by_ip(ip, false) {
+                        self.broadcast_client(handle);
+                    }
+                }
             }
             ShareEvent::ClipboardTextReceived => log::debug!("clipboard text synced from peer"),
             ShareEvent::ClipboardImageReceived => log::debug!("clipboard image synced from peer"),
@@ -400,6 +480,59 @@ impl Service {
                     .collect();
                 self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
             }
+            ShareEvent::ReciprocalPositionReceived { fingerprint, pos } => {
+                self.apply_reciprocal_position(&fingerprint, from_edge_pos(pos));
+            }
+        }
+    }
+
+    /// Apply a position a peer asked us to place it at. Resolves the peer
+    /// (by data-plane ip) to its client and updates that client's position
+    /// locally — reactivating capture if needed and persisting the config — but
+    /// deliberately does NOT re-broadcast, so two machines converge in one hop
+    /// instead of ping-ponging forever.
+    fn apply_reciprocal_position(&mut self, fingerprint: &str, pos: Position) {
+        let Some(&ip) = self.share_peers.get(fingerprint) else {
+            log::debug!("reciprocal-position from unknown peer {fingerprint}");
+            return;
+        };
+        let Some(handle) = self.client_manager.handle_for_ip(ip) else {
+            log::debug!("reciprocal-position: no client for peer {fingerprint} ({ip})");
+            return;
+        };
+        // Nothing to do if the peer already sits where we have it — avoids
+        // pointless config writes / frontend churn on a redundant update.
+        if self.client_manager.get_pos(handle) == Some(pos) {
+            return;
+        }
+        // NOTE: `set_pos` returns whether *capture* must be rebuilt (i.e. the
+        // client is active), NOT whether the position changed — so only the
+        // capture rebuild is gated on it. Persist + notify unconditionally,
+        // otherwise a change to an *inactive* client would be lost on restart
+        // and the two machines would disagree on the edge again.
+        let needs_capture_rebuild = self.client_manager.set_pos(handle, pos);
+        log::info!("peer {fingerprint} set its position to {pos}");
+        if needs_capture_rebuild {
+            self.deactivate_client(handle);
+            self.activate_client(handle);
+        }
+        self.broadcast_client(handle);
+        self.save_config();
+    }
+
+    /// The data-plane addresses we currently want dialed for a client: its
+    /// active address if known, otherwise all of its resolved/fixed ips, each
+    /// at the configured port.
+    fn share_peer_addrs(&self, handle: ClientHandle) -> HashSet<SocketAddr> {
+        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            HashSet::from([SocketAddr::new(addr.ip(), port)])
+        } else if let Some(ips) = self.client_manager.get_ips(handle) {
+            ips.into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect()
+        } else {
+            HashSet::new()
         }
     }
 
@@ -407,14 +540,36 @@ impl Service {
     /// its known ip(s) and configured port (same port number as the input
     /// plane, but over TCP). Best-effort: the channel is also established by
     /// whichever side dials first, so only one peer needs to succeed.
-    fn ensure_share_peer(&self, handle: ClientHandle) {
-        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
-        if let Some(addr) = self.client_manager.active_addr(handle) {
-            self.share.ensure_peer(SocketAddr::new(addr.ip(), port));
-        } else if let Some(ips) = self.client_manager.get_ips(handle) {
-            for ip in ips {
-                self.share.ensure_peer(SocketAddr::new(ip, port));
-            }
+    fn ensure_share_peer(&mut self, handle: ClientHandle) {
+        let target = self.share_peer_addrs(handle);
+        let previous = self.share_desired.remove(&handle).unwrap_or_default();
+        // stop dialing any address that dropped out of the target set (e.g. a
+        // DNS re-resolution replaced the client's ips) so it isn't re-dialed
+        // forever, then (re)arm the current ones.
+        for addr in previous.difference(&target) {
+            self.share.stop_peer(*addr);
+        }
+        for addr in &target {
+            self.share.ensure_peer(*addr);
+        }
+        if !target.is_empty() {
+            self.share_desired.insert(handle, target);
+        }
+    }
+
+    /// Stop the data plane from (re)dialing a client that is no longer active
+    /// (deactivated / removed). Any live connection is left intact until it
+    /// drops on its own — this only cancels the auto-reconnect so a
+    /// deactivated peer isn't re-dialed forever. Uses the tracked desired set so
+    /// stale addresses from earlier resolutions are cleaned up too, not just the
+    /// client's current ips.
+    fn stop_share_peer(&mut self, handle: ClientHandle) {
+        let mut addrs = self.share_desired.remove(&handle).unwrap_or_default();
+        // union in the currently-known addresses in case the desired set was
+        // never populated (defensive; normally a superset already).
+        addrs.extend(self.share_peer_addrs(handle));
+        for addr in addrs {
+            self.share.stop_peer(addr);
         }
     }
 
@@ -529,7 +684,17 @@ impl Service {
         let active_client = self
             .active_control
             .filter(|_| self.config.show_control_indicator());
-        let release_bind = active_client.map(|_| format_release_bind(&self.config.release_bind()));
+        // Name the dedicated snap-back bind when one is configured —
+        // it is the shortcut we want users to reach for — otherwise fall back
+        // to the emergency release bind.
+        let release_bind = active_client.map(|_| {
+            let return_bind = self.config.return_bind();
+            if return_bind.is_empty() {
+                format_release_bind(&self.config.release_bind())
+            } else {
+                format_release_bind(&return_bind)
+            }
+        });
         self.notify_frontend(FrontendEvent::ControlStatus {
             active_client,
             release_bind,
@@ -544,11 +709,20 @@ impl Service {
             }
             DnsEvent::Resolved(handle, hostname, ips) => {
                 self.client_manager.set_resolving(handle, false);
-                if let Err(e) = &ips {
-                    log::warn!("could not resolve {hostname}: {e}");
+                match ips {
+                    Ok(ips) => self.client_manager.set_dns_ips(handle, ips),
+                    // Keep the last-known-good addresses on a resolve failure
+                    // instead of wiping them. Windows intermittently returns
+                    // "no such host" for `.local` names its OS otherwise
+                    // resolves; clearing the ips there would drop a working
+                    // connection and (for an active client) start the
+                    // unreachable busy-loop. Falling back to the cached ip lets
+                    // the existing/backing-off dial keep the peer reachable
+                    // across a transient resolve hiccup.
+                    Err(e) => log::warn!(
+                        "could not resolve {hostname}: {e}; keeping last-known-good address(es)"
+                    ),
                 }
-                let ips = ips.unwrap_or_default();
-                self.client_manager.set_dns_ips(handle, ips);
                 // dial the data-plane peer only once the addresses are known, and
                 // only for active clients — this catches the activation-time race
                 // where IPs arrive after `activate_client`, without dialing on
@@ -566,6 +740,25 @@ impl Service {
     fn resolve(&self, handle: ClientHandle) {
         if let Some(hostname) = self.client_manager.get_hostname(handle) {
             self.resolver.resolve(handle, hostname);
+        }
+    }
+
+    /// Re-resolve every active client that currently has no known address.
+    /// Skips clients already resolving and those with an address (fixed or
+    /// last-known-good), so a name that was unresolvable at activation gets a
+    /// fresh attempt on each interval rather than being stuck until the user
+    /// manually re-resolves or restarts.
+    fn retry_unresolved_clients(&self) {
+        for handle in self.client_manager.active_clients() {
+            let has_addr = self
+                .client_manager
+                .get_ips(handle)
+                .is_some_and(|ips| !ips.is_empty());
+            if has_addr || self.client_manager.resolving(handle) {
+                continue;
+            }
+            log::debug!("retrying dns resolution for unresolved active client {handle}");
+            self.resolve(handle);
         }
     }
 
@@ -685,6 +878,7 @@ impl Service {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
             self.capture.destroy(handle);
+            self.stop_share_peer(handle);
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
         }
@@ -728,6 +922,9 @@ impl Service {
     }
 
     fn remove_client(&mut self, handle: ClientHandle) {
+        // stop re-dialing the data plane before dropping the client's state
+        // (its addresses are needed to address the stop).
+        self.stop_share_peer(handle);
         if self
             .client_manager
             .remove_client(handle)
@@ -757,13 +954,54 @@ impl Service {
         self.broadcast_client(handle);
     }
 
-    fn update_pos(&mut self, handle: ClientHandle, pos: Position) {
+    /// Returns whether the position actually changed, so the caller can skip a
+    /// redundant `save_config` on a no-op update.
+    fn update_pos(&mut self, handle: ClientHandle, pos: Position) -> bool {
+        // No actual change → skip the capture rebuild, the frontend broadcast, and
+        // the reciprocal wire message. (`set_pos` returns whether capture must be
+        // rebuilt, not whether the position changed, so gate on `get_pos` instead.)
+        if self.client_manager.get_pos(handle) == Some(pos) {
+            return false;
+        }
         // update state in event input emulator & input capture
         if self.client_manager.set_pos(handle, pos) {
             self.deactivate_client(handle);
             self.activate_client(handle);
         }
         self.broadcast_client(handle);
+        // Keep both machines' edge geometry in agreement: tell the peer to
+        // place *us* on the opposite edge. This is the local, user-initiated path
+        // (`FrontendRequest::UpdatePosition`); the inbound apply path deliberately
+        // does not call this, so there is no echo loop.
+        self.send_reciprocal_position(handle, pos);
+        true
+    }
+
+    /// Tell the data-plane peer backing `handle` where it should place us, so a
+    /// local position change reciprocally updates the peer's own configuration
+    ///. No-op if the client is not connected on the data plane.
+    fn send_reciprocal_position(&self, handle: ClientHandle, pos: Position) {
+        if let Some(fp) = self.fingerprint_for_client(handle) {
+            self.share
+                .send_reciprocal_position(fp, to_edge_pos(pos).opposite());
+        }
+    }
+
+    /// Resolve a client handle to the fingerprint of the data-plane peer at one
+    /// of its addresses, if currently connected. Mirrors the resolution used by
+    /// directed file sends.
+    fn fingerprint_for_client(&self, handle: ClientHandle) -> Option<String> {
+        let mut ips: HashSet<IpAddr> = HashSet::new();
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            ips.insert(addr.ip());
+        }
+        if let Some(client_ips) = self.client_manager.get_ips(handle) {
+            ips.extend(client_ips);
+        }
+        self.share_peers
+            .iter()
+            .find(|(_, ip)| ips.contains(ip))
+            .map(|(fp, _)| fp.clone())
     }
 
     fn update_enter_hook(&mut self, handle: ClientHandle, enter_hook: Option<String>) {
@@ -807,6 +1045,28 @@ impl Service {
     }
 }
 
+/// Convert an IPC [`Position`] to the data-plane [`EdgePosition`] used to sync
+/// a shared edge with a peer.
+fn to_edge_pos(pos: Position) -> EdgePosition {
+    match pos {
+        Position::Left => EdgePosition::Left,
+        Position::Right => EdgePosition::Right,
+        Position::Top => EdgePosition::Top,
+        Position::Bottom => EdgePosition::Bottom,
+    }
+}
+
+/// Convert a data-plane [`EdgePosition`] received from a peer back to the IPC
+/// [`Position`] used everywhere else in the service.
+fn from_edge_pos(pos: EdgePosition) -> Position {
+    match pos {
+        EdgePosition::Left => Position::Left,
+        EdgePosition::Right => Position::Right,
+        EdgePosition::Top => Position::Top,
+        EdgePosition::Bottom => Position::Bottom,
+    }
+}
+
 /// Render a release-bind chord as a human-readable string (e.g.
 /// `LeftCtrl+LeftShift+LeftMeta+LeftAlt`) for the control-location indicator.
 /// Uses the scancode `Debug` name with the `Key` prefix trimmed; falls back to
@@ -823,8 +1083,9 @@ fn format_release_bind(keys: &[input_event::scancode::Linux]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_release_bind;
+    use super::{format_release_bind, from_edge_pos, to_edge_pos};
     use input_event::scancode::Linux::{KeyLeftAlt, KeyLeftCtrl, KeyLeftMeta, KeyLeftShift};
+    use lan_mouse_ipc::Position;
 
     #[test]
     fn release_bind_is_rendered_human_readable() {
@@ -834,5 +1095,39 @@ mod tests {
         );
         // empty bind falls back to a generic phrase rather than an empty string
         assert_eq!(format_release_bind(&[]), "the release shortcut");
+    }
+
+    #[test]
+    fn edge_position_conversion_roundtrips() {
+        for pos in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            assert_eq!(from_edge_pos(to_edge_pos(pos)), pos);
+        }
+    }
+
+    #[test]
+    fn reciprocal_position_is_the_opposite_edge() {
+        // what we ask the peer to place us at is the mirror of where we put it,
+        // so both machines agree on the shared boundary
+        assert_eq!(
+            from_edge_pos(to_edge_pos(Position::Left).opposite()),
+            Position::Right
+        );
+        assert_eq!(
+            from_edge_pos(to_edge_pos(Position::Right).opposite()),
+            Position::Left
+        );
+        assert_eq!(
+            from_edge_pos(to_edge_pos(Position::Top).opposite()),
+            Position::Bottom
+        );
+        assert_eq!(
+            from_edge_pos(to_edge_pos(Position::Bottom).opposite()),
+            Position::Top
+        );
     }
 }

@@ -66,6 +66,12 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
+    /// dedicated "snap-back" shortcut that returns control to this machine
+    /// while the pointer/keyboard is on a remote client. Distinct
+    /// from `release_bind` (the emergency/panic chord) so it can be a simpler,
+    /// easier-to-hit convenience combo. Empty/unset means disabled (opt-in);
+    /// `release_bind` still works regardless.
+    return_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -497,6 +503,16 @@ impl Config {
             .as_ref()
             .and_then(|c| c.release_bind.clone())
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
+    }
+
+    /// dedicated snap-back bind for returning control to the host.
+    /// Empty when unset, meaning the convenience shortcut is disabled and only
+    /// the emergency `release_bind` returns control.
+    pub fn return_bind(&self) -> Vec<scancode::Linux> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.return_bind.clone())
+            .unwrap_or_default()
     }
 
     /// whether local clipboard changes are auto-synced to peers (default `true`)

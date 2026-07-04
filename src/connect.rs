@@ -100,10 +100,18 @@ pub(crate) struct LanMouseConnection {
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    /// Notifies the service loop that a client's pong `alive`
+    /// (emulation availability) flipped, so it can broadcast the new
+    /// "controllable" state to the frontend.
+    alive_tx: Sender<ClientHandle>,
 }
 
 impl LanMouseConnection {
-    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
+    pub(crate) fn new(
+        cert: Certificate,
+        client_manager: ClientManager,
+        alive_tx: Sender<ClientHandle>,
+    ) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
             cert,
@@ -113,6 +121,7 @@ impl LanMouseConnection {
             recv_rx,
             recv_tx,
             ping_response: Default::default(),
+            alive_tx,
         }
     }
 
@@ -163,7 +172,14 @@ impl LanMouseConnection {
                     Ok(_) => {}
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
-                        disconnect(&self.client_manager, handle, addr, &self.conns).await;
+                        disconnect(
+                            &self.client_manager,
+                            handle,
+                            addr,
+                            &self.conns,
+                            &self.alive_tx,
+                        )
+                        .await;
                     }
                 }
                 log::trace!("{event} >->->->->- {addr}");
@@ -184,12 +200,14 @@ impl LanMouseConnection {
                 self.connecting.clone(),
                 self.recv_tx.clone(),
                 self.ping_response.clone(),
+                self.alive_tx.clone(),
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_to_handle(
     client_manager: ClientManager,
     cert: Certificate,
@@ -198,6 +216,7 @@ async fn connect_to_handle(
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    alive_tx: Sender<ClientHandle>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -246,6 +265,7 @@ async fn connect_to_handle(
             conns,
             tx,
             ping_response.clone(),
+            alive_tx,
         ));
         return Ok(());
     }
@@ -281,6 +301,7 @@ async fn ping_pong(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
@@ -289,6 +310,7 @@ async fn receive_loop(
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    alive_tx: Sender<ClientHandle>,
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
     while conn.recv(&mut buf).await.is_ok() {
@@ -298,7 +320,11 @@ async fn receive_loop(
                 match event {
                     ProtoEvent::Pong(b) => {
                         client_manager.set_active_addr(handle, Some(addr));
-                        client_manager.set_alive(handle, b);
+                        // broadcast the "controllable" state to the frontend
+                        // only when the pong flag actually flips.
+                        if client_manager.set_alive(handle, b) {
+                            let _ = alive_tx.send(handle);
+                        }
                         ping_response.borrow_mut().insert(addr);
                     }
                     ProtoEvent::Hello { commit } => {
@@ -315,7 +341,7 @@ async fn receive_loop(
         }
     }
     log::warn!("recv error");
-    disconnect(&client_manager, handle, addr, &conns).await;
+    disconnect(&client_manager, handle, addr, &conns, &alive_tx).await;
 }
 
 async fn disconnect(
@@ -323,11 +349,18 @@ async fn disconnect(
     handle: ClientHandle,
     addr: SocketAddr,
     conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
+    alive_tx: &Sender<ClientHandle>,
 ) {
     log::warn!("client ({handle}) @ {addr} connection closed");
     conns.lock().await.remove(&addr);
     client_manager.set_active_addr(handle, None);
     client_manager.set_peer_commit(handle, None);
+    // the input plane is down, so the pong `alive` flag is stale:
+    // clear it and broadcast so the "controllable" indicator turns off
+    // together with the connection.
+    if client_manager.set_alive(handle, false) {
+        let _ = alive_tx.send(handle);
+    }
     let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
     log::info!("active connections: {active:?}");
 }
@@ -344,7 +377,8 @@ mod tests {
     fn known_unusable_only_for_confirmed_dead_clients() {
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
         let client_manager = ClientManager::default();
-        let conn = LanMouseConnection::new(cert, client_manager.clone());
+        let (alive_tx, _alive_rx) = channel();
+        let conn = LanMouseConnection::new(cert, client_manager.clone(), alive_tx);
         let handle = client_manager.add_client();
 
         // never pinged (no active_addr): allowed through so connect can happen

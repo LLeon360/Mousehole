@@ -1,7 +1,12 @@
 # example configuration
 
-# configure release bind
+# configure release bind (the emergency chord that always returns control home)
 release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
+
+# optional dedicated "snap-back" shortcut that returns control to this machine
+# while it is on a remote client. Distinct from release_bind so it can be a
+# simpler, easier-to-hit combo; unset means disabled.
+# return_bind = [ "KeyLeftCtrl", "KeyLeftAlt", "KeyHome" ]
 
 # optional port (defaults to 4242)
 port = 4242
