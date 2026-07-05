@@ -150,6 +150,13 @@ pub enum DataMsg {
     /// as a close); the automatic redial re-establishes it, so the disruption is
     /// transient and only recurs on an actual position change.
     ReciprocalPosition(EdgePosition),
+    /// request that the receiving peer lock its own session. An explicit, parameterless variant — never a command string —
+    /// so a peer can only trigger the OS lock, not arbitrary execution.
+    ///
+    /// Appended last to preserve already-released variant indices (see the note
+    /// above): `ShelfItem`/`Ping`/`Pong` shipped first, then `ReciprocalPosition`
+    /// took index 8, so `LockAll` is index 9.
+    LockAll,
 }
 
 /// Errors that can occur while framing/deframing [`DataMsg`]s.
@@ -161,6 +168,37 @@ pub enum FrameError {
     TooLarge(u32),
     #[error("failed to encode/decode message: {0}")]
     Codec(#[from] bincode::Error),
+}
+
+impl FrameError {
+    /// Whether the stream is still frame-aligned after this error, so the reader
+    /// may skip the offending frame and keep the connection alive.
+    ///
+    /// [`read_frame`] reads the entire length-delimited body into memory
+    /// (`read_exact`) *before* handing it to `bincode`, so a [`Codec`] failure
+    /// occurs only after the frame's bytes have already been consumed — the next
+    /// `read_frame` therefore starts on a clean frame boundary. This is what
+    /// makes the wire format forward-compatible: a peer receiving a
+    /// message variant it doesn't understand (a newer build appended a
+    /// [`DataMsg`] variant) can drop just that frame instead of tearing the
+    /// connection down and reconnect-looping.
+    ///
+    /// [`Io`](FrameError::Io) (the peer/socket is gone) and
+    /// [`TooLarge`](FrameError::TooLarge) (rejected *before* the body is read,
+    /// so the stream is misaligned) are **not** recoverable.
+    ///
+    /// This classification is coupled to [`read_frame`]'s read-into-buffer-then-
+    /// decode implementation: it holds only because the whole body is consumed
+    /// before decoding. If `read_frame` were ever changed to stream directly
+    /// into `bincode` (e.g. `deserialize_from`), a decode error could leave
+    /// bytes in the stream and `Codec` would no longer be recoverable (the
+    /// `unknown_variant_is_recoverable_and_stream_stays_aligned` test guards
+    /// this by reading a valid frame after a bad one).
+    ///
+    /// [`Codec`]: FrameError::Codec
+    pub fn is_recoverable(&self) -> bool {
+        matches!(self, FrameError::Codec(_))
+    }
 }
 
 /// Write a single length-prefixed, `bincode`-encoded [`DataMsg`] to `w`.
@@ -239,6 +277,58 @@ mod tests {
     async fn heartbeat_roundtrip() {
         assert!(matches!(roundtrip(DataMsg::Ping).await, DataMsg::Ping));
         assert!(matches!(roundtrip(DataMsg::Pong).await, DataMsg::Pong));
+    }
+
+    /// Forward-compat: a frame whose variant tag is unknown to this build
+    /// must fail *recoverably* (the whole body was consumed, so the stream stays
+    /// frame-aligned) and a following valid frame must still decode. This is the
+    /// invariant the reader loop relies on to skip newer/unknown variants
+    /// instead of tearing the connection down.
+    #[tokio::test]
+    async fn unknown_variant_is_recoverable_and_stream_stays_aligned() {
+        let (mut a, mut b) = tokio::io::duplex(1024 * 1024);
+
+        // hand-craft a frame with a bincode variant index far past any real
+        // `DataMsg` variant (u32-LE tag = 9999, no fields). bincode rejects the
+        // index before reading any fields, so the 4-byte body is the whole frame.
+        let bogus_body = 9999u32.to_le_bytes();
+        write_frame_raw(&mut a, &bogus_body).await;
+        // a normal frame right behind it
+        write_frame(&mut a, &DataMsg::Ping).await.expect("write");
+
+        let err = read_frame(&mut b).await.expect_err("unknown variant");
+        assert!(matches!(err, FrameError::Codec(_)));
+        assert!(err.is_recoverable(), "unknown variant must be recoverable");
+
+        // the stream is still aligned: the next frame reads cleanly
+        assert!(matches!(
+            read_frame(&mut b).await.expect("read"),
+            DataMsg::Ping
+        ));
+    }
+
+    /// IO/oversize errors are *not* recoverable (the stream is either gone or
+    /// misaligned), so the reader loop must close on them.
+    #[test]
+    fn io_and_oversize_errors_are_not_recoverable() {
+        assert!(!FrameError::TooLarge(MAX_FRAME_SIZE + 1).is_recoverable());
+        assert!(
+            !FrameError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+                .is_recoverable()
+        );
+    }
+
+    /// Write a length-prefixed frame with an arbitrary (possibly undecodable)
+    /// body, bypassing `bincode` so tests can simulate an unknown variant.
+    async fn write_frame_raw<W>(w: &mut W, body: &[u8])
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        w.write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .expect("len");
+        w.write_all(body).await.expect("body");
+        w.flush().await.expect("flush");
     }
 
     #[tokio::test]
@@ -326,6 +416,7 @@ mod tests {
         assert_eq!(tag(DataMsg::Ping), 6);
         assert_eq!(tag(DataMsg::Pong), 7);
         assert_eq!(tag(DataMsg::ReciprocalPosition(EdgePosition::Left)), 8);
+        assert_eq!(tag(DataMsg::LockAll), 9);
     }
 
     #[tokio::test]

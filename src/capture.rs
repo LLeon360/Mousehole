@@ -75,6 +75,8 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// enable/disable edge switching (suspend = `false`)
+    SetSwitchingEnabled(bool),
     /// set the dedicated snap-back / return bind
     SetReturnBind(Vec<scancode::Linux>),
 }
@@ -101,6 +103,7 @@ impl Capture {
             release_bind: Rc::new(RefCell::new(release_bind)),
             return_bind: Rc::new(RefCell::new(return_bind)),
             state: Default::default(),
+            switching_enabled: true,
             waiting_since: None,
         };
         let task = spawn_local(capture_task.run());
@@ -158,6 +161,12 @@ impl Capture {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
 
+    pub(crate) fn set_switching_enabled(&self, enabled: bool) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::SetSwitchingEnabled(enabled));
+    }
+
     pub(crate) fn set_return_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReturnBind(bind));
     }
@@ -199,6 +208,9 @@ struct CaptureTask {
     return_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    /// when `false`, edge switching is suspended: no barriers are created, so
+    /// local input is never captured at the screen edges.
+    switching_enabled: bool,
     /// when the current capture entered `WaitingForAck`, i.e. the pointer has
     /// crossed onto a client and grabbed local input but the client hasn't
     /// acknowledged the handshake yet. The watchdog auto-releases if this
@@ -255,6 +267,9 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::SetSwitchingEnabled(enabled) => {
+                            self.switching_enabled = enabled;
+                        }
                         CaptureRequest::SetReturnBind(bind) => {
                             self.return_bind.borrow_mut().clone_from(&bind);
                         }
@@ -310,6 +325,11 @@ impl CaptureTask {
     }
 
     async fn create_captures(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        // while switching is suspended we keep the configured captures but do
+        // not install any barriers, so the local edges never grab input
+        if !self.switching_enabled {
+            return Ok(());
+        }
         let captures = self.captures.clone();
         for (handle, pos, _type) in captures {
             tokio::select! {
@@ -318,6 +338,82 @@ impl CaptureTask {
             }
         }
         Ok(())
+    }
+
+    /// Suspend or resume edge switching at runtime. Suspending releases the
+    /// pointer and tears down every barrier so local input is no longer
+    /// captured at the screen edges; resuming reinstalls the barriers for the
+    /// configured captures. No-op if the state is unchanged.
+    async fn set_switching_enabled(
+        &mut self,
+        capture: &mut InputCapture,
+        enabled: bool,
+    ) -> Result<(), CaptureError> {
+        if self.switching_enabled == enabled {
+            return Ok(());
+        }
+        let captures = self.captures.clone();
+        if enabled {
+            log::info!("resuming edge switching");
+            // Install the barriers *before* flipping `switching_enabled`, and
+            // roll back any partial creation on error. Otherwise a mid-loop
+            // `create` failure would leave the backend's `id_map` half-populated
+            // with `switching_enabled == true`; the task would terminate and, on
+            // its next start, `create_captures` would re-create the already-known
+            // handles and trip `InputCapture::create`'s `assert!` (panic).
+            let mut created: Vec<CaptureHandle> = Vec::new();
+            for (handle, pos, _type) in captures {
+                let r = tokio::select! {
+                    r = capture.create(handle, pos) => r,
+                    _ = self.cancellation_token.cancelled() => {
+                        Self::rollback_creates(capture, &created).await;
+                        return Ok(());
+                    }
+                };
+                match r {
+                    Ok(()) => created.push(handle),
+                    Err(e) => {
+                        Self::rollback_creates(capture, &created).await;
+                        return Err(e);
+                    }
+                }
+            }
+            self.switching_enabled = true;
+        } else {
+            log::info!("suspending edge switching");
+            self.switching_enabled = false;
+            self.release_capture(capture).await?;
+            // Destroy *every* barrier even if one fails (rather than bailing on
+            // the first `?`), so the backend's `id_map` is cleared as fully as
+            // possible before we surface the error. The first error is still
+            // returned once the loop finishes — that propagates up through
+            // `do_capture_session`, which terminates and recreates the
+            // `InputCapture`; the fresh instance starts from an empty `id_map`,
+            // so this is the intended recovery path, not a swallowed error.
+            let mut first_err = None;
+            for (handle, _pos, _type) in captures {
+                if let Err(e) = capture.destroy(handle).await {
+                    log::warn!("suspend: failed to destroy capture {handle}: {e}");
+                    first_err.get_or_insert(e);
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Destroy a set of just-created captures (in reverse order) after a failed
+    /// or cancelled resume, so the backend's `id_map` doesn't keep entries the
+    /// wrapper state no longer reflects. Best-effort: destroy errors are logged
+    /// and ignored since we're already unwinding.
+    async fn rollback_creates(capture: &mut InputCapture, created: &[CaptureHandle]) {
+        for &handle in created.iter().rev() {
+            if let Err(e) = capture.destroy(handle).await {
+                log::warn!("rollback: failed to destroy capture {handle}: {e}");
+            }
+        }
     }
 
     async fn do_capture_session(
@@ -366,7 +462,9 @@ impl CaptureTask {
                     CaptureRequest::Release => self.release_capture(capture).await?,
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
-                        capture.create(h, p).await?;
+                        if self.switching_enabled {
+                            capture.create(h, p).await?;
+                        }
                     }
                     CaptureRequest::Destroy(h) => {
                         // If we're destroying the client control is currently
@@ -379,10 +477,15 @@ impl CaptureTask {
                             self.release_capture(capture).await?;
                         }
                         self.remove_capture(h);
-                        capture.destroy(h).await?;
+                        if self.switching_enabled {
+                            capture.destroy(h).await?;
+                        }
                     }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
+                    }
+                    CaptureRequest::SetSwitchingEnabled(enabled) => {
+                        self.set_switching_enabled(capture, enabled).await?;
                     }
                     CaptureRequest::SetReturnBind(bind) => {
                         self.return_bind.borrow_mut().clone_from(&bind);
@@ -762,7 +865,115 @@ impl<T> Drop for DropGuard<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::ClientManager;
+    use input_capture::{Backend, Position};
     use input_event::scancode::Linux::{KeyHome, KeyLeftAlt, KeyLeftCtrl};
+    use webrtc_dtls::crypto::Certificate;
+
+    /// A minimal [`CaptureTask`] with no active client and no real peers, used
+    /// to drive the suspend/resume state machine against the dummy backend. The
+    /// channels and connection are kept inert: the methods under test
+    /// (`create_captures` / `set_switching_enabled`) only touch the configured
+    /// captures and the [`InputCapture`] wrapper, and `release_capture` is a
+    /// no-op while `active_client` is `None`.
+    fn test_task() -> CaptureTask {
+        let (_event_tx, _) = channel();
+        let (_req_tx, request_rx) = channel();
+        let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
+        let (alive_tx, _alive_rx) = channel();
+        let conn = LanMouseConnection::new(cert, ClientManager::default(), alive_tx);
+        CaptureTask {
+            active_client: None,
+            backend: Some(Backend::Dummy),
+            cancellation_token: CancellationToken::new(),
+            captures: Vec::new(),
+            conn,
+            cross_cooldown: Default::default(),
+            event_tx: _event_tx,
+            request_rx,
+            release_bind: Rc::new(RefCell::new(Vec::new())),
+            return_bind: Rc::new(RefCell::new(Vec::new())),
+            state: State::default(),
+            switching_enabled: true,
+            waiting_since: None,
+        }
+    }
+
+    /// Resuming after a suspend (and resuming with a capture added while
+    /// suspended) must reinstall barriers without tripping
+    /// `InputCapture::create`'s `assert!(!id_map.contains_key(..))`. This pins
+    /// the invariant the resume rollback protects: the wrapper's installed set
+    /// always matches the backend's `id_map`, so a create is never issued for a
+    /// handle that is already present.
+    #[tokio::test]
+    async fn suspend_resume_reinstalls_without_double_create() {
+        let mut task = test_task();
+        let mut cap = InputCapture::new(Some(Backend::Dummy))
+            .await
+            .expect("dummy capture");
+
+        // two configured captures at distinct edges, installed while enabled
+        task.add_capture(0, Position::Left, CaptureType::Default);
+        task.add_capture(1, Position::Right, CaptureType::Default);
+        task.create_captures(&mut cap)
+            .await
+            .expect("initial install");
+
+        // suspend: every barrier is torn down
+        task.set_switching_enabled(&mut cap, false)
+            .await
+            .expect("suspend");
+
+        // a capture added while suspended must be installed on resume; resuming
+        // must also re-create the two that suspend tore down — without panicking
+        task.add_capture(2, Position::Top, CaptureType::Default);
+        task.set_switching_enabled(&mut cap, true)
+            .await
+            .expect("resume");
+
+        // a second cycle is the regression case: previously a half-populated
+        // id_map could survive a resume and double-create on the next start
+        task.set_switching_enabled(&mut cap, false)
+            .await
+            .expect("suspend 2");
+        task.set_switching_enabled(&mut cap, true)
+            .await
+            .expect("resume 2");
+
+        // redundant transitions are no-ops, not errors
+        task.set_switching_enabled(&mut cap, true)
+            .await
+            .expect("resume no-op");
+
+        cap.terminate().await.expect("terminate");
+    }
+
+    /// Multiple captures sharing one screen edge must each be tracked across a
+    /// suspend/resume cycle: the shared position is created once but only torn
+    /// down when the last handle there is removed, so resume re-creates exactly
+    /// what was configured.
+    #[tokio::test]
+    async fn suspend_resume_handles_shared_edge() {
+        let mut task = test_task();
+        let mut cap = InputCapture::new(Some(Backend::Dummy))
+            .await
+            .expect("dummy capture");
+
+        task.add_capture(0, Position::Left, CaptureType::Default);
+        task.add_capture(1, Position::Left, CaptureType::Default);
+        task.create_captures(&mut cap)
+            .await
+            .expect("initial install");
+
+        task.set_switching_enabled(&mut cap, false)
+            .await
+            .expect("suspend");
+        task.set_switching_enabled(&mut cap, true)
+            .await
+            .expect("resume");
+
+        cap.terminate().await.expect("terminate");
+    }
 
     #[test]
     fn bind_disabled_when_empty() {

@@ -46,6 +46,11 @@ const DEDUP_GRACE: Duration = Duration::from_millis(750);
 /// reconnect. Comfortably larger than several `POLL_INTERVAL`s so a single
 /// dropped ping doesn't cause a false disconnect.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
+/// how long a fully-received batch waits for the user's accept/decline in
+/// `accept_files = prompt` mode before it is auto-declined and removed from
+/// disk. Bounds the disk a peer can tie up while the prompt is unanswered (e.g.
+/// the frontend is closed).
+const HELD_BATCH_TTL: Duration = Duration::from_secs(120);
 
 /// Whether local clipboard changes are broadcast to peers automatically.
 ///
@@ -83,10 +88,21 @@ pub enum ShareEvent {
     ClipboardImageReceived,
     /// a batch of files was received and written to disk
     FilesReceived(Vec<PathBuf>),
+    /// a batch was fully received but is held pending the user's decision
+    /// (`accept_files = prompt`); the frontend should prompt and answer via
+    /// [`ShareManager::respond_to_file_offer`]
+    IncomingFilesPending {
+        fingerprint: String,
+        batch: u64,
+        files: Vec<String>,
+        total_bytes: u64,
+    },
     /// an outbound batch finished streaming to peers (`count` files)
     FilesSent { count: usize },
     /// an outbound batch failed to stream (e.g. a file became unreadable)
     FilesSendFailed(String),
+    /// a peer asked us to lock this machine's session
+    LockRequested,
     /// the clipboard shelf changed (item pushed/removed/pinned, locally or from
     /// a peer). Carries a snapshot of the current entries, newest first.
     ShelfChanged(Vec<ShelfItemInfo>),
@@ -123,6 +139,14 @@ enum ShareCmd {
     SendFiles(Vec<PathBuf>),
     /// stream the given files only to the peer with this fingerprint
     SendFilesTo(String, Vec<PathBuf>),
+    /// answer a held incoming file offer (`accept_files = prompt`)
+    RespondToFileOffer {
+        fingerprint: String,
+        batch: u64,
+        accept: bool,
+    },
+    /// broadcast a lock request to every connected peer
+    LockAll,
     /// read the file list off the OS clipboard and stream it (`None` =>
     /// broadcast, `Some(fingerprint)` => directed). The blocking clipboard read
     /// runs on a worker thread so it never stalls the event loop.
@@ -231,6 +255,7 @@ impl ShareManager {
         fingerprint: String,
         server_config: Arc<ServerConfig>,
         client_config: Arc<ClientConfig>,
+        prompt_incoming: bool,
         clipboard_sync_mode: ClipboardSyncMode,
     ) -> Self {
         let (event_tx, event_rx) = channel::<ShareEvent>();
@@ -250,6 +275,7 @@ impl ShareManager {
             server_config,
             client_config,
             clipboard,
+            prompt_incoming,
             clipboard_sync_mode,
             cmd_rx,
             event_tx.clone(),
@@ -285,6 +311,25 @@ impl ShareManager {
     /// `fingerprint` (directed quickshare to a specific client).
     pub fn send_files_to(&self, fingerprint: String, paths: Vec<PathBuf>) {
         let _ = self.cmd_tx.send(ShareCmd::SendFilesTo(fingerprint, paths));
+    }
+
+    /// Answer a held incoming file offer (see
+    /// [`ShareEvent::IncomingFilesPending`]). `accept = true` publishes the
+    /// batch and surfaces it as [`ShareEvent::FilesReceived`]; `false` discards
+    /// it, leaving nothing on disk.
+    pub fn respond_to_file_offer(&self, fingerprint: String, batch: u64, accept: bool) {
+        let _ = self.cmd_tx.send(ShareCmd::RespondToFileOffer {
+            fingerprint,
+            batch,
+            accept,
+        });
+    }
+
+    /// Broadcast a [`DataMsg::LockAll`] to every connected peer, asking each to
+    /// lock its own session. Locking the *local* machine is the caller's
+    /// responsibility (see `Service`), so this only covers the remote peers.
+    pub fn lock_all(&self) {
+        let _ = self.cmd_tx.send(ShareCmd::LockAll);
     }
 
     /// Read the files currently on the OS clipboard and stream them — to every
@@ -371,6 +416,7 @@ async fn run(
     server_config: Arc<ServerConfig>,
     client_config: Arc<ClientConfig>,
     clipboard: Option<Clipboard>,
+    prompt_incoming: bool,
     clipboard_sync_mode: ClipboardSyncMode,
     mut cmd_rx: Receiver<ShareCmd>,
     event_tx: Sender<ShareEvent>,
@@ -406,6 +452,17 @@ async fn run(
     let mut next_id: u64 = 0;
     // in-progress inbound file transfers, keyed by (peer fingerprint, batch id)
     let mut batches: HashMap<(String, u64), IncomingBatch> = HashMap::new();
+    // fully-received, verified batches awaiting the user's accept/decision in
+    // `accept_files = prompt` mode; keyed identically to `batches`. The
+    // `Instant` is the receipt time, used to expire unanswered prompts.
+    //
+    // Cleanup happens at exactly three sites, all via the idempotent
+    // `held.remove(&key)` (single-threaded `spawn_local`, so no races): (1) the
+    // user's `RespondToFileOffer` (accept → `commit`, decline → `abort`),
+    // (2) TTL expiry in the `poll.tick()` branch, and (3) peer teardown in
+    // `abort_peer_transfers`. A new cleanup path MUST also drop/`abort` the held
+    // batch so its staged `.part` files don't leak.
+    let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
     // base directory received files are written into
     let dest_dir = transfer::received_dir();
     // monotonic source of outbound batch ids
@@ -461,6 +518,58 @@ async fn run(
                         let _ = clip_read_tx.send((to, crate::clipboard_files::get_files()));
                     });
                 }
+                Some(ShareCmd::RespondToFileOffer { fingerprint, batch, accept }) => {
+                    let key = (fingerprint, batch);
+                    match held.remove(&key) {
+                        Some((b, _)) => {
+                            if accept {
+                                match b.commit().await {
+                                    Ok(paths) => {
+                                        log::info!(
+                                            "accepted {} held file(s) from {}",
+                                            paths.len(), key.0,
+                                        );
+                                        place_received_files(&paths);
+                                        let _ = event_tx.send(ShareEvent::FilesReceived(paths));
+                                    }
+                                    Err(e) => log::warn!(
+                                        "accepted file offer from {} failed to commit: {e}",
+                                        key.0,
+                                    ),
+                                }
+                            } else {
+                                log::info!("declined file offer {} from {}", key.1, key.0);
+                                b.abort().await;
+                            }
+                        }
+                        None => log::debug!(
+                            "response for unknown/expired file offer {} from {}",
+                            key.1, key.0,
+                        ),
+                    }
+                }
+                Some(ShareCmd::LockAll) => {
+                    if peers.is_empty() {
+                        log::warn!("lock-all: no connected peer to notify");
+                    } else {
+                        log::info!("lock-all: broadcasting lock to {} peer(s)", peers.len());
+                        // `LockAll` is a one-shot command with no re-sync (unlike
+                        // clipboard), so we must not drop it when a peer's queue is
+                        // momentarily full (e.g. mid file-transfer). Use the
+                        // high-priority control queue and `await` each send on a
+                        // spawned task — this applies backpressure instead of
+                        // dropping, and never blocks the service loop. A closed
+                        // peer just errors out.
+                        let msg = Arc::new(DataMsg::LockAll);
+                        let targets: Vec<bounded::Sender<Arc<DataMsg>>> =
+                            peers.values().map(|p| p.control_tx.clone()).collect();
+                        spawn_local(async move {
+                            for t in &targets {
+                                let _ = t.send(Arc::clone(&msg)).await;
+                            }
+                        });
+                    }
+                }
                 Some(ShareCmd::SetClipboardSyncMode(mode)) => {
                     if clip_mode != mode {
                         log::info!("clipboard sync mode -> {mode:?}");
@@ -468,10 +577,22 @@ async fn run(
                     }
                 }
                 Some(ShareCmd::SyncClipboardNow) => {
-                    sync_clipboard_now(&clipboard, &mut peers, &mut connected, &mut clip, &event_tx)
-                        .await
+                    let mut dead = Vec::new();
+                    sync_clipboard_now(
+                        &clipboard,
+                        &mut peers,
+                        &mut connected,
+                        &mut clip,
+                        &event_tx,
+                        &mut dead,
+                    )
+                    .await;
+                    for fp in dead {
+                        abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                    }
                 }
                 Some(ShareCmd::PushClipboardToShelf) => {
+                    let mut dead = Vec::new();
                     push_clipboard_to_shelf(
                         &clipboard,
                         &mut shelf,
@@ -479,8 +600,12 @@ async fn run(
                         &mut connected,
                         &mut clip,
                         &event_tx,
+                        &mut dead,
                     )
-                    .await
+                    .await;
+                    for fp in dead {
+                        abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                    }
                 }
                 Some(ShareCmd::ApplyShelfItem(id)) => {
                     apply_shelf_item(&clipboard, &shelf, &mut clip, id).await
@@ -515,8 +640,12 @@ async fn run(
                                 ),
                                 Err(bounded::error::TrySendError::Closed(_)) => {
                                     // Writer task gone → socket dead; drop the peer
-                                    // (the poll-tick re-dial will reconnect it).
+                                    // (the poll-tick re-dial will reconnect it) and
+                                    // discard its in-flight/held transfers so staged
+                                    // `.part` files don't linger until the TTL, as
+                                    // every other `remove_peer` site does.
                                     remove_peer(&fp, &mut peers, &mut connected, &event_tx);
+                                    abort_peer_transfers(&fp, &mut batches, &mut held).await;
                                 }
                             }
                         }
@@ -569,18 +698,11 @@ async fn run(
                                 // reconnect (for peers we dialed) is handled by
                                 // the poll-tick re-dial via `desired`.
                                 remove_peer(&fp, &mut peers, &mut connected, &event_tx);
-                                // drop any in-flight inbound transfers from this peer;
-                                // a FileEnd can no longer arrive on the dead connection
-                                let stale: Vec<_> = batches
-                                    .keys()
-                                    .filter(|(f, _)| *f == fp)
-                                    .cloned()
-                                    .collect();
-                                for key in stale {
-                                    if let Some(b) = batches.remove(&key) {
-                                        b.abort().await;
-                                    }
-                                }
+                                // drop this peer's in-flight and held inbound
+                                // batches; a FileEnd can no longer arrive on the
+                                // dead connection and the user can't accept a
+                                // held offer from a gone sender.
+                                abort_peer_transfers(&fp, &mut batches, &mut held).await;
                             }
                         }
                         Some(msg) => {
@@ -604,6 +726,10 @@ async fn run(
                             DataMsg::Pong => {}
                             DataMsg::ClipboardText(_) | DataMsg::ClipboardImage { .. } => {
                                 apply_inbound(msg, &clipboard, &mut clip, &event_tx).await
+                            }
+                            DataMsg::LockAll => {
+                                log::info!("lock-all: peer {fp} requested session lock");
+                                let _ = event_tx.send(ShareEvent::LockRequested);
                             }
                             DataMsg::ShelfItem(content) => {
                                 // validate at ingestion so a malformed peer image
@@ -631,7 +757,8 @@ async fn run(
                             }
                             file_msg => {
                                 handle_file_msg(
-                                    &fp, file_msg, &mut batches, &dest_dir, &event_tx,
+                                    &fp, file_msg, &mut batches, &mut held,
+                                    prompt_incoming, &dest_dir, &event_tx,
                                 )
                                 .await
                             }
@@ -641,6 +768,19 @@ async fn run(
                 }
             },
             _ = poll.tick() => {
+                // expire held offers the user never answered, so a peer can't
+                // tie up disk indefinitely behind an unanswered prompt
+                let expired: Vec<_> = held
+                    .iter()
+                    .filter(|(_, (_, t))| t.elapsed() >= HELD_BATCH_TTL)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in expired {
+                    if let Some((b, _)) = held.remove(&key) {
+                        log::info!("file offer {} from {} expired unanswered; discarding", key.1, key.0);
+                        b.abort().await;
+                    }
+                }
                 // re-dial any desired peer we don't have a live connection to,
                 // subject to its backoff — the reconnect engine.
                 let now = Instant::now();
@@ -669,7 +809,7 @@ async fn run(
                 }
                 // only time out peers we actually probe; an older peer without
                 // heartbeat support relies on TCP-level close detection.
-                let dead: Vec<String> = peers
+                let hb_dead: Vec<String> = peers
                     .iter()
                     .filter(|(_, p)| {
                         p.heartbeat_capable
@@ -677,10 +817,13 @@ async fn run(
                     })
                     .map(|(fp, _)| fp.clone())
                     .collect();
-                for fp in dead {
+                for fp in hb_dead {
                     log::warn!("data-plane peer {fp} heartbeat timed out; disconnecting");
                     remove_peer(&fp, &mut peers, &mut connected, &event_tx);
+                    // a timed-out peer can no longer complete or accept transfers
+                    abort_peer_transfers(&fp, &mut batches, &mut held).await;
                 }
+                let mut dead = Vec::new();
                 poll_clipboard(
                     &clipboard,
                     &mut peers,
@@ -688,8 +831,12 @@ async fn run(
                     &mut clip,
                     clip_mode,
                     &event_tx,
+                    &mut dead,
                 )
-                .await
+                .await;
+                for fp in dead {
+                    abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                }
             }
         }
     }
@@ -949,6 +1096,18 @@ fn register_connection(
                         break;
                     }
                 }
+                // forward-compat: a decode failure means the peer sent a
+                // frame we can't understand — almost always a message variant a
+                // newer build appended. The frame's bytes were fully consumed
+                // before decoding, so the stream is still aligned; skip this one
+                // frame and keep the connection (and all working features) alive
+                // instead of tearing it down and reconnect-looping.
+                Err(e) if e.is_recoverable() => {
+                    log::warn!(
+                        "data-plane: skipping undecodable frame from {reader_fp} \
+                         (likely an unknown/newer message variant): {e}"
+                    );
+                }
                 Err(e) => {
                     log::debug!("data-plane connection to {reader_fp} closed: {e}");
                     let _ = inbound_tx.send((reader_fp.clone(), id, None));
@@ -1053,14 +1212,15 @@ async fn apply_inbound(
             }
         }
         // file, shelf, heartbeat, and position messages are routed elsewhere,
-        // never here
+        // never here; `LockAll` is handled inline in the main loop, never here
         DataMsg::ShelfItem(_)
         | DataMsg::FileOffer { .. }
         | DataMsg::FileChunk { .. }
         | DataMsg::FileEnd { .. }
         | DataMsg::Ping
         | DataMsg::Pong
-        | DataMsg::ReciprocalPosition(_) => {}
+        | DataMsg::ReciprocalPosition(_)
+        | DataMsg::LockAll => {}
     }
 }
 
@@ -1068,22 +1228,32 @@ async fn apply_inbound(
 /// `FileOffer`, append bytes on `FileChunk`, and verify + surface paths on
 /// `FileEnd`. Batches are keyed by `(peer fingerprint, batch id)` so transfers
 /// from different peers (or reused ids after completion) never collide.
+#[allow(clippy::too_many_arguments)]
 async fn handle_file_msg(
     fp: &str,
     msg: DataMsg,
     batches: &mut HashMap<(String, u64), IncomingBatch>,
+    held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
+    prompt_incoming: bool,
     dest_dir: &Path,
     event_tx: &Sender<ShareEvent>,
 ) {
     match msg {
         DataMsg::FileOffer { batch, files } => {
             let key = (fp.to_string(), batch);
-            // a resent offer for the same id supersedes the old one; clean it up
+            // a resent offer for the same id supersedes the old one, whether it
+            // is still streaming or already held awaiting approval; clean it up
             if let Some(old) = batches.remove(&key) {
                 old.abort().await;
             }
-            // bound the number of incomplete batches a peer can hold open
-            let inflight = batches.keys().filter(|(f, _)| f == fp).count();
+            if let Some((old, _)) = held.remove(&key) {
+                old.abort().await;
+            }
+            // bound the number of batches a peer can hold open, counting both
+            // in-progress and held-for-approval batches so prompt mode can't be
+            // abused to pin unbounded disk behind unanswered prompts
+            let inflight = batches.keys().filter(|(f, _)| f == fp).count()
+                + held.keys().filter(|(f, _)| f == fp).count();
             if inflight >= transfer::MAX_INFLIGHT_BATCHES_PER_PEER {
                 log::warn!("too many in-flight batches from {fp}; rejecting offer {batch}");
                 return;
@@ -1111,33 +1281,51 @@ async fn handle_file_msg(
             }
         }
         DataMsg::FileEnd { batch, hashes } => {
-            if let Some(b) = batches.remove(&(fp.to_string(), batch)) {
-                match b.finish(&hashes).await {
+            let key = (fp.to_string(), batch);
+            let Some(mut b) = batches.remove(&key) else {
+                return;
+            };
+            if let Err(e) = b.verify(&hashes).await {
+                log::warn!("file transfer from {fp} rejected: {e}");
+                b.abort().await;
+                return;
+            }
+            if prompt_incoming {
+                // hold the verified-but-uncommitted batch; the final files only
+                // appear once the user accepts (see `RespondToFileOffer`). The
+                // `.part` files stay quarantined meanwhile and are removed on
+                // decline / timeout / disconnect, so nothing leaks.
+                log::info!(
+                    "holding {} file(s) from {fp} pending user approval",
+                    b.file_count(),
+                );
+                let _ = event_tx.send(ShareEvent::IncomingFilesPending {
+                    fingerprint: fp.to_string(),
+                    batch,
+                    files: b.file_names(),
+                    total_bytes: b.total_bytes(),
+                });
+                held.insert(key, (b, Instant::now()));
+            } else {
+                match b.commit().await {
                     Ok(paths) => {
                         log::info!("received {} file(s) from {fp}", paths.len());
-                        // offer them for "paste as files" in the native file
-                        // manager; best-effort, never fails the transfer. Run on
-                        // a blocking thread so the subprocess/clipboard syscalls
-                        // never stall the single-threaded event loop.
-                        let for_clipboard = paths.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if let Err(e) = crate::clipboard_files::set_files(&for_clipboard) {
-                                log::debug!("could not place received files on clipboard: {e}");
-                            }
-                        });
+                        place_received_files(&paths);
                         let _ = event_tx.send(ShareEvent::FilesReceived(paths));
                     }
                     Err(e) => log::warn!("file transfer from {fp} rejected: {e}"),
                 }
             }
         }
-        // clipboard, shelf, heartbeat, and position messages are handled elsewhere
+        // clipboard, shelf, heartbeat, and position messages are handled
+        // elsewhere; `LockAll` is handled inline in the main loop
         DataMsg::ClipboardText(_)
         | DataMsg::ClipboardImage { .. }
         | DataMsg::ShelfItem(_)
         | DataMsg::Ping
         | DataMsg::Pong
-        | DataMsg::ReciprocalPosition(_) => {}
+        | DataMsg::ReciprocalPosition(_)
+        | DataMsg::LockAll => {}
     }
 }
 
@@ -1165,6 +1353,7 @@ async fn push_clipboard_to_shelf(
     connected: &mut HashSet<SocketAddr>,
     clip: &mut ClipHashes,
     event_tx: &Sender<ShareEvent>,
+    dead_peers: &mut Vec<String>,
 ) {
     let Some(cb) = clipboard else {
         log::warn!("cannot push to shelf: clipboard unavailable");
@@ -1207,7 +1396,13 @@ async fn push_clipboard_to_shelf(
     emit_shelf_changed(shelf, event_tx);
     // propagate to peers; best-effort like a clipboard broadcast (a peer mid
     // large transfer may miss it — re-pushing re-delivers).
-    broadcast(peers, connected, DataMsg::ShelfItem(content), event_tx);
+    broadcast(
+        peers,
+        connected,
+        DataMsg::ShelfItem(content),
+        event_tx,
+        dead_peers,
+    );
 }
 
 /// Place the shelf entry with `id` onto the local clipboard. The clipboard
@@ -1261,6 +1456,18 @@ async fn apply_shelf_item(
     }
 }
 
+/// Offer received files for "paste as files" in the native file manager.
+/// Best-effort and never fails the transfer; runs on a blocking thread so the
+/// subprocess/clipboard syscalls never stall the single-threaded event loop.
+fn place_received_files(paths: &[PathBuf]) {
+    let for_clipboard = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = crate::clipboard_files::set_files(&for_clipboard) {
+            log::debug!("could not place received files on clipboard: {e}");
+        }
+    });
+}
+
 /// Poll the local clipboard and broadcast any change to all connected peers.
 ///
 /// In [`ClipboardSyncMode::Manual`] the last-seen hashes are still advanced (so
@@ -1273,6 +1480,7 @@ async fn poll_clipboard(
     clip: &mut ClipHashes,
     mode: ClipboardSyncMode,
     event_tx: &Sender<ShareEvent>,
+    dead_peers: &mut Vec<String>,
 ) {
     let Some(cb) = clipboard else { return };
     if peers.is_empty() {
@@ -1293,7 +1501,13 @@ async fn poll_clipboard(
                     .await
                     .map(|img| hash_image(img.width, img.height, &img.rgba));
                 if auto {
-                    broadcast(peers, connected, DataMsg::ClipboardText(text), event_tx);
+                    broadcast(
+                        peers,
+                        connected,
+                        DataMsg::ClipboardText(text),
+                        event_tx,
+                        dead_peers,
+                    );
                 }
                 return;
             }
@@ -1313,6 +1527,7 @@ async fn poll_clipboard(
                         rgba: img.rgba,
                     },
                     event_tx,
+                    dead_peers,
                 );
             }
         }
@@ -1329,6 +1544,7 @@ async fn sync_clipboard_now(
     connected: &mut HashSet<SocketAddr>,
     clip: &mut ClipHashes,
     event_tx: &Sender<ShareEvent>,
+    dead_peers: &mut Vec<String>,
 ) {
     let Some(cb) = clipboard else { return };
     if peers.is_empty() {
@@ -1339,7 +1555,13 @@ async fn sync_clipboard_now(
     if let Some(text) = cb.get_text().await {
         if !text.is_empty() {
             clip.text = Some(hash_text(&text));
-            broadcast(peers, connected, DataMsg::ClipboardText(text), event_tx);
+            broadcast(
+                peers,
+                connected,
+                DataMsg::ClipboardText(text),
+                event_tx,
+                dead_peers,
+            );
             sent = true;
         }
     }
@@ -1359,6 +1581,7 @@ async fn sync_clipboard_now(
                     rgba: img.rgba,
                 },
                 event_tx,
+                dead_peers,
             );
             sent = true;
         }
@@ -1377,11 +1600,45 @@ async fn sync_clipboard_now(
     }
 }
 
+/// Abort every in-flight and held (awaiting-approval) inbound batch from a
+/// disconnected peer, deleting their staged `.part` files immediately rather
+/// than waiting for the held-batch TTL. Shared by the reader-detected
+/// disconnect path and `broadcast`'s dead-writer path so both free disk
+/// promptly (the latter pre-removes the peer, which would otherwise make the
+/// reader's later `None` a no-op and skip this cleanup).
+async fn abort_peer_transfers(
+    fp: &str,
+    batches: &mut HashMap<(String, u64), IncomingBatch>,
+    held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
+) {
+    // drop any in-flight inbound transfers from this peer; a FileEnd can no
+    // longer arrive on the dead connection
+    let stale: Vec<_> = batches.keys().filter(|(f, _)| f == fp).cloned().collect();
+    for key in stale {
+        if let Some(b) = batches.remove(&key) {
+            b.abort().await;
+        }
+    }
+    // also drop any held (awaiting-approval) batches; the user can no longer
+    // usefully accept files from a disconnected sender
+    let stale_held: Vec<_> = held.keys().filter(|(f, _)| f == fp).cloned().collect();
+    for key in stale_held {
+        if let Some((b, _)) = held.remove(&key) {
+            b.abort().await;
+        }
+    }
+}
+
+/// Broadcast `msg` to every connected peer. Any peer whose writer is gone (dead
+/// socket) is disconnected here and its fingerprint pushed onto `dead_peers` so
+/// the async caller can free that peer's staged inbound batches via
+/// [`abort_peer_transfers`] (this fn is sync and can't `await`).
 fn broadcast(
     peers: &mut HashMap<String, Peer>,
     connected: &mut HashSet<SocketAddr>,
     msg: DataMsg,
     event_tx: &Sender<ShareEvent>,
+    dead_peers: &mut Vec<String>,
 ) {
     let msg = Arc::new(msg);
     let mut dead = Vec::new();
@@ -1406,6 +1663,10 @@ fn broadcast(
     // `desired` and the poll-tick re-dial re-establishes the channel.
     for fp in dead {
         remove_peer(&fp, peers, connected, event_tx);
+        // surface the dead peer so the async caller can free its staged
+        // inbound batches; we removed it from `peers` above, so the reader's
+        // later `None` won't (it's gated on the peer still being present).
+        dead_peers.push(fp);
     }
 }
 

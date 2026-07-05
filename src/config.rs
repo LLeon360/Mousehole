@@ -75,6 +75,7 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    accept_files: Option<AcceptFiles>,
     clipboard_auto_sync: Option<bool>,
     /// show a control-location indicator (toast + status) on the machine you
     /// are physically at when the pointer/keyboard crosses to another machine.
@@ -123,6 +124,10 @@ struct Args {
     #[arg(long)]
     cert_path: Option<PathBuf>,
 
+    /// whether to auto-accept incoming files or prompt before accepting them
+    #[arg(long)]
+    accept_files: Option<AcceptFiles>,
+
     /// subcommands
     #[command(subcommand)]
     command: Option<Command>,
@@ -138,6 +143,19 @@ pub enum Command {
     Cli(CliArgs),
     /// run in daemon mode
     Daemon,
+}
+
+/// How to treat inbound file batches from an authorized peer.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+pub enum AcceptFiles {
+    /// accept and place received files automatically (current behaviour)
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// hold a received batch until the user explicitly accepts it; declining
+    /// removes it without ever exposing the files
+    #[serde(rename = "prompt")]
+    Prompt,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
@@ -495,6 +513,14 @@ impl Config {
             .flatten()
             .map(From::<TomlClient>::from)
             .collect()
+    }
+
+    /// how to handle inbound file batches (auto-accept vs. prompt)
+    pub fn accept_files(&self) -> AcceptFiles {
+        self.args
+            .accept_files
+            .or(self.config_toml.as_ref().and_then(|c| c.accept_files))
+            .unwrap_or_default()
     }
 
     /// release bind for returning control to the host

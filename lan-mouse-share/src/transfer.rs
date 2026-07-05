@@ -247,24 +247,50 @@ impl IncomingBatch {
     /// On any mismatch the whole batch directory is removed, so a failed
     /// transfer leaves nothing behind.
     pub async fn finish(mut self, hashes: &[[u8; 32]]) -> Result<Vec<PathBuf>, TransferError> {
-        let result = self.verify_and_commit(hashes).await;
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&self.dir).await;
+        if let Err(e) = self.verify(hashes).await {
+            // `abort` drops the open write handles before `remove_dir_all` so the
+            // cleanup can't be blocked by them on Windows (see `abort`).
+            self.abort().await;
+            return Err(e);
         }
-        result
+        self.commit().await
     }
 
-    /// Abandon an in-progress batch, removing its directory and any `.part`
-    /// files. Used when a transfer is interrupted (chunk error, superseding
-    /// offer, peer disconnect) so nothing is left on disk.
+    /// Number of files in this batch.
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Total declared size of the batch, in bytes.
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.expected).sum()
+    }
+
+    /// The (sanitized) names of the files in this batch.
+    pub fn file_names(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// Abandon an in-progress (or held) batch, removing its directory and any
+    /// `.part` files. Used when a transfer is interrupted (chunk error,
+    /// superseding offer, peer disconnect) or a held batch is declined / times
+    /// out, so nothing is left on disk.
     pub async fn abort(self) {
-        let _ = fs::remove_dir_all(&self.dir).await;
+        // drop the write handles before removing the directory: on Windows an
+        // open file handle can block `remove_dir_all` (depending on share
+        // mode), leaving orphaned `.part` files behind — harmless on Unix.
+        // Mirrors the explicit drop in `commit`.
+        let Self { dir, files } = self;
+        drop(files);
+        let _ = fs::remove_dir_all(&dir).await;
     }
 
-    async fn verify_and_commit(
-        &mut self,
-        hashes: &[[u8; 32]],
-    ) -> Result<Vec<PathBuf>, TransferError> {
+    /// Flush and verify every file's size and SHA-256 against `hashes`, without
+    /// publishing the final names. Leaves the verified `.part` files staged so a
+    /// held batch can be committed later (on user accept) or removed (on
+    /// decline) — see [`Self::commit`] / [`Self::abort`]. Finalizes each hasher,
+    /// so this must be called at most once per batch.
+    pub async fn verify(&mut self, hashes: &[[u8; 32]]) -> Result<(), TransferError> {
         if hashes.len() != self.files.len() {
             return Err(TransferError::Rejected(format!(
                 "hash count {} != file count {}",
@@ -272,7 +298,6 @@ impl IncomingBatch {
                 self.files.len()
             )));
         }
-        // verify everything before committing any file
         for (f, expected_hash) in self.files.iter_mut().zip(hashes) {
             f.file.flush().await?;
             if f.written != f.expected {
@@ -289,11 +314,37 @@ impl IncomingBatch {
                 });
             }
         }
-        // all good: publish the final names
-        let mut paths = Vec::with_capacity(self.files.len());
-        for f in &self.files {
-            fs::rename(&f.tmp_path, &f.final_path).await?;
-            paths.push(f.final_path.clone());
+        Ok(())
+    }
+
+    /// Publish a verified batch by atomically renaming each `.part` to its final
+    /// name, returning those paths. Must only be called after [`Self::verify`]
+    /// has succeeded. On a rename error the whole directory is removed so a
+    /// partially-published batch never leaks.
+    pub async fn commit(self) -> Result<Vec<PathBuf>, TransferError> {
+        let Self { dir, files } = self;
+        let mut paths = Vec::with_capacity(files.len());
+        let mut files = files.into_iter();
+        while let Some(f) = files.next() {
+            // drop the write handle before renaming: on Windows a `MoveFile`
+            // can fail while a handle is still open, depending on share mode
+            // (harmless on Unix). The bytes were already flushed in `verify`.
+            let IncomingFile {
+                tmp_path,
+                final_path,
+                file,
+                ..
+            } = f;
+            drop(file);
+            if let Err(e) = fs::rename(&tmp_path, &final_path).await {
+                // close the handles of the not-yet-renamed files before removing
+                // the directory, else `remove_dir_all` can fail on Windows and
+                // leak the remaining `.part` files (same reason as `abort`).
+                drop(files);
+                let _ = fs::remove_dir_all(&dir).await;
+                return Err(e.into());
+            }
+            paths.push(final_path);
         }
         Ok(paths)
     }
@@ -490,6 +541,69 @@ mod tests {
             Err(TransferError::Rejected(_)) => {}
             other => panic!("expected Rejected, got {:?}", other.err()),
         }
+        fs::remove_dir_all(&dst).await.ok();
+    }
+
+    /// The `verify` / `commit` split backs the `accept_files = prompt` hold:
+    /// after `verify` the bytes are staged (correct metadata, nothing published
+    /// under the final names yet); `commit` then publishes them atomically.
+    #[tokio::test]
+    async fn verify_holds_then_commit_publishes() {
+        let dst = unique_base();
+        let files = vec![
+            FileMeta {
+                name: "held.txt".into(),
+                size: 5,
+            },
+            FileMeta {
+                name: "held.bin".into(),
+                size: 3,
+            },
+        ];
+        let mut batch = IncomingBatch::new(&dst, 3, &files).await.unwrap();
+        batch.write_chunk(0, b"hello").await.unwrap();
+        batch.write_chunk(1, b"abc").await.unwrap();
+
+        // metadata accessors used to populate the frontend prompt
+        assert_eq!(batch.file_count(), 2);
+        assert_eq!(batch.total_bytes(), 8);
+        assert_eq!(batch.file_names(), vec!["held.txt", "held.bin"]);
+
+        let h0: [u8; 32] = Sha256::digest(b"hello").into();
+        let h1: [u8; 32] = Sha256::digest(b"abc").into();
+        batch.verify(&[h0, h1]).await.unwrap();
+
+        // verified but unpublished: final names absent, staged dir present
+        let final0 = dst.join("batch-3").join("held.txt");
+        let final1 = dst.join("batch-3").join("held.bin");
+        assert!(!final0.exists());
+        assert!(!final1.exists());
+        assert!(dst.join("batch-3").exists());
+
+        let paths = batch.commit().await.unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.exists()));
+        assert_eq!(fs::read(&paths[0]).await.unwrap(), b"hello");
+
+        fs::remove_dir_all(&dst).await.ok();
+    }
+
+    /// Declining a held batch (drop it via `abort` instead of `commit`) leaves
+    /// nothing on disk, even though the bytes had already been verified.
+    #[tokio::test]
+    async fn verified_then_aborted_leaves_nothing() {
+        let dst = unique_base();
+        let files = vec![FileMeta {
+            name: "secret.txt".into(),
+            size: 4,
+        }];
+        let mut batch = IncomingBatch::new(&dst, 9, &files).await.unwrap();
+        batch.write_chunk(0, b"data").await.unwrap();
+        let h: [u8; 32] = Sha256::digest(b"data").into();
+        batch.verify(&[h]).await.unwrap();
+        // user declines (or the held-batch TTL expires)
+        batch.abort().await;
+        assert!(!dst.join("batch-9").exists());
         fs::remove_dir_all(&dst).await.ok();
     }
 

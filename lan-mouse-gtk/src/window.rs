@@ -23,10 +23,41 @@ use crate::{
 
 use super::{client_object::ClientObject, client_row::ClientRow};
 
+/// Monotonic source of unique, per-offer window action names for the
+/// "accept incoming files" prompt (see `Window::prompt_incoming_files`).
+static OFFER_ACTION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Notification id for the persistent "controlling …" OS banner. Reusing
 /// one id means each crossing replaces the previous banner rather than stacking,
 /// and lets us withdraw it by id when control returns.
 const CONTROL_NOTIFICATION_ID: &str = "mousehole-control-remote";
+
+/// Abbreviate a long certificate fingerprint for display (e.g. in prompts).
+fn short_fingerprint(fp: &str) -> String {
+    let trimmed: String = fp.chars().filter(|c| !c.is_whitespace()).collect();
+    if trimmed.chars().count() > 12 {
+        let head: String = trimmed.chars().take(12).collect();
+        format!("{head}…")
+    } else {
+        trimmed
+    }
+}
+
+/// Format a byte count as a short human-readable size (binary units).
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut size = n as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
+    }
+}
 
 #[cfg(target_os = "macos")]
 fn set_button_content_label(button: &gtk::Button, label: &str) {
@@ -54,7 +85,77 @@ impl Window {
             .frontend_request_writer
             .borrow_mut()
             .replace(conn);
+        window.setup_switching_action();
+        window.setup_lock_all_action();
         window
+    }
+
+    /// Install the stateful `suspend-switching` action backing the menu toggle.
+    /// Action state `true` means switching is *suspended*.
+    ///
+    /// We handle `change-state` (not `activate`) and deliberately do **not**
+    /// apply the requested state locally: the daemon's echo (via
+    /// [`set_switching_enabled`](Self::set_switching_enabled)) is the sole
+    /// authority for the toggle's visible state. This keeps the menu in lockstep
+    /// with the daemon — a request the daemon no-ops (state already matches)
+    /// simply leaves the toggle where it was, so the two can never diverge — and
+    /// avoids depending on GIO's activate-time auto-toggle semantics.
+    fn setup_switching_action(&self) {
+        let action =
+            gio::SimpleAction::new_stateful("suspend-switching", None, &false.to_variant());
+        action.connect_change_state(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_action, requested| {
+                // `requested` is the proposed *suspended* flag (GIO toggles the
+                // boolean state for us). Switching should be enabled exactly when
+                // suspend is being turned off, hence `!suspended`. We do not call
+                // `set_state` here; the daemon echo drives the actual state.
+                let suspended = requested.and_then(|s| s.get::<bool>()).unwrap_or(false);
+                window.request(FrontendRequest::SetSwitchingEnabled(!suspended));
+            }
+        ));
+        self.add_action(&action);
+    }
+
+    /// Reflect the daemon's edge-switching state in the menu toggle, toasting
+    /// only on an actual change so the initial `Sync` (which always reports the
+    /// default "enabled") doesn't pop a spurious notification on startup.
+    pub(super) fn set_switching_enabled(&self, enabled: bool) {
+        let Some(action) = self.lookup_action("suspend-switching") else {
+            return;
+        };
+        let Ok(action) = action.downcast::<gio::SimpleAction>() else {
+            return;
+        };
+        let suspended = !enabled;
+        let was_suspended = action
+            .state()
+            .and_then(|s| s.get::<bool>())
+            .unwrap_or(false);
+        if suspended == was_suspended {
+            return;
+        }
+        action.set_state(&suspended.to_variant());
+        self.show_toast(if enabled {
+            "edge switching resumed"
+        } else {
+            "edge switching suspended"
+        });
+    }
+
+    /// Install the `lock-all` action backing the menu item: locks every
+    /// connected machine (and this one) at once.
+    fn setup_lock_all_action(&self) {
+        let action = gio::SimpleAction::new("lock-all", None);
+        action.connect_activate(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, _| {
+                window.request(FrontendRequest::LockAll);
+            }
+        ));
+        self.add_action(&action);
     }
 
     fn clients(&self) -> gio::ListStore {
@@ -696,6 +797,82 @@ impl Window {
 
     pub(super) fn show_toast(&self, msg: &str) {
         let toast = adw::Toast::new(msg);
+        self.add_toast(toast);
+    }
+
+    /// Prompt the user to accept a held incoming file batch (`accept_files =
+    /// prompt`). Shown as a persistent toast with an "Accept" action; accepting
+    /// publishes the batch, dismissing it (or letting the daemon's timeout
+    /// elapse) declines so nothing is written. Exactly one decision is sent.
+    pub(super) fn prompt_incoming_files(
+        &self,
+        fingerprint: String,
+        batch: u64,
+        files: Vec<String>,
+        total_bytes: u64,
+    ) {
+        let peer = short_fingerprint(&fingerprint);
+        let summary = match files.split_first() {
+            Some((only, [])) => only.clone(),
+            Some((first, rest)) => format!("{first} +{} more", rest.len()),
+            None => "0 files".to_string(),
+        };
+        let toast = adw::Toast::new(&format!(
+            "Accept {} file(s) ({}) from {peer}? [{summary}]",
+            files.len(),
+            human_bytes(total_bytes),
+        ));
+        // never auto-dismiss; the user must decide (the daemon also bounds this
+        // with its own timeout, after which the batch is discarded)
+        toast.set_timeout(0);
+        toast.set_button_label(Some("Accept"));
+
+        // libadwaita 1.1 has no `button-clicked` signal, so the Accept button is
+        // wired through a per-offer window action. Decline is the dismissal of
+        // the toast (the close affordance, or the daemon's own timeout). The
+        // `answered` guard ensures the dismissal that *follows* an accept does
+        // not also send a decline; the daemon is idempotent regardless (the
+        // first response removes the held batch).
+        let seq = OFFER_ACTION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let action_name = format!("accept-files-{seq}");
+        let action = gio::SimpleAction::new(&action_name, None);
+        let answered = std::rc::Rc::new(std::cell::Cell::new(false));
+
+        action.connect_activate(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            answered,
+            #[strong]
+            fingerprint,
+            move |_, _| {
+                answered.set(true);
+                window.request(FrontendRequest::RespondToFileOffer {
+                    fingerprint: fingerprint.clone(),
+                    batch,
+                    accept: true,
+                });
+            }
+        ));
+        self.add_action(&action);
+        toast.set_action_name(Some(&format!("win.{action_name}")));
+
+        toast.connect_dismissed(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            answered,
+            move |_| {
+                if !answered.replace(true) {
+                    window.request(FrontendRequest::RespondToFileOffer {
+                        fingerprint: fingerprint.clone(),
+                        batch,
+                        accept: false,
+                    });
+                }
+                window.remove_action(&action_name);
+            }
+        ));
         self.add_toast(toast);
     }
 

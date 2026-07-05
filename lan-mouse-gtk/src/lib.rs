@@ -8,6 +8,7 @@ mod key_row;
 mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
+mod theme;
 mod window;
 
 use std::{env, process, str, sync::OnceLock};
@@ -183,6 +184,26 @@ fn setup_actions(app: &adw::Application) {
         }
     });
     app.add_action(&quit_action);
+
+    // Light / dark / system theme override. Load the persisted
+    // preference, apply it immediately, and expose a stateful string action
+    // that the "Theme" menu binds to as a radio group.
+    let initial = theme::load();
+    initial.apply();
+    let theme_action = gio::SimpleAction::new_stateful(
+        "theme",
+        Some(glib::VariantTy::STRING),
+        &initial.as_str().to_variant(),
+    );
+    theme_action.connect_activate(|action, param| {
+        let Some(token) = param.and_then(glib::Variant::str) else {
+            return;
+        };
+        if theme::select(token).is_some() {
+            action.set_state(&token.to_variant());
+        }
+    });
+    app.add_action(&theme_action);
 }
 
 // Set up a global menu
@@ -305,11 +326,22 @@ fn build_ui(app: &Application) {
                     FrontendEvent::IncomingFiles(paths) => {
                         window.show_toast(format!("received {} file(s)", paths.len()).as_str());
                     }
+                    FrontendEvent::IncomingFilesPending {
+                        fingerprint,
+                        batch,
+                        files,
+                        total_bytes,
+                    } => {
+                        window.prompt_incoming_files(fingerprint, batch, files, total_bytes);
+                    }
                     FrontendEvent::FilesSent { count } => {
                         window.show_toast(format!("sent {count} file(s)").as_str());
                     }
                     FrontendEvent::FilesSendFailed(reason) => {
                         window.show_toast(format!("send failed: {reason}").as_str());
+                    }
+                    FrontendEvent::SwitchingEnabled(enabled) => {
+                        window.set_switching_enabled(enabled);
                     }
                     FrontendEvent::DiscoveredPeer {
                         name,

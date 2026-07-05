@@ -3,10 +3,40 @@
   <requires lib="gtk" version="4.0"/>
   <requires lib="libadwaita" version="1.0"/>
   <menu id="main-menu">
-    <item>
-      <attribute name="label" translatable="yes">_Close window</attribute>
-      <attribute name="action">window.close</attribute>
-    </item>
+    <section>
+      <submenu>
+        <attribute name="label" translatable="yes">_Theme</attribute>
+        <item>
+          <attribute name="label" translatable="yes">Follow _System</attribute>
+          <attribute name="action">app.theme</attribute>
+          <attribute name="target">system</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">_Light</attribute>
+          <attribute name="action">app.theme</attribute>
+          <attribute name="target">light</attribute>
+        </item>
+        <item>
+          <attribute name="label" translatable="yes">_Dark</attribute>
+          <attribute name="action">app.theme</attribute>
+          <attribute name="target">dark</attribute>
+        </item>
+      </submenu>
+    </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_Suspend switching</attribute>
+        <attribute name="action">win.suspend-switching</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_Lock all machines</attribute>
+        <attribute name="action">win.lock-all</attribute>
+      </item>
+      <item>
+        <attribute name="label" translatable="yes">_Close window</attribute>
+        <attribute name="action">window.close</attribute>
+      </item>
+    </section>
   </menu>
   <template class="MouseholeWindow" parent="AdwApplicationWindow">
     <property name="width-request">600</property>
@@ -106,6 +136,7 @@
                     <child>
                       <object class="AdwPreferencesGroup">
                         <property name="title" translatable="yes">General</property>
+                        <property name="description" translatable="yes">This machine's identity. Other machines pair with you using the hostname and certificate fingerprint below.</property>
                         <!--
                         <child>
                           <object class="AdwActionRow">
@@ -125,6 +156,7 @@
                             <child>
                               <object class="GtkButton" id="copy-hostname-button">
                                     <!--<property name="icon-name">edit-copy-symbolic</property>-->
+                                <property name="tooltip-text" translatable="yes">The name other machines use to reach you. Enter this under Connections on the other machine. On macOS, add the .local suffix (e.g. my-mac.local). Click to copy.</property>
                                 <property name="valign">center</property>
                                 <signal name="clicked" handler="handle_copy_hostname" swapped="true"/>
                                 <child>
@@ -148,6 +180,7 @@
                             </child>
                             <child>
                               <object class="GtkEntry" id="port_entry">
+                                <property name="tooltip-text" translatable="yes">Port Mousehole listens on (default 4242). Must match on both machines and be allowed through the firewall.</property>
                                 <property name="max-width-chars">5</property>
                                 <signal name="activate" handler="handle_port_edit_apply" swapped="true"/>
                                 <signal name="changed" handler="handle_port_changed" swapped="true"/>
@@ -190,6 +223,7 @@
                             <child>
                               <object class="GtkButton" id="copy-fingerprint-button">
                                 <property name="icon-name">edit-copy-symbolic</property>
+                                <property name="tooltip-text" translatable="yes">Copy this machine's fingerprint, then Authorize it on the machine you want to connect with.</property>
                                 <property name="valign">center</property>
                                 <signal name="clicked" handler="handle_copy_fingerprint" swapped="true"/>
                               </object>
@@ -270,18 +304,59 @@
                     <child>
                       <object class="AdwPreferencesGroup">
                         <property name="title" translatable="yes">Connections</property>
+                        <property name="description" translatable="yes">Machines you connect out to. Add one by hostname + port; its position sets which screen edge crosses to it.</property>
                         <property name="header-suffix">
-                          <object class="GtkButton">
-                            <signal name="clicked" handler="handle_add_client_pressed" swapped="true"/>
-                            <property name="child">
-                              <object class="AdwButtonContent">
-                                <property name="icon-name">list-add-symbolic</property>
-                                <property name="label" translatable="yes">Add</property>
+                          <object class="GtkBox">
+                            <property name="spacing">6</property>
+                            <child>
+                              <object class="GtkMenuButton">
+                                <property name="icon-name">help-about-symbolic</property>
+                                <property name="valign">center</property>
+                                <property name="tooltip-text" translatable="yes">How to pair two machines</property>
+                                <style>
+                                  <class name="flat"/>
+                                </style>
+                                <property name="popover">
+                                  <object class="GtkPopover">
+                                    <property name="child">
+                                      <object class="GtkLabel">
+                                        <property name="max-width-chars">42</property>
+                                        <property name="wrap">true</property>
+                                        <property name="xalign">0</property>
+                                        <property name="use-markup">true</property>
+                                        <property name="margin-top">12</property>
+                                        <property name="margin-bottom">12</property>
+                                        <property name="margin-start">12</property>
+                                        <property name="margin-end">12</property>
+                                        <property name="label" translatable="yes">&lt;b&gt;Pair two machines&lt;/b&gt;
+
+1. On &lt;i&gt;each&lt;/i&gt; machine, find its &lt;b&gt;certificate fingerprint&lt;/b&gt; (General section).
+2. On the &lt;i&gt;other&lt;/i&gt; machine, click &lt;b&gt;Authorize&lt;/b&gt; and paste this machine's fingerprint.
+3. Here, click &lt;b&gt;Add&lt;/b&gt; and enter the other machine's &lt;b&gt;hostname + port&lt;/b&gt; (the hostname it shows in its General section; on macOS add &lt;tt&gt;.local&lt;/tt&gt;).
+4. Set a &lt;b&gt;position&lt;/b&gt; so a screen edge crosses to it.
+
+Both machines must allow the port (default 4242) through the firewall.</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </property>
                               </object>
-                            </property>
-                          <style>
-                            <class name="flat"/>
-                          </style>
+                            </child>
+                            <child>
+                              <object class="GtkButton">
+                                <signal name="clicked" handler="handle_add_client_pressed" swapped="true"/>
+                                <property name="tooltip-text" translatable="yes">Add a machine to control by its hostname and port</property>
+                                <property name="child">
+                                  <object class="AdwButtonContent">
+                                    <property name="icon-name">list-add-symbolic</property>
+                                    <property name="label" translatable="yes">Add</property>
+                                  </object>
+                                </property>
+                                <style>
+                                  <class name="flat"/>
+                                </style>
+                              </object>
+                            </child>
                           </object>
                         </property>
                         <child>
@@ -303,9 +378,11 @@
                     <child>
                       <object class="AdwPreferencesGroup">
                         <property name="title" translatable="yes">Incoming Connections</property>
+                        <property name="description" translatable="yes">Machines allowed to connect to you. Authorize one by adding its certificate fingerprint (shown in its General section).</property>
                         <property name="header-suffix">
                           <object class="GtkButton">
                             <signal name="clicked" handler="handle_add_cert_fingerprint" swapped="true"/>
+                            <property name="tooltip-text" translatable="yes">Authorize a machine by pasting its certificate fingerprint</property>
                             <property name="child">
                               <object class="AdwButtonContent">
                                 <property name="icon-name">auth-fingerprint-symbolic</property>

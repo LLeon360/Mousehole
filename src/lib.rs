@@ -9,4 +9,5 @@ mod dns;
 mod emulation;
 pub mod emulation_test;
 mod listen;
+mod lock;
 pub mod service;

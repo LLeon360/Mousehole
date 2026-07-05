@@ -1,8 +1,14 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 
-use std::{net::IpAddr, path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr, TcpStream},
+    path::PathBuf,
+    time::Duration,
+};
 use thiserror::Error;
+
+pub mod firewall;
 
 use lan_mouse_ipc::{
     ClientHandle, ConnectionError, FrontendEvent, FrontendRequest, IpcError, Position,
@@ -54,7 +60,7 @@ pub enum CliError {
 }
 
 #[derive(Parser, Clone, Debug, PartialEq, Eq)]
-#[command(name = "lan-mouse-cli", about = "LanMouse CLI interface")]
+#[command(name = "mousehole cli", about = "Mousehole CLI interface")]
 pub struct CliArgs {
     #[command(subcommand)]
     command: CliSubcommand,
@@ -128,6 +134,12 @@ enum CliSubcommand {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
+    /// suspend edge switching (the local edges stop capturing input)
+    Suspend,
+    /// resume edge switching after a `suspend`
+    Resume,
+    /// lock every connected machine (and the local one) at once
+    LockAll,
     /// send the files currently on the OS clipboard ("copy files to send")
     SendClipboardFiles {
         /// only send to this client (default: every connected peer)
@@ -144,6 +156,20 @@ enum CliSubcommand {
     /// manage the shared clipboard shelf
     #[command(subcommand)]
     Shelf(ShelfCommand),
+    /// check first-run connectivity prerequisites and print the firewall /
+    /// `.local` setup commands for this OS. Does not require a running
+    /// daemon.
+    Doctor {
+        /// run the host-OS firewall commands instead of only printing them
+        /// (needs administrator / sudo privileges).
+        #[arg(long)]
+        apply: bool,
+        /// the port to open rules for. Defaults to 4242; set this to match a
+        /// non-default `port` in your config (doctor can't query the daemon,
+        /// so it can't discover a custom port on its own).
+        #[arg(long)]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Clone, Subcommand, Debug, PartialEq, Eq)]
@@ -165,8 +191,124 @@ enum ShelfCommand {
 }
 
 pub async fn run(args: CliArgs) -> Result<(), CliError> {
+    // `doctor` is a setup helper: it must work *before* the daemon is reachable
+    // (a blocked firewall is exactly why it isn't), so handle it without opening
+    // the IPC connection that every other subcommand needs.
+    if let CliSubcommand::Doctor { apply, port } = args.command {
+        return run_doctor(apply, port);
+    }
     execute(args.command).await?;
     Ok(())
+}
+
+/// Print the connectivity checklist for this OS: whether a daemon is
+/// already listening locally, and the platform-appropriate firewall / `.local`
+/// setup commands. With `apply`, also runs the host-OS firewall commands.
+fn run_doctor(apply: bool, port: Option<u16>) -> Result<(), CliError> {
+    let port = port.unwrap_or(firewall::DEFAULT_PORT);
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| "mousehole".to_string());
+
+    println!("LanMouse connectivity check");
+    println!("  port: {port} (TCP + UDP; the input and data planes share it)");
+    match local_daemon_listening(port) {
+        true => println!("  local daemon: a process is listening on 127.0.0.1:{port}"),
+        false => println!(
+            "  local daemon: nothing is listening on 127.0.0.1:{port} \
+             (start the daemon, or it may be bound to a specific interface)"
+        ),
+    }
+
+    let Some(os) = firewall::host_os() else {
+        println!(
+            "\nNo tailored firewall guidance for this platform; ensure inbound \
+             TCP+UDP on port {port} is permitted."
+        );
+        return Ok(());
+    };
+    println!("\nDetected OS: {os}");
+    let suggestions = firewall::suggestions(os, &exe, port);
+
+    // Applying the firewall rules needs administrator rights on Windows; if we
+    // aren't elevated the netsh calls fail with access-denied and print only an
+    // exit code. Detect that up front and tell the user exactly how to re-run,
+    // rather than emitting a wall of opaque failures.
+    let apply = if apply && os == firewall::TargetOs::Windows && !windows_is_elevated() {
+        println!(
+            "\n--apply needs administrator rights, but this shell is not \
+             elevated.\n  Right-click your terminal (or Start → type the app) \
+             and choose \"Run as administrator\", then re-run:\n    {} doctor \
+             --apply{}\n  Printing the commands instead so you can run them in \
+             an elevated prompt:\n",
+            exe,
+            match port {
+                p if p == firewall::DEFAULT_PORT => String::new(),
+                p => format!(" --port {p}"),
+            },
+        );
+        false
+    } else {
+        apply
+    };
+
+    if apply {
+        println!("Applying firewall commands (skipping manual checks/probes):\n");
+    } else {
+        println!(
+            "Run these to allow LanMouse through the firewall \
+             (re-run with --apply to execute the firewall commands):\n"
+        );
+    }
+
+    for s in &suggestions {
+        let admin = if s.needs_admin { " [needs admin]" } else { "" };
+        println!("  # {}{admin}", s.description);
+        println!("  {}\n", s.shell());
+        if apply && s.needs_admin {
+            apply_command(s);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the current process has the privileges needed to modify firewall
+/// rules. Only Windows needs a runtime check (the macOS/Linux commands wrap
+/// themselves in `sudo`, which prompts as needed); everywhere else this is
+/// trivially true. On Windows we probe with `net session`, which succeeds only
+/// from an elevated context — a dependency-free elevation test.
+fn windows_is_elevated() -> bool {
+    if !cfg!(target_os = "windows") {
+        return true;
+    }
+    match std::process::Command::new("net").arg("session").output() {
+        Ok(out) => out.status.success(),
+        // if we can't even spawn the probe, assume elevated and let the real
+        // command surface any failure rather than blocking on a false negative.
+        Err(_) => true,
+    }
+}
+
+/// Best-effort check for a daemon already accepting connections on the loopback
+/// data/input port, so `doctor` can tell the user whether the service is up.
+fn local_daemon_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// Execute a single firewall [`Suggestion`] on the host OS, reporting the
+/// outcome. Failures are printed rather than returned so one failing command
+/// (e.g. a rule that already exists) doesn't abort the rest.
+fn apply_command(s: &firewall::Suggestion) {
+    let Some((program, rest)) = s.command.split_first() else {
+        return;
+    };
+    match std::process::Command::new(program).args(rest).status() {
+        Ok(status) if status.success() => println!("  -> ok\n"),
+        Ok(status) => println!("  -> command exited with {status}\n"),
+        Err(e) => println!("  -> could not run ({e}); run it manually\n"),
+    }
 }
 
 async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
@@ -274,6 +416,15 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
             tx.request(FrontendRequest::SendFiles(paths)).await?;
             return await_send_outcome(&mut rx, &mut tx).await;
         }
+        CliSubcommand::Suspend => {
+            tx.request(FrontendRequest::SetSwitchingEnabled(false))
+                .await?
+        }
+        CliSubcommand::Resume => {
+            tx.request(FrontendRequest::SetSwitchingEnabled(true))
+                .await?
+        }
+        CliSubcommand::LockAll => tx.request(FrontendRequest::LockAll).await?,
         CliSubcommand::SendClipboardFiles { to } => {
             // the daemon reads the clipboard (it owns the session's clipboard
             // helpers), so the CLI just triggers it.
@@ -322,6 +473,12 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 return Ok(());
             }
         },
+        // `doctor` never reaches here: `run` intercepts it before we open the
+        // IPC connection, since its whole purpose is to work when the daemon
+        // isn't reachable.
+        CliSubcommand::Doctor { .. } => {
+            unreachable!("doctor is handled in run() before connecting to the daemon")
+        }
     }
     // Ensure the daemon has consumed our request before we exit and tear down
     // the IPC socket. Requests are fire-and-forget writes; on Windows the IPC is

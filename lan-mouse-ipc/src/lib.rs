@@ -231,10 +231,22 @@ pub enum FrontendEvent {
     ConnectionAttempt { fingerprint: String },
     /// a batch of files was received from a peer and written to these paths
     IncomingFiles(Vec<PathBuf>),
+    /// in `accept_files = prompt` mode: a fully-received batch is held pending
+    /// the user's decision. The frontend should prompt and answer with
+    /// [`FrontendRequest::RespondToFileOffer`]. `fingerprint` identifies the
+    /// sending peer; `files`/`total_bytes` summarize what is on offer.
+    IncomingFilesPending {
+        fingerprint: String,
+        batch: u64,
+        files: Vec<String>,
+        total_bytes: u64,
+    },
     /// an outbound batch finished streaming to peers (`count` files)
     FilesSent { count: usize },
     /// an outbound batch failed to stream
     FilesSendFailed(String),
+    /// whether edge switching is currently enabled (`false` = suspended)
+    SwitchingEnabled(bool),
     /// a peer was discovered on the local network via mDNS
     DiscoveredPeer {
         /// human-readable label (the peer's advertised name / hostname)
@@ -345,6 +357,20 @@ pub enum FrontendRequest {
     SendFiles(Vec<PathBuf>),
     /// send the given files only to the given client over the data plane
     SendFilesTo(ClientHandle, Vec<PathBuf>),
+    /// enable/disable edge switching (suspend = `false`). While suspended the
+    /// local screen edges no longer capture input, so the machine behaves as a
+    /// standalone box — useful for full-screen apps/games. Re-enabling restores the configured edge barriers.
+    SetSwitchingEnabled(bool),
+    /// answer a held incoming file offer (see
+    /// [`FrontendEvent::IncomingFilesPending`]): `accept = true` publishes the
+    /// batch, `false` discards it (nothing is left on disk).
+    RespondToFileOffer {
+        fingerprint: String,
+        batch: u64,
+        accept: bool,
+    },
+    /// lock every connected machine (and the local one) at once. Broadcasts a lock request over the data plane.
+    LockAll,
     /// read the files currently on the OS clipboard and send them to every
     /// connected peer over the data plane ("copy files to send")
     SendClipboardFiles,
@@ -446,12 +472,17 @@ mod tests {
                 r#"{"ShelfPin":[7,true]}"#,
             ),
             (FrontendRequest::ShelfClear, r#""ShelfClear""#),
+            (FrontendRequest::LockAll, r#""LockAll""#),
             (
                 FrontendRequest::SetClipboardAutoSync(true),
                 r#"{"SetClipboardAutoSync":true}"#,
             ),
             (FrontendRequest::SyncClipboard, r#""SyncClipboard""#),
             (FrontendRequest::Ping(42), r#"{"Ping":42}"#),
+            (
+                FrontendRequest::SetSwitchingEnabled(false),
+                r#"{"SetSwitchingEnabled":false}"#,
+            ),
         ];
         for (req, json) in cases {
             assert_eq!(
@@ -462,6 +493,45 @@ mod tests {
             let back: FrontendRequest = serde_json::from_str(json).unwrap();
             assert_eq!(back, req, "round-trip of {json}");
         }
+    }
+
+    /// The accept-files prompt round-trips a held offer over IPC: the
+    /// daemon emits `IncomingFilesPending` and the frontend answers with
+    /// `RespondToFileOffer`. A rename or field change to either would silently
+    /// break a skewed CLI/daemon (the offer would never be answered), so pin
+    /// both wire shapes here.
+    #[test]
+    fn file_offer_json_shape_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&FrontendRequest::RespondToFileOffer {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+                accept: true,
+            })
+            .unwrap(),
+            r#"{"RespondToFileOffer":{"fingerprint":"ab:cd","batch":7,"accept":true}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FrontendEvent::IncomingFilesPending {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+                files: vec!["a.txt".into()],
+                total_bytes: 42,
+            })
+            .unwrap(),
+            r#"{"IncomingFilesPending":{"fingerprint":"ab:cd","batch":7,"files":["a.txt"],"total_bytes":42}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendRequest>(
+                r#"{"RespondToFileOffer":{"fingerprint":"ab:cd","batch":7,"accept":false}}"#
+            )
+            .unwrap(),
+            FrontendRequest::RespondToFileOffer {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+                accept: false,
+            }
+        );
     }
 
     /// Same rationale as the shelf test: pin the on-the-wire JSON of the
@@ -510,6 +580,30 @@ mod tests {
         assert!(matches!(
             serde_json::from_str::<FrontendEvent>(r#"{"Pong":42}"#).unwrap(),
             FrontendEvent::Pong(42)
+        ));
+    }
+
+    /// Suspend/resume drives the daemon via `SetSwitchingEnabled` and
+    /// reflects state to frontends via the `SwitchingEnabled` event. Pin both
+    /// shapes so a rename or arity change that would desync a skewed
+    /// CLI/daemon fails loudly here.
+    #[test]
+    fn switching_enabled_json_shape_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&FrontendRequest::SetSwitchingEnabled(true)).unwrap(),
+            r#"{"SetSwitchingEnabled":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&FrontendEvent::SwitchingEnabled(false)).unwrap(),
+            r#"{"SwitchingEnabled":false}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendRequest>(r#"{"SetSwitchingEnabled":true}"#).unwrap(),
+            FrontendRequest::SetSwitchingEnabled(true)
+        );
+        assert!(matches!(
+            serde_json::from_str::<FrontendEvent>(r#"{"SwitchingEnabled":false}"#).unwrap(),
+            FrontendEvent::SwitchingEnabled(false)
         ));
     }
 

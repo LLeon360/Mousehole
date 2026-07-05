@@ -1,7 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
-    config::{Config, ConfigClient},
+    config::{AcceptFiles, Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
     discovery::{Discovery, DiscoveryEvent},
@@ -22,7 +22,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -82,6 +82,8 @@ pub struct Service {
     capture_status: Status,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
+    /// whether edge switching is enabled (`false` = suspended)
+    switching_enabled: bool,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -90,6 +92,10 @@ pub struct Service {
     /// fingerprint -> remote ip of currently connected data-plane peers, used to
     /// route a directed file send to the client at that address
     share_peers: HashMap<String, IpAddr>,
+    /// when we last locked in response to a *peer* `LockAll`, used to debounce
+    /// a peer spamming lock requests (each would otherwise spawn a thread +
+    /// child process). `None` until the first peer-triggered lock.
+    last_peer_lock: Option<Instant>,
     /// latest clipboard-shelf snapshot, cached so a (re)connecting frontend can
     /// be synced its current state in `sync_frontend`
     shelf: Vec<ShelfItem>,
@@ -107,6 +113,10 @@ pub struct Service {
     /// indicator can be rebroadcast to the frontend.
     alive_rx: local_channel::mpsc::Receiver<ClientHandle>,
 }
+
+/// Minimum spacing between peer-triggered locks; further `LockAll`s from peers
+/// within this window are ignored (the OS lock is idempotent anyway).
+const PEER_LOCK_COOLDOWN: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct Incoming {
@@ -158,6 +168,7 @@ impl Service {
             public_key_fingerprint.clone(),
             share_server_config,
             share_client_config,
+            config.accept_files() == AcceptFiles::Prompt,
             clipboard_sync_mode(config.clipboard_auto_sync()),
         )
         .await;
@@ -198,10 +209,12 @@ impl Service {
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
             emulation_status: Default::default(),
+            switching_enabled: true,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             share_peers: Default::default(),
+            last_peer_lock: None,
             shelf: Default::default(),
             active_control: None,
             share_desired: Default::default(),
@@ -317,6 +330,21 @@ impl Service {
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
             FrontendRequest::SendFilesTo(handle, paths) => self.send_files_to(handle, paths),
+            FrontendRequest::SetSwitchingEnabled(enabled) => {
+                self.set_switching_enabled(enabled);
+            }
+            FrontendRequest::RespondToFileOffer {
+                fingerprint,
+                batch,
+                accept,
+            } => self.share.respond_to_file_offer(fingerprint, batch, accept),
+            FrontendRequest::LockAll => {
+                log::info!("lock-all requested: locking peers and this machine");
+                self.share.lock_all();
+                // fork+exec off the single-threaded event loop so it never
+                // stalls input/clipboard handling
+                tokio::task::spawn_blocking(crate::lock::lock_session);
+            }
             FrontendRequest::SendClipboardFiles => self.send_clipboard_files(None),
             FrontendRequest::SendClipboardFilesTo(handle) => {
                 self.send_clipboard_files(Some(handle))
@@ -492,6 +520,23 @@ impl Service {
                 log::info!("received {} file(s) from peer", paths.len());
                 self.notify_frontend(FrontendEvent::IncomingFiles(paths));
             }
+            ShareEvent::IncomingFilesPending {
+                fingerprint,
+                batch,
+                files,
+                total_bytes,
+            } => {
+                log::info!(
+                    "{} file(s) from {fingerprint} held pending approval",
+                    files.len()
+                );
+                self.notify_frontend(FrontendEvent::IncomingFilesPending {
+                    fingerprint,
+                    batch,
+                    files,
+                    total_bytes,
+                });
+            }
             ShareEvent::FilesSent { count } => {
                 log::info!("sent {count} file(s) to peer(s)");
                 self.notify_frontend(FrontendEvent::FilesSent { count });
@@ -499,6 +544,22 @@ impl Service {
             ShareEvent::FilesSendFailed(reason) => {
                 log::warn!("send-files failed: {reason}");
                 self.notify_frontend(FrontendEvent::FilesSendFailed(reason));
+            }
+            ShareEvent::LockRequested => {
+                // debounce: a buggy/compromised peer spamming LockAll would
+                // otherwise spawn a blocking thread + child process per message
+                if self
+                    .last_peer_lock
+                    .is_some_and(|t| t.elapsed() < PEER_LOCK_COOLDOWN)
+                {
+                    log::debug!("lock-all: ignoring peer lock within cooldown");
+                    return;
+                }
+                self.last_peer_lock = Some(Instant::now());
+                log::info!("lock-all: peer requested lock; locking this machine");
+                // fork+exec off the single-threaded event loop so it never
+                // stalls input/clipboard handling
+                tokio::task::spawn_blocking(crate::lock::lock_session);
             }
             ShareEvent::ShelfChanged(items) => {
                 self.shelf = items
@@ -860,6 +921,7 @@ impl Service {
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
+        self.notify_frontend(FrontendEvent::SwitchingEnabled(self.switching_enabled));
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
@@ -958,6 +1020,19 @@ impl Service {
         log::info!("added client {handle}");
         let (c, s) = self.client_manager.get_state(handle).unwrap();
         self.notify_frontend(FrontendEvent::Created(handle, c, s));
+    }
+
+    fn set_switching_enabled(&mut self, enabled: bool) {
+        if self.switching_enabled == enabled {
+            return;
+        }
+        self.switching_enabled = enabled;
+        log::info!(
+            "edge switching {}",
+            if enabled { "resumed" } else { "suspended" }
+        );
+        self.capture.set_switching_enabled(enabled);
+        self.notify_frontend(FrontendEvent::SwitchingEnabled(enabled));
     }
 
     fn set_client_active(&mut self, handle: ClientHandle, active: bool) {
