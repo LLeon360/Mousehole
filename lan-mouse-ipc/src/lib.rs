@@ -235,6 +235,19 @@ pub enum FrontendEvent {
     FilesSent { count: usize },
     /// an outbound batch failed to stream
     FilesSendFailed(String),
+    /// a peer was discovered on the local network via mDNS
+    DiscoveredPeer {
+        /// human-readable label (the peer's advertised name / hostname)
+        name: String,
+        /// the peer's SHA-256 certificate fingerprint (its stable identity)
+        fingerprint: String,
+        /// addresses the peer advertised
+        addrs: Vec<IpAddr>,
+        /// the port the peer listens on (input + data plane share it)
+        port: u16,
+    },
+    /// a previously-discovered peer's mDNS advertisement expired
+    DiscoveredPeerLost { fingerprint: String },
     /// the active (controlled) device became unavailable and capture was
     /// released automatically (peer disconnected or can no longer emulate
     /// input) — surfaced as a desktop notification so the user learns why
@@ -359,6 +372,14 @@ pub enum FrontendRequest {
     ShelfPin(u64, bool),
     /// clear all non-pinned shelf entries
     ShelfClear,
+    /// add a peer discovered via mDNS: authorize its fingerprint and create a
+    /// client pre-filled with its name/addresses/port in one step
+    AddDiscovered {
+        name: String,
+        fingerprint: String,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

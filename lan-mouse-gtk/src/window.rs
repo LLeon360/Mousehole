@@ -454,6 +454,74 @@ impl Window {
         }
     }
 
+    pub(super) fn add_discovered_peer(
+        &self,
+        name: String,
+        fingerprint: String,
+        addrs: Vec<std::net::IpAddr>,
+        port: u16,
+    ) {
+        // mDNS re-resolves periodically and a peer's address can change between
+        // resolves; drop any stale row for this fingerprint and rebuild with the
+        // fresh address so the row (and the IPs its Add button commits) stay
+        // current.
+        self.remove_discovered_peer(&fingerprint);
+        let imp = self.imp();
+
+        let short_fp: String = fingerprint.split(':').take(4).collect::<Vec<_>>().join(":");
+        let subtitle = match addrs.first() {
+            Some(ip) => format!("{ip} · {short_fp}…"),
+            None => format!("{short_fp}…"),
+        };
+
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&name).as_str())
+            .subtitle(subtitle)
+            .build();
+
+        let button = gtk::Button::builder().valign(gtk::Align::Center).build();
+        button.set_child(Some(
+            &adw::ButtonContent::builder()
+                .icon_name("list-add-symbolic")
+                .label("Add")
+                .build(),
+        ));
+        button.add_css_class("flat");
+        button.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            fingerprint,
+            #[strong]
+            name,
+            #[strong]
+            addrs,
+            move |_| {
+                window.request(FrontendRequest::AddDiscovered {
+                    name: name.clone(),
+                    fingerprint: fingerprint.clone(),
+                    addrs: addrs.clone(),
+                    port,
+                });
+                // optimistically drop the row; the peer now appears under
+                // Connections + Incoming Connections
+                window.remove_discovered_peer(&fingerprint);
+            }
+        ));
+        row.add_suffix(&button);
+        row.set_activatable_widget(Some(&button));
+
+        imp.discovered_list.append(&row);
+        imp.discovered_rows.borrow_mut().insert(fingerprint, row);
+    }
+
+    pub(super) fn remove_discovered_peer(&self, fingerprint: &str) {
+        let imp = self.imp();
+        if let Some(row) = imp.discovered_rows.borrow_mut().remove(fingerprint) {
+            imp.discovered_list.remove(&row);
+        }
+    }
+
     fn request_port_change(&self) {
         let port = self
             .imp()

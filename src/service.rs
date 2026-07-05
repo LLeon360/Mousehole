@@ -4,6 +4,7 @@ use crate::{
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
+    discovery::{Discovery, DiscoveryEvent},
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
@@ -61,6 +62,8 @@ pub struct Service {
     share: ShareManager,
     /// dns resolver
     resolver: DnsResolver,
+    /// mDNS peer discovery on the local network
+    discovery: Discovery,
     /// frontend listener
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
@@ -162,6 +165,22 @@ impl Service {
         // create dns resolver
         let resolver = DnsResolver::new()?;
 
+        // advertise + browse for peers on the local network. mDNS being
+        // unavailable (e.g. a sandbox without multicast) must not be fatal —
+        // fall back to manual client setup.
+        let instance_name = gethostname::gethostname().to_string_lossy().to_string();
+        let discovery = match Discovery::new(
+            config.port(),
+            public_key_fingerprint.clone(),
+            &instance_name,
+        ) {
+            Ok(discovery) => discovery,
+            Err(e) => {
+                log::warn!("mDNS discovery unavailable: {e}");
+                Discovery::disabled()
+            }
+        };
+
         let port = config.port();
         let service = Self {
             config,
@@ -170,6 +189,7 @@ impl Service {
             share,
             frontend_listener,
             resolver,
+            discovery,
             authorized_keys,
             public_key_fingerprint,
             client_manager,
@@ -220,6 +240,7 @@ impl Service {
                 event = self.share.event() => self.handle_share_event(event),
                 handle = self.alive_rx.recv() => self.broadcast_client(handle.expect("channel closed")),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                event = self.discovery.event() => self.handle_discovery_event(event),
                 _ = resolve_retry.tick() => self.retry_unresolved_clients(),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
@@ -233,6 +254,8 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        log::debug!("terminating mDNS discovery ...");
+        self.discovery.terminate();
         log::debug!("terminating data-plane ...");
         self.share.terminate();
 
@@ -313,6 +336,15 @@ impl Service {
             FrontendRequest::ShelfRemove(id) => self.share.remove_shelf_item(id),
             FrontendRequest::ShelfPin(id, pinned) => self.share.pin_shelf_item(id, pinned),
             FrontendRequest::ShelfClear => self.share.clear_shelf(),
+            FrontendRequest::AddDiscovered {
+                name,
+                fingerprint,
+                addrs,
+                port,
+            } => {
+                self.add_discovered(name, fingerprint, addrs, port);
+                self.save_config();
+            }
         }
     }
 
@@ -605,6 +637,8 @@ impl Service {
                     self.port = port;
                     // keep the data-plane listener on the same port as the input plane
                     self.share.change_port(port);
+                    // and re-advertise so peers discover the new port over mDNS
+                    self.discovery.change_port(port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
                 }
                 Err(e) => self
@@ -735,6 +769,66 @@ impl Service {
             }
         };
         self.broadcast_client(handle);
+    }
+
+    fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
+        match event {
+            DiscoveryEvent::Found {
+                name,
+                fingerprint,
+                addrs,
+                port,
+            } => {
+                // don't re-surface a peer that's already authorized — it has
+                // been added (it lives under Connections); re-listing it in
+                // "Nearby Devices" would let a second Add create a duplicate
+                // client when mDNS re-resolves it.
+                if self
+                    .authorized_keys
+                    .read()
+                    .expect("lock")
+                    .contains_key(&fingerprint)
+                {
+                    log::debug!(
+                        "ignoring already-authorized discovered peer {name} ({fingerprint})"
+                    );
+                    return;
+                }
+                log::info!("discovered peer {name} ({fingerprint}) at {addrs:?}:{port}");
+                self.notify_frontend(FrontendEvent::DiscoveredPeer {
+                    name,
+                    fingerprint,
+                    addrs,
+                    port,
+                });
+            }
+            DiscoveryEvent::Lost { fingerprint } => {
+                log::info!("discovered peer lost: {fingerprint}");
+                self.notify_frontend(FrontendEvent::DiscoveredPeerLost { fingerprint });
+            }
+        }
+    }
+
+    /// Authorize a discovered peer's fingerprint and create an (inactive)
+    /// client pre-filled with its advertised address(es)/port, so a single
+    /// click pairs without typing an IP or copying a fingerprint. The peer is
+    /// left inactive — the user decides when/where to steer it, matching the
+    /// normal `Create` flow.
+    fn add_discovered(&mut self, name: String, fingerprint: String, addrs: Vec<IpAddr>, port: u16) {
+        self.add_authorized_key(name.clone(), fingerprint);
+        let config_client = ConfigClient {
+            ips: addrs.into_iter().collect(),
+            hostname: Some(name),
+            port,
+            pos: Position::default(),
+            active: false,
+            enter_hook: None,
+        };
+        let handle = self.client_manager.add_with_config(config_client);
+        log::info!("added discovered client {handle}");
+        if let Some((c, s)) = self.client_manager.get_state(handle) {
+            self.notify_frontend(FrontendEvent::Created(handle, c, s));
+        }
     }
 
     fn resolve(&self, handle: ClientHandle) {

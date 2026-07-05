@@ -311,6 +311,17 @@ fn build_ui(app: &Application) {
                     FrontendEvent::FilesSendFailed(reason) => {
                         window.show_toast(format!("send failed: {reason}").as_str());
                     }
+                    FrontendEvent::DiscoveredPeer {
+                        name,
+                        fingerprint,
+                        addrs,
+                        port,
+                    } => {
+                        window.add_discovered_peer(name, fingerprint, addrs, port);
+                    }
+                    FrontendEvent::DiscoveredPeerLost { fingerprint } => {
+                        window.remove_discovered_peer(&fingerprint);
+                    }
                     FrontendEvent::ActiveDeviceLost { client, reason } => {
                         let msg = match reason {
                             DeviceLostReason::EmulationUnavailable => format!(

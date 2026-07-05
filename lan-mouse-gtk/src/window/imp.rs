@@ -46,6 +46,11 @@ pub struct Window {
     #[template_child]
     pub authorized_list: TemplateChild<ListBox>,
     #[template_child]
+    pub discovered_list: TemplateChild<ListBox>,
+    /// discovered-peer rows keyed by fingerprint, so a `DiscoveredPeerLost`
+    /// (or a successful "Add") can remove the right row
+    pub discovered_rows: RefCell<std::collections::HashMap<String, ActionRow>>,
+    #[template_child]
     pub shelf_list: TemplateChild<ListBox>,
     pub clients: RefCell<Option<gio::ListStore>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
