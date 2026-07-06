@@ -7,18 +7,18 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use glib::{Object, clone};
 use gtk::{
-    NoSelection, gio,
+    NoSelection, gdk, gio,
     glib::{self, closure_local},
 };
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position, ShelfItem,
+    Position, ShelfItem, firewall, sas::sas_code,
 };
 
 use crate::{
     authorization_window::AuthorizationWindow, fingerprint_window::FingerprintWindow,
-    key_object::KeyObject, key_row::KeyRow,
+    key_object::KeyObject, key_row::KeyRow, pairing,
 };
 
 use super::{client_object::ClientObject, client_row::ClientRow};
@@ -26,6 +26,12 @@ use super::{client_object::ClientObject, client_row::ClientRow};
 /// Monotonic source of unique, per-offer window action names for the
 /// "accept incoming files" prompt (see `Window::prompt_incoming_files`).
 static OFFER_ACTION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Upper bound on the session-scoped received-files tray. Older entries are
+/// evicted past this so a long-lived session neither grows memory without limit
+/// nor accumulates an unbounded number of rows (each of which is stat'd on
+/// rebuild). Files on disk are untouched by eviction.
+const MAX_RECEIVED_FILES: usize = 200;
 
 /// Notification id for the persistent "controlling …" OS banner. Reusing
 /// one id means each crossing replaces the previous banner rather than stacking,
@@ -57,6 +63,68 @@ fn human_bytes(n: u64) -> String {
     } else {
         format!("{size:.1} {}", UNITS[unit])
     }
+}
+
+/// This machine's own resolvable name to hand to the peer. On macOS mDNS needs
+/// the `.local` suffix, so append it when the OS hostname has none; a raw IP is
+/// always the fallback. Returns `None` if the hostname can't be determined.
+fn own_local_name() -> Option<String> {
+    let host = hostname::get().ok()?.to_str()?.to_string();
+    to_local_name(&host)
+}
+
+/// Append `.local` to a bare single-label hostname (mDNS resolution needs it on
+/// macOS); leave a name that already has a dot (FQDN / explicit `.local`) and an
+/// empty name alone. Pure so it can be unit-tested without a real hostname.
+fn to_local_name(host: &str) -> Option<String> {
+    if host.is_empty() {
+        None
+    } else if host.contains('.') {
+        Some(host.to_string())
+    } else {
+        Some(format!("{host}.local"))
+    }
+}
+
+/// Plain-language description of what the connectivity setup does, tailored to
+/// the host OS. Kept in sync (in spirit) with the commands shown below it.
+fn connectivity_explanation(os: Option<firewall::TargetOs>, port: u16) -> String {
+    match os {
+        Some(firewall::TargetOs::Windows) => format!(
+            "Windows blocks incoming connections by default, so other machines \
+             can't reach Mousehole until you allow it. The steps below remove any \
+             stale “block” rule that a dismissed firewall prompt may have left \
+             behind (it silently overrides everything else), then allow Mousehole \
+             through on port {port} (TCP + UDP) for your private/home network \
+             only — not public networks."
+        ),
+        Some(firewall::TargetOs::MacOs) => format!(
+            "macOS may block incoming connections to Mousehole via the \
+             application firewall. The steps below register and unblock it, and \
+             check that a peer's “.local” name resolves. Mousehole uses port \
+             {port} (TCP + UDP)."
+        ),
+        Some(firewall::TargetOs::Linux) => format!(
+            "If a firewall is active, other machines can't reach Mousehole until \
+             port {port} (TCP + UDP) is allowed. The commands below open it with \
+             firewalld or ufw."
+        ),
+        None => format!(
+            "Make sure incoming connections to port {port} (TCP + UDP) are \
+             allowed through this machine's firewall."
+        ),
+    }
+}
+
+/// Render the firewall [`firewall::Suggestion`]s as a copy-pasteable block: each
+/// command preceded by a `#` comment describing it, mirroring `cli doctor`.
+fn render_commands(suggestions: &[firewall::Suggestion]) -> String {
+    let mut out = String::new();
+    for s in suggestions {
+        let admin = if s.needs_admin { " [needs admin]" } else { "" };
+        out.push_str(&format!("# {}{admin}\n{}\n\n", s.description, s.shell()));
+    }
+    out.trim_end().to_string()
 }
 
 #[cfg(target_os = "macos")]
@@ -483,6 +551,8 @@ impl Window {
         };
 
         self.clients().remove(idx as u32);
+        #[cfg(target_os = "macos")]
+        self.imp().connected.borrow_mut().remove(&handle);
         if self.clients().n_items() == 0 {
             self.update_placeholder_visibility();
         }
@@ -547,6 +617,40 @@ impl Window {
         if let Some(client_row) = self.row_for_handle(handle) {
             client_row.set_connection_state(connected);
         }
+        // Mirror reachability into the set the macOS tray drop zone reads
+        // to choose send targets.
+        #[cfg(target_os = "macos")]
+        {
+            let mut set = self.imp().connected.borrow_mut();
+            if connected {
+                set.insert(handle);
+            } else {
+                set.remove(&handle);
+            }
+        }
+    }
+
+    /// Send `paths` from the macOS menu-bar drop zone to every currently
+    /// connected peer, reusing the same directed `SendFilesTo` path as the
+    /// client-row drop target. Multi-peer behaviour is deliberately
+    /// **send-to-all**: the tray has no row context to disambiguate, so a drop
+    /// fans out to each connected machine (a single connected peer is just the
+    /// degenerate case). With no peer connected we surface a clear failure via
+    /// the existing toast path rather than silently dropping the files.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn send_files_from_tray(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let targets = tray_send_targets(&self.imp().connected.borrow());
+        if targets.is_empty() {
+            // Mirrors the `FrontendEvent::FilesSendFailed` toast wording.
+            self.show_toast("send failed: no connected machine");
+            return;
+        }
+        for handle in targets {
+            self.request(FrontendRequest::SendFilesTo(handle, paths.clone()));
+        }
     }
 
     fn update_controllable_state(&self, handle: ClientHandle, controllable: bool) {
@@ -583,8 +687,8 @@ impl Window {
         let button = gtk::Button::builder().valign(gtk::Align::Center).build();
         button.set_child(Some(
             &adw::ButtonContent::builder()
-                .icon_name("list-add-symbolic")
-                .label("Add")
+                .icon_name("channel-secure-symbolic")
+                .label("Pair")
                 .build(),
         ));
         button.add_css_class("flat");
@@ -598,20 +702,15 @@ impl Window {
             #[strong]
             addrs,
             move |_| {
-                window.request(FrontendRequest::AddDiscovered {
-                    name: name.clone(),
-                    fingerprint: fingerprint.clone(),
-                    addrs: addrs.clone(),
-                    port,
-                });
-                // optimistically drop the row; the peer now appears under
-                // Connections + Incoming Connections
-                window.remove_discovered_peer(&fingerprint);
+                window.start_pairing(name.clone(), fingerprint.clone(), addrs.clone(), port);
             }
         ));
         row.add_suffix(&button);
         row.set_activatable_widget(Some(&button));
 
+        imp.discovered_names
+            .borrow_mut()
+            .insert(fingerprint.clone(), name);
         imp.discovered_list.append(&row);
         imp.discovered_rows.borrow_mut().insert(fingerprint, row);
     }
@@ -621,6 +720,8 @@ impl Window {
         if let Some(row) = imp.discovered_rows.borrow_mut().remove(fingerprint) {
             imp.discovered_list.remove(&row);
         }
+        // keep the name cache in lockstep with the visible rows
+        imp.discovered_names.borrow_mut().remove(fingerprint);
     }
 
     fn request_port_change(&self) {
@@ -728,6 +829,136 @@ impl Window {
         }
     }
 
+    /// Render the initial (empty) received-files tray so the placeholder hint
+    /// shows before the first batch arrives.
+    fn setup_received_files(&self) {
+        self.rebuild_received_list();
+    }
+
+    /// Append a freshly-received batch to the session-scoped received-files
+    /// tray and rebuild the list (newest first). The paths already arrive via
+    /// `FrontendEvent::IncomingFiles`; this surfaces them instead of discarding
+    /// them after the toast. The list is capped at [`MAX_RECEIVED_FILES`],
+    /// evicting the oldest entries, so a long-lived session with many transfers
+    /// keeps neither unbounded memory nor an unbounded number of rows to stat.
+    pub(super) fn add_received_files(&self, paths: Vec<PathBuf>) {
+        {
+            let mut files = self.imp().received_files.borrow_mut();
+            files.extend(paths);
+            let overflow = files.len().saturating_sub(MAX_RECEIVED_FILES);
+            if overflow > 0 {
+                files.drain(0..overflow);
+            }
+        }
+        self.rebuild_received_list();
+    }
+
+    /// Drop every entry from the session tray (a UI-only action; the files stay
+    /// on disk in `~/Downloads/Mousehole/`).
+    fn clear_received_files(&self) {
+        self.imp().received_files.borrow_mut().clear();
+        self.rebuild_received_list();
+    }
+
+    /// Rebuild the received-files list (newest first) from the session state.
+    /// Each row shows the sanitized file name + size and offers Copy / Reveal /
+    /// Open. An empty tray shows a single hint row.
+    fn rebuild_received_list(&self) {
+        let list = self.imp().received_list.get();
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+
+        let files = self.imp().received_files.borrow();
+        if files.is_empty() {
+            let row = adw::ActionRow::builder()
+                .title("No files received yet")
+                .subtitle("files sent to this machine appear here")
+                .build();
+            list.append(&row);
+            return;
+        }
+
+        // newest first
+        for path in files.iter().rev() {
+            // Sanitize the (peer-controlled) name to a bare basename and escape
+            // it so it can never be parsed as Pango markup in the row title.
+            let name = crate::file_actions::safe_display_name(path);
+            let subtitle = match std::fs::metadata(path) {
+                Ok(meta) => human_bytes(meta.len()),
+                // the file may have been moved/deleted after receipt
+                Err(_) => "unavailable".to_string(),
+            };
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&name))
+                .subtitle(&subtitle)
+                .build();
+
+            let path = path.clone();
+
+            let copy = gtk::Button::builder()
+                .icon_name("edit-copy-symbolic")
+                .tooltip_text("Copy file (paste into your file manager)")
+                .valign(gtk::Align::Center)
+                .build();
+            copy.add_css_class("flat");
+            copy.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[strong]
+                path,
+                move |_| {
+                    window.request(FrontendRequest::CopyFilesToClipboard(vec![path.clone()]));
+                    // the daemon performs the clipboard write asynchronously and
+                    // reports no result, so this is an instruction, not a success
+                    // claim (mirrors the unconfirmed on-completion auto-copy).
+                    window.show_toast("paste into your file manager to place the file");
+                }
+            ));
+
+            let reveal = gtk::Button::builder()
+                .icon_name("folder-symbolic")
+                .tooltip_text("Reveal in file manager")
+                .valign(gtk::Align::Center)
+                .build();
+            reveal.add_css_class("flat");
+            reveal.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[strong]
+                path,
+                move |_| {
+                    if let Err(e) = crate::file_actions::reveal(&path) {
+                        window.show_toast(&format!("could not reveal file: {e}"));
+                    }
+                }
+            ));
+
+            let open = gtk::Button::builder()
+                .icon_name("document-open-symbolic")
+                .tooltip_text("Open file")
+                .valign(gtk::Align::Center)
+                .build();
+            open.add_css_class("flat");
+            open.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[strong]
+                path,
+                move |_| {
+                    if let Err(e) = crate::file_actions::open(&path) {
+                        window.show_toast(&format!("could not open file: {e}"));
+                    }
+                }
+            ));
+
+            row.add_suffix(&copy);
+            row.add_suffix(&reveal);
+            row.add_suffix(&open);
+            list.append(&row);
+        }
+    }
+
     fn open_fingerprint_dialog(&self, fp: Option<String>) {
         let window = FingerprintWindow::new(fp);
         window.set_transient_for(Some(self));
@@ -744,6 +975,168 @@ impl Window {
             ),
         );
         window.present();
+    }
+
+    /// "Run setup / Fix connectivity" helper.
+    ///
+    /// A blocked host firewall is the single most common reason another machine
+    /// can't reach this one (on Windows inbound is denied by default and a stale
+    /// Block rule silently shadows every Allow). This dialog explains, in plain
+    /// language, what the setup does and — as an explicit transparency
+    /// requirement — shows the *exact* commands it would run so a non-technical
+    /// user can copy them and sanity-check them before running anything.
+    ///
+    /// The commands are sourced from the shared `firewall` module (the same
+    /// logic behind `mousehole cli doctor`) so the UI can't drift from the CLI.
+    /// Actually executing the privileged commands (UAC elevation on Windows) is
+    /// a documented follow-up; today the dialog shows + copies the commands and
+    /// points at `mousehole cli doctor --apply`.
+    fn open_connectivity_setup(&self) {
+        let port = self.imp().port.get();
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or_else(|| "mousehole".to_string());
+
+        let win = adw::Window::builder()
+            .title("First-run networking")
+            .modal(true)
+            .default_width(600)
+            .default_height(560)
+            .build();
+        win.set_transient_for(Some(self));
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&adw::HeaderBar::new());
+
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(18)
+            .margin_bottom(18)
+            .margin_start(18)
+            .margin_end(18)
+            .build();
+
+        let heading = gtk::Label::builder()
+            .label("Let other machines reach this one")
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        heading.add_css_class("title-3");
+        body.append(&heading);
+
+        let os = firewall::host_os();
+        let explanation = gtk::Label::builder()
+            .label(connectivity_explanation(os, port))
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        explanation.add_css_class("dim-label");
+        body.append(&explanation);
+
+        // The machine's own resolvable name, so the person on the other machine
+        // knows exactly what to type (on macOS it must carry the `.local`
+        // suffix for mDNS to resolve it; a raw IP is the fallback).
+        if let Some(local_name) = own_local_name() {
+            let name_row = gtk::Label::builder()
+                .use_markup(true)
+                .xalign(0.0)
+                .wrap(true)
+                .selectable(true)
+                .label(format!(
+                    "On the other machine, enter this machine as \
+                     <b>{}</b> (or this machine's IP address).",
+                    glib::markup_escape_text(&local_name)
+                ))
+                .build();
+            body.append(&name_row);
+        }
+
+        // The exact commands, hidden behind an expander by default: transparency
+        // without overwhelming a non-technical user. Selectable + monospace so
+        // they can be read and copied verbatim.
+        let commands = firewall::suggestions(os.unwrap_or(firewall::TargetOs::Linux), &exe, port);
+        let commands_text = render_commands(&commands);
+
+        let expander = gtk::Expander::builder()
+            .label("Show the exact commands")
+            .build();
+        let cmd_view = gtk::TextView::builder()
+            .editable(false)
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .top_margin(6)
+            .bottom_margin(6)
+            .left_margin(6)
+            .right_margin(6)
+            .build();
+        cmd_view.buffer().set_text(&commands_text);
+        let scroller = gtk::ScrolledWindow::builder()
+            .min_content_height(200)
+            .vexpand(true)
+            .child(&cmd_view)
+            .build();
+        scroller.add_css_class("card");
+        expander.set_child(Some(&scroller));
+        body.append(&expander);
+
+        let note = gtk::Label::builder()
+            .label(
+                "Review these before running them. To apply the firewall rules \
+                 automatically, run “mousehole cli doctor --apply” from an \
+                 administrator terminal (executing them from this button is a \
+                 planned follow-up).",
+            )
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        note.add_css_class("dim-label");
+        note.add_css_class("caption");
+        body.append(&note);
+
+        let scroll_body = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&body)
+            .build();
+        root.append(&scroll_body);
+
+        let button_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .halign(gtk::Align::End)
+            .margin_top(6)
+            .margin_bottom(12)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        let copy = gtk::Button::with_label("Copy commands");
+        copy.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            commands_text,
+            move |_| {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(&commands_text);
+                    window.show_toast("Copied setup commands to the clipboard");
+                }
+            }
+        ));
+        let close = gtk::Button::with_label("Close");
+        close.add_css_class("suggested-action");
+        close.connect_clicked(clone!(
+            #[weak]
+            win,
+            move |_| win.close()
+        ));
+        button_box.append(&copy);
+        button_box.append(&close);
+        root.append(&button_box);
+
+        win.set_content(Some(&root));
+        win.present();
     }
 
     fn request_fingerprint_add(&self, desc: String, fp: String) {
@@ -796,7 +1189,7 @@ impl Window {
     }
 
     pub(super) fn show_toast(&self, msg: &str) {
-        let toast = adw::Toast::new(msg);
+        let toast = wrapping_toast(msg);
         self.add_toast(toast);
     }
 
@@ -817,7 +1210,7 @@ impl Window {
             Some((first, rest)) => format!("{first} +{} more", rest.len()),
             None => "0 files".to_string(),
         };
-        let toast = adw::Toast::new(&format!(
+        let toast = wrapping_toast(&format!(
             "Accept {} file(s) ({}) from {peer}? [{summary}]",
             files.len(),
             human_bytes(total_bytes),
@@ -827,8 +1220,8 @@ impl Window {
         toast.set_timeout(0);
         toast.set_button_label(Some("Accept"));
 
-        // libadwaita 1.1 has no `button-clicked` signal, so the Accept button is
-        // wired through a per-offer window action. Decline is the dismissal of
+        // The Accept button is wired through a per-offer window action (a
+        // future simplification could use `button-clicked`). Decline is the dismissal of
         // the toast (the close affordance, or the daemon's own timeout). The
         // `answered` guard ensures the dismissal that *follows* an accept does
         // not also send a decline; the daemon is idempotent regardless (the
@@ -915,16 +1308,17 @@ impl Window {
             // Control is home again — withdraw the OS-level banner so it doesn't
             // linger in the notification centre after the pointer returned.
             self.withdraw_control_notification();
+            // Clear the tray "glow".
+            #[cfg(target_os = "linux")]
+            crate::tray::set_remote(None);
             return;
         };
         let name = self.control_target_name(handle);
         let bind = release_bind.unwrap_or_else(|| "the release shortcut".to_string());
         let msg = format!("Controlling {name} — press {bind} to return");
-        let toast = adw::Toast::builder()
-            .title(&msg)
-            // 0 = stay until dismissed; control being remote is persistent state.
-            .timeout(0)
-            .build();
+        let toast = wrapping_toast(&msg);
+        // 0 = stay until dismissed; control being remote is persistent state.
+        toast.set_timeout(0);
         self.add_toast(toast.clone());
         self.imp().control_toast.replace(Some(toast));
         // The in-window toast above is only visible while the Mousehole window
@@ -942,6 +1336,10 @@ impl Window {
         if let Some(app) = self.application() {
             app.send_notification(Some(CONTROL_NOTIFICATION_ID), &notification);
         }
+        // Persistent, window-independent cue: light up the tray item for as
+        // long as control stays remote.
+        #[cfg(target_os = "linux")]
+        crate::tray::set_remote(Some((name, bind)));
     }
 
     /// Withdraw the persistent "controlling …" OS banner raised by
@@ -1055,9 +1453,252 @@ impl Window {
 
     pub(super) fn set_pk_fp(&self, fingerprint: &str) {
         self.imp().fingerprint_row.set_subtitle(fingerprint);
+        // keep it so pairing codes can be derived locally
+        self.imp().own_fingerprint.replace(fingerprint.to_owned());
     }
 
+    /// An unauthorized peer dialed us: it captured our fingerprint during the
+    /// (rejected) handshake, and we captured its real fingerprint. Present the
+    /// SAS number-matching dialog so the user confirms the peer's identity
+    /// out-of-band before we authorize it. Falls back to the manual
+    /// fingerprint-comparison dialog if we don't yet know our own fingerprint
+    /// (e.g. a request arriving before the initial sync).
     pub(super) fn request_authorization(&self, fingerprint: &str) {
+        let own_fp = self.imp().own_fingerprint.borrow().clone();
+        if own_fp.is_empty() {
+            self.request_authorization_manual(fingerprint);
+            return;
+        }
+        let genuine = sas_code(&own_fp, fingerprint);
+        let name = self
+            .imp()
+            .discovered_names
+            .borrow()
+            .get(fingerprint)
+            .cloned()
+            .unwrap_or_else(|| format!("peer {}", short_fingerprint(fingerprint)));
+
+        let (window, content) = self.new_pairing_dialog("Pairing request");
+        content.append(&pairing_heading(&format!(
+            "\u{201c}{name}\u{201d} wants to pair"
+        )));
+        content.append(&pairing_body(
+            "It is showing a 6-digit code. Select the code below that matches \
+             the one on that device. If none match, the request is not genuine \
+             \u{2014} abort.",
+        ));
+
+        let fingerprint = fingerprint.to_owned();
+        for code in pairing::candidate_codes(&genuine) {
+            let button = gtk::Button::builder()
+                .label(pairing::display_code(&code))
+                .build();
+            button.add_css_class("pill");
+            button.add_css_class("title-2");
+            button.connect_clicked(clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[weak]
+                content,
+                #[strong]
+                genuine,
+                #[strong]
+                name,
+                #[strong]
+                fingerprint,
+                #[strong]
+                code,
+                move |_| {
+                    if let Some(w) = content.root().and_downcast::<gtk::Window>() {
+                        w.close();
+                    }
+                    if code == genuine {
+                        window.request_fingerprint_add(name.clone(), fingerprint.clone());
+                        window.show_toast(&format!("Paired with {name}"));
+                    } else {
+                        // fail-closed: a wrong pick authorizes nothing.
+                        window.show_toast("Codes did not match \u{2014} pairing aborted");
+                    }
+                }
+            ));
+            content.append(&button);
+        }
+
+        let none = gtk::Button::builder()
+            .label("None of these match")
+            .margin_top(6)
+            .build();
+        none.add_css_class("pill");
+        none.add_css_class("destructive-action");
+        none.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |btn| {
+                if let Some(w) = btn.root().and_downcast::<gtk::Window>() {
+                    w.close();
+                }
+                window.show_toast("Pairing aborted \u{2014} nothing was authorized");
+            }
+        ));
+        content.append(&none);
+
+        let manual = gtk::Button::builder()
+            .label("Verify by fingerprint instead")
+            .margin_top(6)
+            .build();
+        manual.add_css_class("flat");
+        manual.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            fingerprint,
+            move |btn| {
+                if let Some(w) = btn.root().and_downcast::<gtk::Window>() {
+                    w.close();
+                }
+                window.open_fingerprint_dialog(Some(fingerprint.clone()));
+            }
+        ));
+        content.append(&manual);
+
+        window.present();
+    }
+
+    /// Initiator side of SAS pairing: the user clicked "Pair" on a
+    /// discovered peer. Fire a probe so the peer surfaces our fingerprint and
+    /// can show its pick-one-of-three dialog, and display the single genuine
+    /// code here. Nothing is authorized until the user confirms the code
+    /// matches on both machines (fail-closed).
+    pub(super) fn start_pairing(
+        &self,
+        name: String,
+        fingerprint: String,
+        addrs: Vec<std::net::IpAddr>,
+        port: u16,
+    ) {
+        let own_fp = self.imp().own_fingerprint.borrow().clone();
+        if own_fp.is_empty() {
+            self.show_toast("Still initializing \u{2014} try pairing again in a moment");
+            return;
+        }
+        let genuine = sas_code(&own_fp, &fingerprint);
+
+        // probe the peer so its listener captures our fingerprint and prompts.
+        self.request(FrontendRequest::InitiatePairing {
+            fingerprint: fingerprint.clone(),
+            addrs: addrs.clone(),
+            port,
+        });
+
+        let (window, content) = self.new_pairing_dialog(&format!("Pair with {name}"));
+        content.append(&pairing_heading(&format!(
+            "Pair with \u{201c}{name}\u{201d}"
+        )));
+        content.append(&pairing_body(
+            "On the other device, a pairing request will appear asking you to \
+             pick a code. Select this code there:",
+        ));
+
+        let code_label = gtk::Label::builder()
+            .label(pairing::display_code(&genuine))
+            .selectable(false)
+            .build();
+        code_label.add_css_class("title-1");
+        code_label.set_margin_top(6);
+        code_label.set_margin_bottom(6);
+        content.append(&code_label);
+
+        content.append(&pairing_body(
+            "Only confirm below once you have selected the matching code on the \
+             other device.",
+        ));
+
+        let buttons = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk::Align::End)
+            .margin_top(6)
+            .build();
+        let cancel = gtk::Button::with_label("Cancel");
+        cancel.connect_clicked(|btn| {
+            if let Some(w) = btn.root().and_downcast::<gtk::Window>() {
+                w.close();
+            }
+        });
+        let confirm = gtk::Button::with_label("Confirm & add");
+        confirm.add_css_class("suggested-action");
+        confirm.connect_clicked(clone!(
+            #[weak(rename_to = window)]
+            self,
+            #[strong]
+            name,
+            #[strong]
+            fingerprint,
+            #[strong]
+            addrs,
+            move |btn| {
+                if let Some(w) = btn.root().and_downcast::<gtk::Window>() {
+                    w.close();
+                }
+                window.request(FrontendRequest::AddDiscovered {
+                    name: name.clone(),
+                    fingerprint: fingerprint.clone(),
+                    addrs: addrs.clone(),
+                    port,
+                });
+                window.remove_discovered_peer(&fingerprint);
+            }
+        ));
+        buttons.append(&cancel);
+        buttons.append(&confirm);
+        content.append(&buttons);
+
+        window.present();
+    }
+
+    /// Build a modal, non-resizable dialog window with a padded vertical
+    /// content box, replacing any dialog already open. Returns the window and
+    /// its content box so the caller can populate it.
+    fn new_pairing_dialog(&self, title: &str) -> (gtk::Window, gtk::Box) {
+        if let Some(w) = self.imp().pairing_window.borrow_mut().take() {
+            w.close();
+        }
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_top(24)
+            .margin_bottom(24)
+            .margin_start(24)
+            .margin_end(24)
+            .build();
+        let window = gtk::Window::builder()
+            .title(title)
+            .modal(true)
+            .resizable(false)
+            .default_width(360)
+            .transient_for(self)
+            .child(&content)
+            .build();
+        self.imp().pairing_window.replace(Some(window.clone()));
+        // drop our reference once the dialog closes so the window and its
+        // widgets aren't kept alive until the next pairing session.
+        window.connect_close_request(clone!(
+            #[weak(rename_to = win)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |w| {
+                let mut slot = win.imp().pairing_window.borrow_mut();
+                if slot.as_ref() == Some(w) {
+                    slot.take();
+                }
+                glib::Propagation::Proceed
+            }
+        ));
+        (window, content)
+    }
+
+    fn request_authorization_manual(&self, fingerprint: &str) {
         if let Some(w) = self.imp().authorization_window.borrow_mut().take() {
             w.close();
         }
@@ -1084,5 +1725,117 @@ impl Window {
         );
         window.present();
         self.imp().authorization_window.replace(Some(window));
+    }
+}
+
+fn pairing_heading(text: &str) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    label.add_css_class("title-3");
+    label
+}
+
+fn pairing_body(text: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(text)
+        .wrap(true)
+        .xalign(0.0)
+        .build()
+}
+
+/// Choose which connected peers a macOS tray drop targets: all of them,
+/// in a stable (sorted) order. An empty result means "no peer connected" — the
+/// caller then surfaces the failure toast instead of silently no-op'ing.
+/// Factored out so the fan-out policy is unit-testable without the GTK objects.
+#[cfg(any(target_os = "macos", test))]
+fn tray_send_targets(connected: &std::collections::HashSet<ClientHandle>) -> Vec<ClientHandle> {
+    let mut targets: Vec<ClientHandle> = connected.iter().copied().collect();
+    targets.sort_unstable();
+    targets
+}
+
+/// Build an `AdwToast` whose title label wraps instead of ellipsizing.
+fn wrapping_toast(msg: &str) -> adw::Toast {
+    let label = gtk::Label::new(Some(msg));
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_natural_wrap_mode(gtk::NaturalWrapMode::Word);
+
+    let toast = adw::Toast::builder().build();
+    toast.set_custom_title(Some(&label));
+    toast
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn tray_targets_empty_when_no_peer_connected() {
+        let connected: HashSet<ClientHandle> = HashSet::new();
+        assert!(tray_send_targets(&connected).is_empty());
+    }
+
+    #[test]
+    fn tray_targets_single_peer() {
+        let connected: HashSet<ClientHandle> = HashSet::from([7]);
+        assert_eq!(tray_send_targets(&connected), vec![7]);
+    }
+
+    #[test]
+    fn tray_targets_fan_out_to_all_sorted() {
+        // Multiple connected peers => send to all, deterministically ordered.
+        let connected: HashSet<ClientHandle> = HashSet::from([3, 1, 2]);
+        assert_eq!(tray_send_targets(&connected), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn bare_hostname_gets_local_suffix() {
+        assert_eq!(to_local_name("my-pc"), Some("my-pc.local".to_string()));
+    }
+
+    #[test]
+    fn dotted_name_is_left_untouched() {
+        assert_eq!(
+            to_local_name("my-pc.local"),
+            Some("my-pc.local".to_string())
+        );
+        assert_eq!(
+            to_local_name("host.example.com"),
+            Some("host.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn empty_hostname_yields_none() {
+        assert_eq!(to_local_name(""), None);
+    }
+
+    #[test]
+    fn rendered_commands_include_description_and_shell() {
+        let suggestions =
+            firewall::suggestions(firewall::TargetOs::Linux, "/usr/bin/mousehole", 4242);
+        let text = render_commands(&suggestions);
+        // every suggestion contributes a `# description` comment line...
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("# ")).count(),
+            suggestions.len()
+        );
+        // ...and the shared firewall logic is the source of the shown commands.
+        assert!(text.contains("4242/tcp"));
+        assert!(text.contains("4242/udp"));
+        // no trailing blank line
+        assert!(!text.ends_with('\n'));
+    }
+
+    #[test]
+    fn windows_explanation_mentions_private_scope_and_port() {
+        let text = connectivity_explanation(Some(firewall::TargetOs::Windows), 4242);
+        assert!(text.contains("4242"));
+        assert!(text.to_lowercase().contains("private"));
     }
 }

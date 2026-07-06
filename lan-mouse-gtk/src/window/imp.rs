@@ -50,8 +50,23 @@ pub struct Window {
     /// discovered-peer rows keyed by fingerprint, so a `DiscoveredPeerLost`
     /// (or a successful "Add") can remove the right row
     pub discovered_rows: RefCell<std::collections::HashMap<String, ActionRow>>,
+    /// advertised name of each discovered peer keyed by fingerprint, so an
+    /// incoming pairing request (which carries only a fingerprint) can be
+    /// labelled with the peer's name in the SAS dialog
+    pub discovered_names: RefCell<std::collections::HashMap<String, String>>,
+    /// this machine's own certificate fingerprint, kept so pairing codes can be
+    /// derived locally from (own_fp, peer_fp) without a round-trip
+    pub own_fingerprint: RefCell<String>,
+    /// the currently-open SAS pairing dialog, if any, so a new request replaces
+    /// a stale one
+    pub pairing_window: RefCell<Option<gtk::Window>>,
     #[template_child]
     pub shelf_list: TemplateChild<ListBox>,
+    #[template_child]
+    pub received_list: TemplateChild<ListBox>,
+    /// Session-scoped list of received file paths, newest last. Persistence /
+    /// cross-session history is a follow-up; v1 keeps the tray in memory only.
+    pub received_files: RefCell<Vec<std::path::PathBuf>>,
     pub clients: RefCell<Option<gio::ListStore>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
     pub frontend_request_writer: RefCell<Option<FrontendRequestWriter>>,
@@ -63,6 +78,12 @@ pub struct Window {
     /// has crossed to a remote client, held so it can be dismissed when control
     /// returns (see `Window::set_control_status`).
     pub control_toast: RefCell<Option<adw::Toast>>,
+    /// Handles of peers with a live data-plane connection (the `#46`
+    /// reachability signal, mirrored from `update_connection_state`). The macOS
+    /// tray drop zone reads this to pick send targets without opening the
+    /// main window; only compiled there since nothing else consumes it.
+    #[cfg(target_os = "macos")]
+    pub connected: RefCell<std::collections::HashSet<lan_mouse_ipc::ClientHandle>>,
 }
 
 #[glib::object_subclass]
@@ -188,6 +209,11 @@ impl Window {
     }
 
     #[template_callback]
+    fn handle_connectivity_setup(&self, _button: &Button) {
+        self.obj().open_connectivity_setup();
+    }
+
+    #[template_callback]
     fn handle_shelf_push(&self, _button: &Button) {
         self.obj().request_shelf_push();
     }
@@ -195,6 +221,11 @@ impl Window {
     #[template_callback]
     fn handle_shelf_clear(&self, _button: &Button) {
         self.obj().request_shelf_clear();
+    }
+
+    #[template_callback]
+    fn handle_received_clear(&self, _button: &Button) {
+        self.obj().clear_received_files();
     }
 
     pub fn set_port(&self, port: u16) {
@@ -221,6 +252,7 @@ impl ObjectImpl for Window {
         obj.setup_icon();
         obj.setup_clients();
         obj.setup_authorized();
+        obj.setup_received_files();
     }
 }
 

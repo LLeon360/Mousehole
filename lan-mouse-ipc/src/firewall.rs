@@ -17,7 +17,7 @@ use std::fmt;
 /// LanMouse's default port (input plane UDP + data plane TCP share it).
 /// Re-exported from the canonical definition so it can't drift from the value
 /// the rest of the workspace actually binds to.
-pub use lan_mouse_ipc::DEFAULT_PORT;
+pub use crate::DEFAULT_PORT;
 
 /// The operating systems we generate setup guidance for. Kept explicit (rather
 /// than only `cfg!`) so the guidance for every platform can be unit-tested from

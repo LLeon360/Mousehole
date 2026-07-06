@@ -8,7 +8,11 @@ use std::{
 };
 use thiserror::Error;
 
-pub mod firewall;
+/// First-run connectivity setup helpers. The command-generation logic
+/// lives in `lan-mouse-ipc` so both the CLI (`doctor`) and the GTK frontend's
+/// "Fix connectivity" helper source the exact same commands; re-exported here
+/// so existing `firewall::` paths in this crate keep working.
+pub use lan_mouse_ipc::firewall;
 
 use lan_mouse_ipc::{
     ClientHandle, ConnectionError, FrontendEvent, FrontendRequest, IpcError, Position,
@@ -156,6 +160,16 @@ enum CliSubcommand {
     /// manage the shared clipboard shelf
     #[command(subcommand)]
     Shelf(ShelfCommand),
+    /// list / accept / decline held incoming file offers (`accept_files =
+    /// "prompt"`). Lets a headless daemon-only host answer offers that would
+    /// otherwise time out with no GTK frontend to prompt.
+    ///
+    /// `accept`/`decline` are fire-and-forget: they confirm the daemon *read*
+    /// the request, not that it acted on it. Answering an offer that already
+    /// expired (TTL) or was answered elsewhere is a no-op the daemon only logs;
+    /// re-run `list` to confirm the current state.
+    #[command(subcommand)]
+    AcceptFiles(AcceptFilesCommand),
     /// check first-run connectivity prerequisites and print the firewall /
     /// `.local` setup commands for this OS. Does not require a running
     /// daemon.
@@ -169,6 +183,26 @@ enum CliSubcommand {
         /// so it can't discover a custom port on its own).
         #[arg(long)]
         port: Option<u16>,
+    },
+}
+
+#[derive(Clone, Subcommand, Debug, PartialEq, Eq)]
+enum AcceptFilesCommand {
+    /// list the file offers currently held awaiting a decision
+    List,
+    /// accept a held offer, writing its files to the received-files directory
+    Accept {
+        /// the sending peer's SHA-256 fingerprint (as shown by `list`)
+        fingerprint: String,
+        /// the offer's batch id (as shown by `list`)
+        batch: u64,
+    },
+    /// decline a held offer, discarding it (nothing is written to disk)
+    Decline {
+        /// the sending peer's SHA-256 fingerprint (as shown by `list`)
+        fingerprint: String,
+        /// the offer's batch id (as shown by `list`)
+        batch: u64,
     },
 }
 
@@ -473,6 +507,28 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
                 return Ok(());
             }
         },
+        CliSubcommand::AcceptFiles(sub) => match sub {
+            AcceptFilesCommand::List => {
+                tx.request(FrontendRequest::ListFileOffers).await?;
+                return list_file_offers(&mut rx).await;
+            }
+            AcceptFilesCommand::Accept { fingerprint, batch } => {
+                tx.request(FrontendRequest::RespondToFileOffer {
+                    fingerprint,
+                    batch,
+                    accept: true,
+                })
+                .await?
+            }
+            AcceptFilesCommand::Decline { fingerprint, batch } => {
+                tx.request(FrontendRequest::RespondToFileOffer {
+                    fingerprint,
+                    batch,
+                    accept: false,
+                })
+                .await?
+            }
+        },
         // `doctor` never reaches here: `run` intercepts it before we open the
         // IPC connection, since its whole purpose is to work when the daemon
         // isn't reachable.
@@ -533,6 +589,61 @@ async fn await_pong(
     while let Some(e) = rx.next().await {
         if matches!(e?, FrontendEvent::Pong(n) if n == nonce) {
             return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Print the daemon's snapshot of held file offers (the reply to a prior
+/// `ListFileOffers` request). We simply read until the `FileOffers` snapshot
+/// arrives, like `shelf list` waits for `ShelfUpdated`: unlike a mutating
+/// one-shot there is no fire-and-forget delivery to prove — the reply *is* what
+/// we're waiting for. A `Ping`/`Pong` probe can't be used here because
+/// `ListFileOffers` round-trips through the async share-manager task while
+/// `Pong` is echoed synchronously, so the `Pong` would race ahead of the
+/// snapshot. The timeout only guards against a hung / too-old daemon that never
+/// answers.
+async fn list_file_offers(
+    rx: &mut lan_mouse_ipc::AsyncFrontendEventReader,
+) -> Result<(), CliError> {
+    let offers = match tokio::time::timeout(DAEMON_RESPONSE_TIMEOUT, async {
+        while let Some(e) = rx.next().await {
+            if let FrontendEvent::FileOffers(o) = e? {
+                return Ok::<_, CliError>(Some(o));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    {
+        // propagate a real IPC failure rather than misreporting it as an old
+        // daemon below; a plain timeout just yields `None`.
+        Ok(res) => res?,
+        Err(_) => None,
+    };
+
+    match offers {
+        None => {
+            // No snapshot before the daemon acknowledged: it is an older build
+            // without `ListFileOffers`, or it never answered. Distinguish so the
+            // user isn't misled into thinking there are simply no offers.
+            log::warn!(
+                "daemon did not return a file-offer snapshot (older daemon, or no response); \
+                 no offers listed"
+            );
+        }
+        Some(offers) if offers.is_empty() => println!("no pending file offers"),
+        Some(offers) => {
+            for o in offers {
+                println!(
+                    "batch {} from {}: {} file(s), {} bytes: {}",
+                    o.batch,
+                    o.fingerprint,
+                    o.files.len(),
+                    o.total_bytes,
+                    o.files.join(", "),
+                );
+            }
         }
     }
     Ok(())
@@ -646,5 +757,49 @@ async fn wait_for_send_outcome(
     match tokio::time::timeout(SEND_FILES_OUTCOME_TIMEOUT, outcome).await {
         Ok(res) => res,
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(args: &[&str]) -> CliSubcommand {
+        CliArgs::try_parse_from(args).unwrap().command
+    }
+
+    #[test]
+    fn parses_accept_files_list() {
+        assert_eq!(
+            parse(&["lan-mouse-cli", "accept-files", "list"]),
+            CliSubcommand::AcceptFiles(AcceptFilesCommand::List)
+        );
+    }
+
+    #[test]
+    fn parses_accept_files_accept_and_decline() {
+        assert_eq!(
+            parse(&["lan-mouse-cli", "accept-files", "accept", "ab:cd", "7"]),
+            CliSubcommand::AcceptFiles(AcceptFilesCommand::Accept {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+            })
+        );
+        assert_eq!(
+            parse(&["lan-mouse-cli", "accept-files", "decline", "ab:cd", "9"]),
+            CliSubcommand::AcceptFiles(AcceptFilesCommand::Decline {
+                fingerprint: "ab:cd".into(),
+                batch: 9,
+            })
+        );
+    }
+
+    #[test]
+    fn accept_files_requires_fingerprint_and_batch() {
+        // missing the batch id must be a parse error, not a silent default
+        assert!(
+            CliArgs::try_parse_from(["lan-mouse-cli", "accept-files", "accept", "ab:cd"]).is_err()
+        );
     }
 }

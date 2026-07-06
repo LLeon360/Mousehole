@@ -1,0 +1,71 @@
+/*
+ * Gradient Luxe
+ *
+ * Dark base with a prominent purple gradient on the header bar,
+ * mimicking the glowing tunnel from the logo. Premium, modern feel.
+ * The window stays dark; the header bar and accent elements pop.
+ */
+
+/* ── Accent ── */
+@define-color accent_color #D4B8FF;
+@define-color accent_bg_color #9B6DFF;
+@define-color accent_fg_color #ffffff;
+
+/* ── Window ── */
+@define-color window_bg_color #1C1929;
+@define-color window_fg_color #E0D8EC;
+
+/* ── Views ── */
+@define-color view_bg_color #211E33;
+@define-color view_fg_color #E0D8EC;
+
+/* ── Header bar: uses gradient via background-image below ── */
+@define-color headerbar_bg_color #2D1F5E;
+@define-color headerbar_fg_color #F0E6FF;
+@define-color headerbar_border_color #F0E6FF;
+@define-color headerbar_backdrop_color #1C1929;
+@define-color headerbar_shade_color rgba(0, 0, 0, 0.5);
+@define-color headerbar_darker_shade_color rgba(0, 0, 0, 0.75);
+
+/* ── Cards ── */
+@define-color card_bg_color rgba(155, 109, 255, 0.08);
+@define-color card_fg_color #E0D8EC;
+@define-color card_shade_color rgba(0, 0, 0, 0.4);
+
+/* ── Dialogs / Popovers ── */
+@define-color dialog_bg_color #2A2540;
+@define-color dialog_fg_color #E0D8EC;
+@define-color popover_bg_color #2A2540;
+@define-color popover_fg_color #E0D8EC;
+@define-color popover_shade_color rgba(0, 0, 0, 0.3);
+
+/* ── Sidebar ── */
+@define-color sidebar_bg_color #211E33;
+@define-color sidebar_fg_color #E0D8EC;
+@define-color sidebar_backdrop_color #1C1929;
+@define-color sidebar_shade_color rgba(0, 0, 0, 0.3);
+
+/* ── Semantic ── */
+@define-color success_color #8de698;
+@define-color success_bg_color #26a269;
+@define-color warning_color #ffc057;
+@define-color warning_bg_color #cd9309;
+@define-color error_color #ff888c;
+@define-color error_bg_color #c01c28;
+
+/* ── Misc ── */
+@define-color shade_color rgba(0, 0, 0, 0.3);
+@define-color scrollbar_outline_color rgba(0, 0, 0, 0.7);
+
+/* Header bar gradient (the "luxe" signature) */
+headerbar {
+    background-image: linear-gradient(to right, #2D1F5E, #4B2D8E, #7B4DFF);
+}
+headerbar:backdrop {
+    background-image: linear-gradient(to right, #231A48, #3A2370, #6040CC);
+}
+
+/* Subtle glow on primary buttons */
+button.suggested-action {
+    box-shadow: 0 2px 8px rgba(123, 77, 255, 0.3);
+}

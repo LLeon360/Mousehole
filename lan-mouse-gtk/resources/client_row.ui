@@ -47,6 +47,7 @@
 						<property name="xalign">0.5</property>
 						<property name="valign">center</property>
 						<property name="placeholder-text">hostname</property>
+						<property name="tooltip-text" translatable="yes">The hostname shown in the other machine's General section. On macOS, append .local (e.g. my-mac.local).</property>
 						<property name="width-chars">-1</property>
 					</object>
 				</child>
@@ -59,6 +60,7 @@
 						<property name="xalign">0.5</property>
 						<property name="valign">center</property>
 						<property name="placeholder-text">4242</property>
+						<property name="tooltip-text" translatable="yes">Port the other machine listens on (default 4242). Must match its General section.</property>
 						<property name="width-chars">5</property>
 					</object>
 				</child>
@@ -68,6 +70,7 @@
 		<child>
 			<object class="AdwComboRow" id="position">
 				<property name="title" translatable="yes">position</property>
+				<property name="tooltip-text" translatable="yes">Which edge of your screen crosses to this machine. Move the mouse past this edge to switch control.</property>
 				<property name="model">
 					<object class="GtkStringList">
 						<items>

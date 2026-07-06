@@ -113,6 +113,24 @@ pub enum ShareEvent {
         fingerprint: String,
         pos: EdgePosition,
     },
+    /// snapshot of the offers currently held awaiting the user's accept/decline
+    /// decision (`accept_files = prompt`), in reply to [`ShareManager::list_file_offers`].
+    /// Lets a headless responder enumerate what is pending.
+    FileOffers(Vec<HeldOffer>),
+}
+
+/// A file offer held pending the user's accept/decline decision
+/// (`accept_files = prompt`).
+#[derive(Debug, Clone)]
+pub struct HeldOffer {
+    /// SHA-256 certificate fingerprint of the sending peer
+    pub fingerprint: String,
+    /// per-peer batch id identifying this offer
+    pub batch: u64,
+    /// the (sanitized) names of the files on offer
+    pub files: Vec<String>,
+    /// total declared size of the batch, in bytes
+    pub total_bytes: u64,
 }
 
 /// Frontend-facing description of one shelf entry (never the raw image bytes).
@@ -145,12 +163,18 @@ enum ShareCmd {
         batch: u64,
         accept: bool,
     },
+    /// snapshot the currently-held file offers back via [`ShareEvent::FileOffers`]
+    ListOffers,
     /// broadcast a lock request to every connected peer
     LockAll,
     /// read the file list off the OS clipboard and stream it (`None` =>
     /// broadcast, `Some(fingerprint)` => directed). The blocking clipboard read
     /// runs on a worker thread so it never stalls the event loop.
     SendClipboardFiles { to: Option<String> },
+    /// place already-received files back onto the OS clipboard for "paste as
+    /// files" (the received-files tray Copy action). The blocking clipboard
+    /// write runs on a worker thread.
+    CopyFilesToClipboard { paths: Vec<PathBuf> },
     /// switch automatic vs on-demand outbound clipboard sync
     SetClipboardSyncMode(ClipboardSyncMode),
     /// broadcast the current clipboard contents now (on-demand trigger)
@@ -325,6 +349,13 @@ impl ShareManager {
         });
     }
 
+    /// Request a snapshot of the offers currently held awaiting a decision
+    /// (`accept_files = prompt`); it is delivered as a [`ShareEvent::FileOffers`].
+    /// Used by headless responders to list what is pending.
+    pub fn list_file_offers(&self) {
+        let _ = self.cmd_tx.send(ShareCmd::ListOffers);
+    }
+
     /// Broadcast a [`DataMsg::LockAll`] to every connected peer, asking each to
     /// lock its own session. Locking the *local* machine is the caller's
     /// responsibility (see `Service`), so this only covers the remote peers.
@@ -339,6 +370,14 @@ impl ShareManager {
     /// potentially-blocking syscall off the service's event loop.
     pub fn send_clipboard_files(&self, to: Option<String>) {
         let _ = self.cmd_tx.send(ShareCmd::SendClipboardFiles { to });
+    }
+
+    /// Place already-received files back onto the OS clipboard for "paste as
+    /// files" in the native file manager (the received-files tray's Copy
+    /// action). Reuses the verified [`clipboard_files::set_files`] path; the
+    /// write runs on a blocking worker so the event loop is never stalled.
+    pub fn copy_files_to_clipboard(&self, paths: Vec<PathBuf>) {
+        let _ = self.cmd_tx.send(ShareCmd::CopyFilesToClipboard { paths });
     }
 
     /// Rebind the inbound TCP listener to `port`, keeping the data plane on the
@@ -518,6 +557,12 @@ async fn run(
                         let _ = clip_read_tx.send((to, crate::clipboard_files::get_files()));
                     });
                 }
+                Some(ShareCmd::CopyFilesToClipboard { paths }) => {
+                    // re-publish already-received files for "paste as files";
+                    // reuses the same best-effort, off-loop write as the
+                    // on-completion clipboard placement.
+                    place_received_files(&paths);
+                }
                 Some(ShareCmd::RespondToFileOffer { fingerprint, batch, accept }) => {
                     let key = (fingerprint, batch);
                     match held.remove(&key) {
@@ -547,6 +592,23 @@ async fn run(
                             key.1, key.0,
                         ),
                     }
+                }
+                Some(ShareCmd::ListOffers) => {
+                    let mut offers: Vec<HeldOffer> = held
+                        .iter()
+                        .map(|((fingerprint, batch), (b, _))| HeldOffer {
+                            fingerprint: fingerprint.clone(),
+                            batch: *batch,
+                            files: b.file_names(),
+                            total_bytes: b.total_bytes(),
+                        })
+                        .collect();
+                    // `held` is a HashMap (non-deterministic iteration); sort so
+                    // repeated `accept-files list` calls show a stable order.
+                    offers.sort_by(|a, b| {
+                        (&a.fingerprint, a.batch).cmp(&(&b.fingerprint, b.batch))
+                    });
+                    let _ = event_tx.send(ShareEvent::FileOffers(offers));
                 }
                 Some(ShareCmd::LockAll) => {
                     if peers.is_empty() {

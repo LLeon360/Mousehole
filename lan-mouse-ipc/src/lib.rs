@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 mod connect;
 mod connect_async;
+pub mod firewall;
 mod listen;
+pub mod sas;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect};
 pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
@@ -286,6 +288,29 @@ pub enum FrontendEvent {
         active_client: Option<ClientHandle>,
         release_bind: Option<String>,
     },
+    /// snapshot of the file offers currently held awaiting a decision
+    /// (`accept_files = prompt`), in reply to [`FrontendRequest::ListFileOffers`].
+    /// Unlike [`FrontendEvent::IncomingFilesPending`] (which asks a frontend to
+    /// *prompt*), this is a passive listing a headless responder can enumerate;
+    /// prompting frontends (GTK) ignore it, so listing never spawns a duplicate
+    /// prompt.
+    FileOffers(Vec<FileOffer>),
+}
+
+/// One file offer held pending the user's accept/decline decision
+/// (`accept_files = prompt`). Identifies the offer by the sending peer's
+/// `fingerprint` and the `batch` id so a responder can answer it via
+/// [`FrontendRequest::RespondToFileOffer`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOffer {
+    /// SHA-256 certificate fingerprint of the sending peer
+    pub fingerprint: String,
+    /// per-peer batch id identifying this offer
+    pub batch: u64,
+    /// the (sanitized) names of the files on offer
+    pub files: Vec<String>,
+    /// total declared size of the batch, in bytes
+    pub total_bytes: u64,
 }
 
 /// Why an active (controlled) device was lost, triggering an automatic
@@ -406,6 +431,27 @@ pub enum FrontendRequest {
         addrs: Vec<IpAddr>,
         port: u16,
     },
+    /// request a snapshot of the file offers currently held awaiting a decision
+    /// (`accept_files = prompt`); the daemon replies with
+    /// [`FrontendEvent::FileOffers`]. Lets a headless responder (the CLI) list
+    /// pending offers so it can answer them.
+    ListFileOffers,
+    /// Begin SAS pairing with a discovered peer: fire a one-shot dial at
+    /// the peer's advertised address(es) so its input-plane listener surfaces
+    /// *our* real certificate fingerprint via a `ConnectionAttempt`, letting it
+    /// display the matching pairing code. This authorizes nothing on its own —
+    /// the frontend shows the SAS code and only sends `AddDiscovered` once the
+    /// user has confirmed the code matches (fail-closed).
+    InitiatePairing {
+        fingerprint: String,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    },
+    /// place already-received files back onto the OS clipboard so they can be
+    /// pasted as files in the native file manager (the per-row Copy action of
+    /// the received-files tray). Reuses the same clipboard path as the
+    /// on-completion "paste as files" write.
+    CopyFilesToClipboard(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -534,6 +580,32 @@ mod tests {
         );
     }
 
+    /// The headless accept-files responder lists held offers via
+    /// `ListFileOffers` → `FileOffers`. Pin both wire shapes (and the nested
+    /// `FileOffer`) so a rename or arity change that would break a skewed
+    /// CLI/daemon fails loudly here.
+    #[test]
+    fn list_file_offers_json_shape_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&FrontendRequest::ListFileOffers).unwrap(),
+            r#""ListFileOffers""#
+        );
+        assert_eq!(
+            serde_json::to_string(&FrontendEvent::FileOffers(vec![FileOffer {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+                files: vec!["a.txt".into()],
+                total_bytes: 42,
+            }]))
+            .unwrap(),
+            r#"{"FileOffers":[{"fingerprint":"ab:cd","batch":7,"files":["a.txt"],"total_bytes":42}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<FrontendRequest>(r#""ListFileOffers""#).unwrap(),
+            FrontendRequest::ListFileOffers
+        );
+    }
+
     /// Same rationale as the shelf test: pin the on-the-wire JSON of the
     /// copy-files-to-send requests so an accidental rename/arity change of these
     /// IPC variants fails loudly rather than silently breaking a skewed CLI/daemon.
@@ -547,6 +619,10 @@ mod tests {
             (
                 FrontendRequest::SendClipboardFilesTo(7),
                 r#"{"SendClipboardFilesTo":7}"#,
+            ),
+            (
+                FrontendRequest::CopyFilesToClipboard(vec![PathBuf::from("/tmp/a.txt")]),
+                r#"{"CopyFilesToClipboard":["/tmp/a.txt"]}"#,
             ),
         ];
         for (req, json) in cases {

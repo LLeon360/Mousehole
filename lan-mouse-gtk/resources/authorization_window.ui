@@ -30,7 +30,7 @@
             <property name="margin-bottom">30</property>
             <child>
               <object class="GtkLabel">
-                <property name="label">An unauthorized Device is trying to connect. Do you want to authorize this Device?</property>
+                <property name="label">An unauthorized device is trying to connect. Verify the fingerprint below matches what the other machine shows in its General section, then click Authorize to allow it.</property>
                 <property name="width-request">100</property>
                 <property name="wrap">word-wrap</property>
               </object>

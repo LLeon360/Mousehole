@@ -11,8 +11,8 @@ use crate::{
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, ShelfItem, Status,
+    AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FileOffer, FrontendEvent, FrontendRequest,
+    IpcError, IpcListenerCreationError, Position, ShelfItem, Status,
 };
 use lan_mouse_share::{ClipboardSyncMode, EdgePosition, ShareEvent, ShareManager};
 use log;
@@ -74,6 +74,9 @@ pub struct Service {
     port: u16,
     /// the public key fingerprint for (D)TLS
     public_key_fingerprint: String,
+    /// our (D)TLS certificate, retained so we can fire one-shot pairing probes
+    /// at a discovered peer without going through an active client
+    cert: webrtc_dtls::crypto::Certificate,
     /// notify for pending frontend events
     frontend_event_pending: Notify,
     /// frontend events queued for sending
@@ -203,6 +206,7 @@ impl Service {
             discovery,
             authorized_keys,
             public_key_fingerprint,
+            cert,
             client_manager,
             frontend_event_pending: Default::default(),
             port,
@@ -338,12 +342,16 @@ impl Service {
                 batch,
                 accept,
             } => self.share.respond_to_file_offer(fingerprint, batch, accept),
+            FrontendRequest::ListFileOffers => self.share.list_file_offers(),
             FrontendRequest::LockAll => {
                 log::info!("lock-all requested: locking peers and this machine");
                 self.share.lock_all();
                 // fork+exec off the single-threaded event loop so it never
                 // stalls input/clipboard handling
                 tokio::task::spawn_blocking(crate::lock::lock_session);
+            }
+            FrontendRequest::CopyFilesToClipboard(paths) => {
+                self.share.copy_files_to_clipboard(paths)
             }
             FrontendRequest::SendClipboardFiles => self.send_clipboard_files(None),
             FrontendRequest::SendClipboardFilesTo(handle) => {
@@ -373,7 +381,20 @@ impl Service {
                 self.add_discovered(name, fingerprint, addrs, port);
                 self.save_config();
             }
+            FrontendRequest::InitiatePairing {
+                fingerprint,
+                addrs,
+                port,
+            } => self.initiate_pairing(fingerprint, addrs, port),
         }
+    }
+
+    /// Fire a one-shot dial at a discovered peer so it observes our fingerprint
+    /// and can display the matching SAS pairing code. Authorizes nothing:
+    /// the peer's fingerprint is only added once the user confirms the code.
+    fn initiate_pairing(&self, fingerprint: String, addrs: Vec<IpAddr>, port: u16) {
+        log::info!("initiating SAS pairing probe to {fingerprint} ({addrs:?}:{port})");
+        crate::connect::spawn_pairing_probe(self.cert.clone(), addrs, port);
     }
 
     /// Trigger a "copy files to send": the data-plane task reads the OS
@@ -575,6 +596,18 @@ impl Service {
             }
             ShareEvent::ReciprocalPositionReceived { fingerprint, pos } => {
                 self.apply_reciprocal_position(&fingerprint, from_edge_pos(pos));
+            }
+            ShareEvent::FileOffers(offers) => {
+                let offers = offers
+                    .into_iter()
+                    .map(|o| FileOffer {
+                        fingerprint: o.fingerprint,
+                        batch: o.batch,
+                        files: o.files,
+                        total_bytes: o.total_bytes,
+                    })
+                    .collect();
+                self.notify_frontend(FrontendEvent::FileOffers(offers));
             }
         }
     }

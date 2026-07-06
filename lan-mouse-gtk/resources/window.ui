@@ -6,21 +6,40 @@
     <section>
       <submenu>
         <attribute name="label" translatable="yes">_Theme</attribute>
-        <item>
-          <attribute name="label" translatable="yes">Follow _System</attribute>
-          <attribute name="action">app.theme</attribute>
-          <attribute name="target">system</attribute>
-        </item>
-        <item>
-          <attribute name="label" translatable="yes">_Light</attribute>
-          <attribute name="action">app.theme</attribute>
-          <attribute name="target">light</attribute>
-        </item>
-        <item>
-          <attribute name="label" translatable="yes">_Dark</attribute>
-          <attribute name="action">app.theme</attribute>
-          <attribute name="target">dark</attribute>
-        </item>
+        <section>
+          <item>
+            <attribute name="label" translatable="yes">Follow _System</attribute>
+            <attribute name="action">app.theme</attribute>
+            <attribute name="target">system</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">_Light</attribute>
+            <attribute name="action">app.theme</attribute>
+            <attribute name="target">light</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">_Dark</attribute>
+            <attribute name="action">app.theme</attribute>
+            <attribute name="target">dark</attribute>
+          </item>
+        </section>
+        <section>
+          <item>
+            <attribute name="label" translatable="yes">_Neon Tunnel</attribute>
+            <attribute name="action">app.theme</attribute>
+            <attribute name="target">neon-tunnel</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">D_uotone Bold</attribute>
+            <attribute name="action">app.theme</attribute>
+            <attribute name="target">duotone-bold</attribute>
+          </item>
+          <item>
+            <attribute name="label" translatable="yes">_Gradient Luxe</attribute>
+            <attribute name="action">app.theme</attribute>
+            <attribute name="target">gradient-luxe</attribute>
+          </item>
+        </section>
       </submenu>
     </section>
     <section>
@@ -137,6 +156,7 @@
                       <object class="AdwPreferencesGroup">
                         <property name="title" translatable="yes">General</property>
                         <property name="description" translatable="yes">This machine's identity. Other machines pair with you using the hostname and certificate fingerprint below.</property>
+
                         <!--
                         <child>
                           <object class="AdwActionRow">
@@ -219,6 +239,7 @@
                         <child>
                           <object class="AdwActionRow" id="fingerprint_row">
                             <property name="title">certificate fingerprint</property>
+                            <property name="tooltip-text" translatable="yes">Your unique identity (SHA-256 fingerprint). Copy it and paste it into the Authorize dialog on the other machine to allow it to connect to you.</property>
                             <property name="icon-name">auth-fingerprint-symbolic</property>
                             <child>
                               <object class="GtkButton" id="copy-fingerprint-button">
@@ -226,6 +247,21 @@
                                 <property name="tooltip-text" translatable="yes">Copy this machine's fingerprint, then Authorize it on the machine you want to connect with.</property>
                                 <property name="valign">center</property>
                                 <signal name="clicked" handler="handle_copy_fingerprint" swapped="true"/>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="connectivity_row">
+                            <property name="title" translatable="yes">First-run networking</property>
+                            <property name="subtitle" translatable="yes">If another machine can't reach you, this is usually the host firewall</property>
+                            <property name="icon-name">network-wireless-symbolic</property>
+                            <child>
+                              <object class="GtkButton" id="connectivity_setup_button">
+                                <property name="label" translatable="yes">Run setup / Fix connectivity…</property>
+                                <property name="tooltip-text" translatable="yes">Show, in plain language, the firewall / hostname setup needed for other machines to reach this one — including the exact commands so you can review them before running.</property>
+                                <property name="valign">center</property>
+                                <signal name="clicked" handler="handle_connectivity_setup" swapped="true"/>
                               </object>
                             </child>
                           </object>
@@ -303,6 +339,40 @@
                     </child>
                     <child>
                       <object class="AdwPreferencesGroup">
+                        <property name="title" translatable="yes">Received Files</property>
+                        <property name="description" translatable="yes">files sent to this machine (staged in ~/Downloads/Mousehole)</property>
+                        <property name="header-suffix">
+                          <object class="GtkBox">
+                            <property name="spacing">6</property>
+                            <child>
+                              <object class="GtkButton">
+                                <signal name="clicked" handler="handle_received_clear" swapped="true"/>
+                                <property name="tooltip-text" translatable="yes">Clear this list (files stay on disk)</property>
+                                <property name="child">
+                                  <object class="AdwButtonContent">
+                                    <property name="icon-name">user-trash-symbolic</property>
+                                    <property name="label" translatable="yes">Clear</property>
+                                  </object>
+                                </property>
+                                <style>
+                                  <class name="flat"/>
+                                </style>
+                              </object>
+                            </child>
+                          </object>
+                        </property>
+                        <child>
+                          <object class="GtkListBox" id="received_list">
+                            <property name="selection-mode">none</property>
+                            <style>
+                              <class name="boxed-list" />
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup">
                         <property name="title" translatable="yes">Connections</property>
                         <property name="description" translatable="yes">Machines you connect out to. Add one by hostname + port; its position sets which screen edge crosses to it.</property>
                         <property name="header-suffix">
@@ -364,8 +434,8 @@ Both machines must allow the port (default 4242) through the firewall.</property
                             <property name="selection-mode">none</property>
                             <child type="placeholder">
                               <object class="AdwActionRow" id="client_placeholder">
-                                <property name="title">No connections!</property>
-                                <property name="subtitle">add a new client via the + button</property>
+                                <property name="title">No connections yet</property>
+                                <property name="subtitle">Click the (?) above for pairing steps.</property>
                               </object>
                             </child>
                             <style>
@@ -382,7 +452,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                         <property name="header-suffix">
                           <object class="GtkButton">
                             <signal name="clicked" handler="handle_add_cert_fingerprint" swapped="true"/>
-                            <property name="tooltip-text" translatable="yes">Authorize a machine by pasting its certificate fingerprint</property>
+                            <property name="tooltip-text" translatable="yes">Authorize a machine by pasting its certificate fingerprint (found in its General section)</property>
                             <property name="child">
                               <object class="AdwButtonContent">
                                 <property name="icon-name">auth-fingerprint-symbolic</property>
@@ -399,8 +469,8 @@ Both machines must allow the port (default 4242) through the firewall.</property
                             <property name="selection-mode">none</property>
                             <child type="placeholder">
                               <object class="AdwActionRow" id="authorized_placeholder">
-                                <property name="title">no devices registered!</property>
-                                <property name="subtitle">authorize a new device via the "Authorize" button</property>
+                                <property name="title">No authorized devices</property>
+                                <property name="subtitle">Paste a remote machine's fingerprint using Authorize above. See the Connections (?) for full pairing steps.</property>
                               </object>
                             </child>
                             <style>

@@ -3,6 +3,8 @@
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char, c_double, c_uint, c_void},
+    path::PathBuf,
+    ptr,
     sync::OnceLock,
 };
 
@@ -16,12 +18,35 @@ type Class = *mut c_void;
 type Sel = *mut c_void;
 type Bool = i8;
 
+/// `NSRect` / `CGRect` (origin + size, four `CGFloat`s). Declared `#[repr(C)]`
+/// and passed *by value* so the compiler applies the correct per-architecture C
+/// ABI: on x86_64 a 32-byte struct is classified MEMORY and passed on the stack,
+/// whereas on ARM64 it is a homogeneous float aggregate passed in `d0`-`d3`.
+/// Decomposing it into four `c_double` arguments only happens to match ARM64 and
+/// would corrupt the call on Intel Macs, so we never do that.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NsRect {
+    x: c_double,
+    y: c_double,
+    width: c_double,
+    height: c_double,
+}
+
 struct StatusItem {
     app: glib::WeakRef<adw::Application>,
     window: glib::WeakRef<Window>,
     _hold: gio::ApplicationHoldGuard,
     _delegate: Id,
     _status_item: Id,
+    /// The Open/Quit menu, kept so a right/control-click can pop it up now that
+    /// the button's primary (left) click is bound to the drop-zone popover
+    /// instead of `setMenu:`.
+    menu: Id,
+    /// The `NSStatusBarButton`, used to anchor the popover and the pop-up menu.
+    button: Id,
+    /// The tray-anchored file drop zone popover, toggled on left-click.
+    popover: Id,
 }
 
 thread_local! {
@@ -72,11 +97,27 @@ pub fn setup(app: &adw::Application, window: &Window) {
             assert!(!button.is_null(), "NSStatusItem.button was null");
             set_button_image(button);
             msg_send_void_id(button, sel(c"setToolTip:"), nsstring(c"Mousehole"));
-            msg_send_void_id(status_item, sel(c"setMenu:"), menu);
 
             for item in menu_items(menu) {
                 msg_send_void_id(item, sel(c"setTarget:"), delegate);
             }
+
+            // Bind the button's action to the delegate rather than using
+            // `setMenu:`. A left-click toggles the drop-zone popover; a
+            // right/control-click pops the Open/Quit menu (see
+            // `status_item_clicked`). `sendActionOn:` makes both mouse buttons
+            // fire the action so we can route them ourselves.
+            msg_send_void_id(button, sel(c"setTarget:"), delegate);
+            msg_send_void_sel(button, sel(c"setAction:"), sel(c"statusItemClicked:"));
+            const EVENT_MASK_LEFT_MOUSE_DOWN: usize = 1 << 1;
+            const EVENT_MASK_RIGHT_MOUSE_DOWN: usize = 1 << 3;
+            msg_send_void_usize(
+                button,
+                sel(c"sendActionOn:"),
+                EVENT_MASK_LEFT_MOUSE_DOWN | EVENT_MASK_RIGHT_MOUSE_DOWN,
+            );
+
+            let popover = build_drop_popover();
 
             install_reopen_handler(delegate);
 
@@ -88,6 +129,9 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 _hold: hold,
                 _delegate: delegate,
                 _status_item: status_item,
+                menu,
+                button,
+                popover,
             }));
         }
     });
@@ -202,6 +246,12 @@ fn delegate_class() -> Class {
             quit_lan_mouse as *const c_void,
             c"v@:@".as_ptr(),
         );
+        class_addMethod(
+            class,
+            sel(c"statusItemClicked:"),
+            status_item_clicked as *const c_void,
+            c"v@:@".as_ptr(),
+        );
         // kAEReopenApplication handler — fires when the user re-launches
         // the .app while it's already running (Finder, `open`, Dock).
         class_addMethod(
@@ -238,6 +288,308 @@ fn present_window() {
             let ns_app = msg_send_id(class(c"NSApplication"), sel(c"sharedApplication"));
             msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Tray-anchored file drop zone
+//
+// A left-click on the status-item button toggles an `NSPopover` whose content
+// view is a custom `NSView` dragging destination; dropping file(s) on it hands
+// their paths to the existing directed-send path (`Window::send_files_from_tray`
+// -> `FrontendRequest::SendFilesTo`), so no new transfer/networking is added.
+//
+// ---------------------------------------------------------------------------
+
+/// `NSDragOperationCopy` — the operation we advertise/accept for file drops.
+const NS_DRAG_OPERATION_COPY: usize = 1;
+/// `NSPopoverBehaviorTransient` — the popover closes when the user interacts
+/// outside of it, so we don't have to track focus loss ourselves.
+const NS_POPOVER_BEHAVIOR_TRANSIENT: isize = 1;
+/// `NSRectEdgeMinY` — anchor the popover below the menu-bar button.
+const NS_RECT_EDGE_MIN_Y: usize = 1;
+/// `NSTextAlignmentCenter`.
+const NS_TEXT_ALIGNMENT_CENTER: isize = 2;
+/// `NSEventTypeRightMouseDown`.
+const NS_EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
+/// `NSEventModifierFlagControl` (control-click == secondary click).
+const NS_EVENT_MODIFIER_FLAG_CONTROL: usize = 1 << 18;
+
+const DROP_ZONE_WIDTH: c_double = 260.0;
+const DROP_ZONE_HEIGHT: c_double = 140.0;
+
+/// The delegate action bound to the status-item button. Routes a secondary
+/// (right/control) click to the Open/Quit menu and a primary click to the
+/// drop-zone popover.
+extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
+    // Copy the raw handles out and drop the `STATUS_ITEM` borrow *before*
+    // calling into AppKit: `popUpMenuPositioningItem:` tracks the menu modally
+    // and fires the selected item's action (e.g. `showLanMouse:` ->
+    // `present_window`) synchronously, which re-borrows `STATUS_ITEM` — holding
+    // the borrow across that call would panic with a double borrow.
+    let Some((menu, button, popover)) = STATUS_ITEM.with(|item| {
+        item.borrow()
+            .as_ref()
+            .map(|i| (i.menu, i.button, i.popover))
+    }) else {
+        return;
+    };
+    unsafe {
+        let ns_app = msg_send_id(class(c"NSApplication"), sel(c"sharedApplication"));
+        let event = msg_send_id(ns_app, sel(c"currentEvent"));
+        let secondary = if event.is_null() {
+            false
+        } else {
+            let ty = msg_send_usize(event, sel(c"type"));
+            let mods = msg_send_usize(event, sel(c"modifierFlags"));
+            ty == NS_EVENT_TYPE_RIGHT_MOUSE_DOWN || (mods & NS_EVENT_MODIFIER_FLAG_CONTROL) != 0
+        };
+
+        if secondary {
+            // Pop the existing Open/Quit menu at the button. Using
+            // `popUpMenuPositioningItem:atLocation:inView:` avoids re-triggering
+            // the button action (which `performClick:` would).
+            msg_send_void_id_point_id(
+                menu,
+                sel(c"popUpMenuPositioningItem:atLocation:inView:"),
+                ptr::null_mut(),
+                0.0,
+                0.0,
+                button,
+            );
+        } else {
+            toggle_popover(ns_app, popover, button);
+        }
+    }
+}
+
+unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
+    if msg_send_bool(popover, sel(c"isShown")) != 0 {
+        msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
+        return;
+    }
+    // A menu-bar-only (accessory) app is not active by default; activate so the
+    // popover can become key and receive the drag session.
+    msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
+    // A zero positioning rect makes AppKit fall back to `button.bounds`, so the
+    // popover anchors to the whole status button (documented `NSZeroRect`
+    // behaviour) without us needing a struct-returning `bounds` message.
+    msg_send_show_popover(
+        popover,
+        sel(c"showRelativeToRect:ofView:preferredEdge:"),
+        NsRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        },
+        button,
+        NS_RECT_EDGE_MIN_Y,
+    );
+}
+
+/// Build the popover whose content view is the file drop zone. Retained so it
+/// survives the autorelease pool drain, like the status item itself.
+unsafe fn build_drop_popover() -> Id {
+    let drop_view = new_drop_view();
+
+    let controller = msg_send_id(
+        msg_send_id(class(c"NSViewController"), sel(c"alloc")),
+        sel(c"init"),
+    );
+    msg_send_void_id(controller, sel(c"setView:"), drop_view);
+
+    let popover = msg_send_id(
+        msg_send_id(class(c"NSPopover"), sel(c"alloc")),
+        sel(c"init"),
+    );
+    msg_send_void_id(popover, sel(c"setContentViewController:"), controller);
+    msg_send_void_isize(popover, sel(c"setBehavior:"), NS_POPOVER_BEHAVIOR_TRANSIENT);
+    msg_send_void_size(
+        popover,
+        sel(c"setContentSize:"),
+        DROP_ZONE_WIDTH,
+        DROP_ZONE_HEIGHT,
+    );
+    msg_send_id(popover, sel(c"retain"))
+}
+
+/// Create the custom `NSView` dragging destination and register it for file-URL
+/// drops, with a centered instructional label.
+unsafe fn new_drop_view() -> Id {
+    let view_class = drop_view_class();
+    let view = msg_send_id_rect(
+        msg_send_id(view_class, sel(c"alloc")),
+        sel(c"initWithFrame:"),
+        NsRect {
+            x: 0.0,
+            y: 0.0,
+            width: DROP_ZONE_WIDTH,
+            height: DROP_ZONE_HEIGHT,
+        },
+    );
+
+    // Accept file URLs. `NSPasteboardTypeFileURL` is the UTI string
+    // "public.file-url", so we can register it without linking the symbol.
+    let types = msg_send_id_id(
+        class(c"NSArray"),
+        sel(c"arrayWithObject:"),
+        nsstring(c"public.file-url"),
+    );
+    msg_send_void_id(view, sel(c"registerForDraggedTypes:"), types);
+
+    let label = make_drop_label(c"Drop a file here to send it to the connected machine");
+    msg_send_void_id(view, sel(c"addSubview:"), label);
+    view
+}
+
+unsafe fn make_drop_label(text: &CStr) -> Id {
+    let label = msg_send_id(
+        msg_send_id(class(c"NSTextField"), sel(c"alloc")),
+        sel(c"init"),
+    );
+    msg_send_void_id(label, sel(c"setStringValue:"), nsstring(text));
+    msg_send_void_bool(label, sel(c"setEditable:"), 0);
+    msg_send_void_bool(label, sel(c"setSelectable:"), 0);
+    msg_send_void_bool(label, sel(c"setBezeled:"), 0);
+    msg_send_void_bool(label, sel(c"setDrawsBackground:"), 0);
+    msg_send_void_isize(label, sel(c"setAlignment:"), NS_TEXT_ALIGNMENT_CENTER);
+    // A wrapping label centered in the popover content.
+    msg_send_void_rect(
+        label,
+        sel(c"setFrame:"),
+        NsRect {
+            x: 16.0,
+            y: 40.0,
+            width: DROP_ZONE_WIDTH - 32.0,
+            height: DROP_ZONE_HEIGHT - 80.0,
+        },
+    );
+    label
+}
+
+fn drop_view_class() -> Class {
+    static CLASS: OnceLock<usize> = OnceLock::new();
+
+    *CLASS.get_or_init(|| unsafe {
+        let superclass = class(c"NSView");
+        let class_name = CString::new("LanMouseDropView").unwrap();
+        let class = objc_allocateClassPair(superclass, class_name.as_ptr(), 0);
+        assert!(!class.is_null(), "failed to allocate drop view class");
+
+        // NSDraggingDestination informal-protocol methods. `Q` == NSUInteger
+        // (NSDragOperation), `c` == BOOL.
+        class_addMethod(
+            class,
+            sel(c"draggingEntered:"),
+            dragging_entered as *const c_void,
+            c"Q@:@".as_ptr(),
+        );
+        class_addMethod(
+            class,
+            sel(c"draggingUpdated:"),
+            dragging_entered as *const c_void,
+            c"Q@:@".as_ptr(),
+        );
+        class_addMethod(
+            class,
+            sel(c"prepareForDragOperation:"),
+            prepare_for_drag as *const c_void,
+            c"c@:@".as_ptr(),
+        );
+        class_addMethod(
+            class,
+            sel(c"performDragOperation:"),
+            perform_drag as *const c_void,
+            c"c@:@".as_ptr(),
+        );
+        objc_registerClassPair(class);
+        class as usize
+    }) as Class
+}
+
+extern "C" fn dragging_entered(_this: Id, _cmd: Sel, _sender: Id) -> usize {
+    NS_DRAG_OPERATION_COPY
+}
+
+extern "C" fn prepare_for_drag(_this: Id, _cmd: Sel, _sender: Id) -> Bool {
+    1
+}
+
+extern "C" fn perform_drag(_this: Id, _cmd: Sel, sender: Id) -> Bool {
+    let paths = unsafe { read_dropped_paths(sender) };
+    if paths.is_empty() {
+        return 0;
+    }
+    deliver_dropped_files(paths);
+    // Close the popover now that the drop has been handled.
+    STATUS_ITEM.with(|item| {
+        if let Some(popover) = item.borrow().as_ref().map(|i| i.popover) {
+            unsafe { msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut()) };
+        }
+    });
+    1
+}
+
+/// Read file paths from the drag pasteboard via `readObjectsForClasses:`
+/// (`[NSURL]`), keeping only file URLs.
+unsafe fn read_dropped_paths(sender: Id) -> Vec<String> {
+    let mut out = Vec::new();
+    if sender.is_null() {
+        return out;
+    }
+    let pasteboard = msg_send_id(sender, sel(c"draggingPasteboard"));
+    if pasteboard.is_null() {
+        return out;
+    }
+    let classes = msg_send_id_id(class(c"NSArray"), sel(c"arrayWithObject:"), class(c"NSURL"));
+    let urls = msg_send_id_id_id(
+        pasteboard,
+        sel(c"readObjectsForClasses:options:"),
+        classes,
+        ptr::null_mut(),
+    );
+    if urls.is_null() {
+        return out;
+    }
+    let count = msg_send_usize(urls, sel(c"count"));
+    for i in 0..count {
+        let url = msg_send_id_usize(urls, sel(c"objectAtIndex:"), i);
+        if url.is_null() || msg_send_bool(url, sel(c"isFileURL")) == 0 {
+            continue;
+        }
+        let path = msg_send_id(url, sel(c"path"));
+        if path.is_null() {
+            continue;
+        }
+        let cptr = msg_send_charptr(path, sel(c"UTF8String"));
+        if cptr.is_null() {
+            continue;
+        }
+        out.push(CStr::from_ptr(cptr).to_string_lossy().into_owned());
+    }
+    out
+}
+
+fn deliver_dropped_files(paths: Vec<String>) {
+    STATUS_ITEM.with(|item| {
+        let Some(window) = item
+            .borrow()
+            .as_ref()
+            .and_then(|item| item.window.upgrade())
+        else {
+            log::warn!(
+                "tray drop with no live window; dropping {} path(s)",
+                paths.len()
+            );
+            return;
+        };
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        log::debug!(
+            "tray drop: sending {} file(s) to connected peers",
+            paths.len()
+        );
+        window.send_files_from_tray(paths);
     });
 }
 
@@ -342,5 +694,30 @@ extern "C" {
         b: Sel,
         c: c_uint,
         d: c_uint,
+    );
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_sel(receiver: Id, selector: Sel, value: Sel);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_usize(receiver: Id, selector: Sel, value: usize);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_isize(receiver: Id, selector: Sel, value: isize);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_bool(receiver: Id, selector: Sel) -> Bool;
+    #[link_name = "objc_msgSend"]
+    fn msg_send_charptr(receiver: Id, selector: Sel) -> *const c_char;
+    #[link_name = "objc_msgSend"]
+    fn msg_send_id_rect(receiver: Id, selector: Sel, frame: NsRect) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_rect(receiver: Id, selector: Sel, frame: NsRect);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_show_popover(receiver: Id, selector: Sel, rect: NsRect, view: Id, edge: usize);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_id_point_id(
+        receiver: Id,
+        selector: Sel,
+        item: Id,
+        x: c_double,
+        y: c_double,
+        view: Id,
     );
 }

@@ -71,6 +71,26 @@ async fn connect(
     }
 }
 
+/// Fire a one-shot input-plane dial at each of `addrs:port` to trigger the
+/// remote listener's `ConnectionAttempt`, surfacing *our* certificate
+/// fingerprint to the peer during SAS pairing. We are not yet authorized
+/// on the peer, so each dial is expected to fail at the peer's certificate
+/// check — that is fine: the peer captured our fingerprint from the handshake
+/// and can now display the matching pairing code. Runs detached; results are
+/// logged and discarded, and nothing is authorized as a side effect.
+pub(crate) fn spawn_pairing_probe(cert: Certificate, addrs: Vec<std::net::IpAddr>, port: u16) {
+    for ip in addrs {
+        let addr = SocketAddr::new(ip, port);
+        let cert = cert.clone();
+        spawn_local(async move {
+            match connect(addr, cert).await {
+                Ok(_) => log::info!("pairing probe to {addr} connected (peer already trusts us)"),
+                Err((a, e)) => log::debug!("pairing probe to {a} finished ({e})"),
+            }
+        });
+    }
+}
+
 async fn connect_any(
     addrs: &[SocketAddr],
     cert: Certificate,
@@ -180,6 +200,11 @@ impl LanMouseConnection {
                             &self.alive_tx,
                         )
                         .await;
+                        // The write failed and the connection was just torn
+                        // down; report it so the caller can release the grab
+                        // on this frame instead of falsely treating the event
+                        // as delivered.
+                        return Err(LanMouseConnectionError::NotConnected);
                     }
                 }
                 log::trace!("{event} >->->->->- {addr}");

@@ -7,6 +7,9 @@
     <file compressed="true" preprocess="xml-stripblanks">client_row.ui</file>
     <file compressed="true" preprocess="xml-stripblanks">key_row.ui</file>
     <file compressed="true">style.css</file>
+    <file compressed="true">themes/neon-tunnel.css</file>
+    <file compressed="true">themes/duotone-bold.css</file>
+    <file compressed="true">themes/gradient-luxe.css</file>
   </gresource>
   <gresource prefix="/dev/leonliu/Mousehole/icons">
     <file compressed="true" preprocess="xml-stripblanks">dev.leonliu.Mousehole.svg</file>

@@ -1,6 +1,7 @@
 mod authorization_window;
 mod client_object;
 mod client_row;
+mod file_actions;
 mod fingerprint_window;
 mod key_object;
 mod key_row;
@@ -8,7 +9,10 @@ mod key_row;
 mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
+mod pairing;
 mod theme;
+#[cfg(target_os = "linux")]
+mod tray;
 mod window;
 
 use std::{env, process, str, sync::OnceLock};
@@ -195,7 +199,11 @@ fn setup_actions(app: &adw::Application) {
         Some(glib::VariantTy::STRING),
         &initial.as_str().to_variant(),
     );
-    theme_action.connect_activate(|action, param| {
+    // A stateful action whose parameter type equals its state type is a
+    // "radio" action: GLib's `g_action_activate` routes menu clicks straight
+    // to `change-state` and never emits `activate`, so the handler must live
+    // on `connect_change_state` — with `connect_activate` the menu is inert.
+    theme_action.connect_change_state(|action, param| {
         let Some(token) = param.and_then(glib::Variant::str) else {
             return;
         };
@@ -245,6 +253,8 @@ fn build_ui(app: &Application) {
     });
 
     let window = Window::new(app, frontend_tx);
+    #[cfg(target_os = "linux")]
+    tray::setup(app, &window);
     #[cfg(target_os = "macos")]
     {
         window.connect_close_request(|window| {
@@ -325,6 +335,7 @@ fn build_ui(app: &Application) {
                     }
                     FrontendEvent::IncomingFiles(paths) => {
                         window.show_toast(format!("received {} file(s)", paths.len()).as_str());
+                        window.add_received_files(paths);
                     }
                     FrontendEvent::IncomingFilesPending {
                         fingerprint,
@@ -378,6 +389,10 @@ fn build_ui(app: &Application) {
                         active_client,
                         release_bind,
                     } => window.set_control_status(active_client, release_bind),
+                    // Passive listing for the headless CLI responder; the
+                    // GTK frontend prompts from `IncomingFilesPending` instead,
+                    // so it ignores this snapshot to avoid duplicate prompts.
+                    FrontendEvent::FileOffers(_) => {}
                 }
             }
         }
