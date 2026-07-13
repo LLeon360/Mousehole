@@ -2,6 +2,7 @@ mod imp;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -12,13 +13,13 @@ use gtk::{
 };
 
 use lan_mouse_ipc::{
-    ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position, ShelfItem, firewall, sas::sas_code,
+    ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FileOfferExpiredReason, FrontendRequest,
+    FrontendRequestWriter, Position, ShelfItem, firewall, sas::sas_code,
 };
 
 use crate::{
     authorization_window::AuthorizationWindow, fingerprint_window::FingerprintWindow,
-    key_object::KeyObject, key_row::KeyRow, pairing,
+    key_object::KeyObject, key_row::KeyRow, layout::LayoutClient, layout_grid::LayoutGrid, pairing,
 };
 
 use super::{client_object::ClientObject, client_row::ClientRow};
@@ -65,6 +66,19 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
+/// The transient toast shown when a held file offer's accept prompt is
+/// dismissed because the offer is gone. Kept a free function (no `self`)
+/// so the wording is unit-testable without a display. `peer` is already a
+/// display-friendly label (a short fingerprint).
+fn file_offer_expired_message(peer: &str, reason: FileOfferExpiredReason) -> String {
+    match reason {
+        FileOfferExpiredReason::TimedOut => format!("File offer from {peer} expired"),
+        FileOfferExpiredReason::PeerDisconnected => {
+            format!("File offer from {peer} was cancelled")
+        }
+    }
+}
+
 /// This machine's own resolvable name to hand to the peer. On macOS mDNS needs
 /// the `.local` suffix, so append it when the OS hostname has none; a raw IP is
 /// always the fallback. Returns `None` if the hostname can't be determined.
@@ -83,6 +97,51 @@ fn to_local_name(host: &str) -> Option<String> {
         Some(host.to_string())
     } else {
         Some(format!("{host}.local"))
+    }
+}
+
+/// The current executable path as a string — what the firewall rules are
+/// scoped to. Falls back to the bare program name if it can't be resolved.
+fn current_exe_string() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .unwrap_or_else(|| "mousehole".to_string())
+}
+
+/// Run the read-only inbound-firewall detection probes asynchronously and
+/// classify their output into a [`firewall::FirewallStatus`]. Parsing lives in
+/// the (unit-tested) `firewall` module; this only spawns the processes and
+/// wires their stdout through. A probe that can't be spawned yields
+/// [`firewall::FirewallStatus::Unknown`] so the UI stays quiet rather than
+/// showing a possibly-wrong warning.
+async fn run_inbound_detection(probes: firewall::InboundProbes) -> firewall::FirewallStatus {
+    let (Some(allow_out), Some(block_out)) = (
+        probe_stdout(&probes.allow_rule).await,
+        probe_stdout(&probes.block_rule).await,
+    ) else {
+        return firewall::FirewallStatus::Unknown;
+    };
+    firewall::classify_inbound_status(
+        firewall::parse_windows_allow_rule(&allow_out),
+        firewall::parse_windows_block_rule(&block_out),
+    )
+}
+
+/// Spawn a read-only probe argv and capture its stdout without blocking the UI
+/// thread. The exit status is ignored (netsh's `show` exits non-zero on "No
+/// rules match", a valid *absent* answer, not a failure); `None` only when the
+/// process can't be spawned at all.
+async fn probe_stdout(argv: &[String]) -> Option<String> {
+    let args: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsStr::new).collect();
+    let subprocess = gio::Subprocess::newv(
+        &args,
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+    )
+    .ok()?;
+    match subprocess.communicate_utf8_future(None).await {
+        Ok((stdout, _stderr)) => Some(stdout.map(|s| s.to_string()).unwrap_or_default()),
+        Err(_) => None,
     }
 }
 
@@ -295,6 +354,8 @@ impl Window {
         let model = gio::ListStore::new::<ClientObject>();
         self.imp().clients.replace(Some(model));
 
+        self.setup_layout_grid();
+
         let selection_model = NoSelection::new(Some(self.clients()));
         self.imp().client_list.bind_model(
             Some(&selection_model),
@@ -392,28 +453,6 @@ impl Window {
                         ),
                     );
                     row.connect_closure(
-                        "request-position-change",
-                        false,
-                        closure_local!(
-                            #[strong]
-                            window,
-                            move |row: ClientRow, pos_idx: u32| {
-                                if let Some(client) = window.client_by_idx(row.index() as u32) {
-                                    let position = match pos_idx {
-                                        0 => Position::Left,
-                                        1 => Position::Right,
-                                        2 => Position::Top,
-                                        _ => Position::Bottom,
-                                    };
-                                    window.request(FrontendRequest::UpdatePosition(
-                                        client.handle(),
-                                        position,
-                                    ));
-                                }
-                            }
-                        ),
-                    );
-                    row.connect_closure(
                         "request-send-files",
                         false,
                         closure_local!(
@@ -467,8 +506,83 @@ impl Window {
         );
     }
 
+    /// Build the visual arrangement grid and route its placement signal
+    /// to the same `UpdatePosition` request the old dropdown fired, so the
+    /// daemon-side crossing and reciprocal-position logic is unchanged.
+    fn setup_layout_grid(&self) {
+        let grid = LayoutGrid::new();
+        grid.connect_closure(
+            "place-client",
+            false,
+            closure_local!(
+                #[strong(rename_to = window)]
+                self,
+                move |_grid: LayoutGrid, handle: ClientHandle, pos_idx: u32| {
+                    window.request(FrontendRequest::UpdatePosition(
+                        handle,
+                        crate::layout::position_from_index(pos_idx),
+                    ));
+                }
+            ),
+        );
+        self.imp().layout_group.add(&grid);
+        self.imp().layout_grid.replace(Some(grid));
+    }
+
+    /// Rebuild the arrangement grid from the authoritative client list. Cheap
+    /// and idempotent, so it is safe to call on every add/remove/position
+    /// change (including reciprocal updates arriving from a peer).
+    fn refresh_layout(&self) {
+        let Some(grid) = self.imp().layout_grid.borrow().clone() else {
+            return;
+        };
+        let clients: Vec<LayoutClient> = self
+            .clients()
+            .iter::<ClientObject>()
+            .filter_map(Result::ok)
+            .map(|client| {
+                let data = client.get_data();
+                let label = data
+                    .hostname
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| format!("client {}", data.handle));
+                let pos = Position::from_str(&data.position).unwrap_or_default();
+                LayoutClient {
+                    handle: data.handle,
+                    label,
+                    pos,
+                }
+            })
+            .collect();
+        grid.set_clients(&clients);
+    }
+
     fn setup_icon(&self) {
         self.set_icon_name(Some("dev.leonliu.Mousehole"));
+    }
+
+    /// Wire the navigation sidebar: selecting a row switches the content
+    /// [`adw::ViewStack`] to the page whose name matches the row's widget name
+    /// (`connections` / `clipboard` / `settings`). Selects the first row so the
+    /// window opens on the Connections pane.
+    fn setup_sidebar(&self) {
+        let imp = self.imp();
+        let stack = imp.main_stack.get();
+        imp.sidebar_list.connect_row_selected(clone!(
+            #[weak]
+            stack,
+            move |_list, row| {
+                if let Some(row) = row {
+                    let name = row.widget_name();
+                    if !name.is_empty() {
+                        stack.set_visible_child_name(&name);
+                    }
+                }
+            }
+        ));
+        if let Some(first) = imp.sidebar_list.row_at_index(0) {
+            imp.sidebar_list.select_row(Some(&first));
+        }
     }
 
     /// workaround for a bug in libadwaita that shows an ugly line beneath
@@ -515,6 +629,7 @@ impl Window {
         self.update_placeholder_visibility();
         self.update_connection_state(handle, state.data_connected);
         self.update_controllable_state(handle, state.alive);
+        self.refresh_layout();
     }
 
     pub(super) fn update_client_list(
@@ -556,6 +671,7 @@ impl Window {
         if self.clients().n_items() == 0 {
             self.update_placeholder_visibility();
         }
+        self.refresh_layout();
     }
 
     pub(super) fn update_client_config(&self, handle: ClientHandle, client: ClientConfig) {
@@ -566,6 +682,7 @@ impl Window {
         row.set_hostname(client.hostname);
         row.set_port(client.port);
         row.set_position(client.pos);
+        self.refresh_layout();
     }
 
     pub(super) fn update_client_state(&self, handle: ClientHandle, state: ClientState) {
@@ -993,10 +1110,7 @@ impl Window {
     /// points at `mousehole cli doctor --apply`.
     fn open_connectivity_setup(&self) {
         let port = self.imp().port.get();
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_string))
-            .unwrap_or_else(|| "mousehole".to_string());
+        let exe = current_exe_string();
 
         let win = adw::Window::builder()
             .title("First-run networking")
@@ -1081,13 +1195,21 @@ impl Window {
         expander.set_child(Some(&scroller));
         body.append(&expander);
 
+        let note_text = match os {
+            Some(_) => {
+                "Review these before running them. “Apply” runs the firewall \
+                 commands for you and will ask for an administrator password. \
+                 You can still run them manually (e.g. “mousehole cli doctor \
+                 --apply” from an administrator terminal) if you prefer."
+            }
+            None => {
+                "Review these before running them. Automatic apply isn't \
+                 available on this platform — run the commands manually to allow \
+                 Mousehole through the firewall."
+            }
+        };
         let note = gtk::Label::builder()
-            .label(
-                "Review these before running them. To apply the firewall rules \
-                 automatically, run “mousehole cli doctor --apply” from an \
-                 administrator terminal (executing them from this button is a \
-                 planned follow-up).",
-            )
+            .label(note_text)
             .xalign(0.0)
             .wrap(true)
             .build();
@@ -1132,11 +1254,162 @@ impl Window {
             move |_| win.close()
         ));
         button_box.append(&copy);
+        // Only offer one-click apply for the host OS (you can't apply Windows
+        // rules from Linux) and only when there's something to apply. The
+        // manual copy/show fallback above always remains.
+        if let Some(os) = os {
+            let apply_cmds = firewall::apply_commands(os, &exe, port);
+            if let Some(argv) = firewall::elevated_apply_command(os, &apply_cmds) {
+                let apply = gtk::Button::with_label("Apply (requires elevation)");
+                apply.connect_clicked(clone!(
+                    #[weak(rename_to = window)]
+                    self,
+                    #[strong]
+                    argv,
+                    move |button| window.apply_firewall_rules(button, argv.clone())
+                ));
+                button_box.append(&apply);
+            }
+        }
         button_box.append(&close);
         root.append(&button_box);
 
         win.set_content(Some(&root));
         win.present();
+    }
+
+    /// Run the elevated firewall-apply command built by the shared `firewall`
+    /// module. Elevation is the OS's own prompt (polkit/`pkexec` on Linux,
+    /// UAC on Windows, an admin `osascript` on macOS), so we never handle a
+    /// password ourselves. The spawn is async (`gio::Subprocess`) to keep the UI
+    /// responsive; the button is disabled while it runs and the resulting toast
+    /// reflects the *actual* command outcome — a non-zero exit (a cancelled
+    /// prompt or a failing command) reports failure rather than a false success,
+    /// and the manual copy/show fallback stays available either way.
+    fn apply_firewall_rules(&self, button: &gtk::Button, argv: Vec<String>) {
+        let args: Vec<&std::ffi::OsStr> = argv.iter().map(std::ffi::OsStr::new).collect();
+        let subprocess = match gio::Subprocess::newv(&args, gio::SubprocessFlags::NONE) {
+            Ok(subprocess) => subprocess,
+            Err(e) => {
+                // e.g. the elevation helper (pkexec) isn't installed.
+                self.show_toast(&format!("Could not start firewall setup: {e}"));
+                return;
+            }
+        };
+        // Restore whatever label the button had (this is shared by the dialog's
+        // "Apply (requires elevation)" and the banner's "Allow …" buttons).
+        let original_label = button.label().map(|l| l.to_string());
+        button.set_sensitive(false);
+        button.set_label("Applying…");
+        self.show_toast("Applying firewall rules — approve the elevation prompt");
+        subprocess.wait_check_async(
+            gio::Cancellable::NONE,
+            clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[weak]
+                button,
+                move |result| {
+                    button.set_sensitive(true);
+                    if let Some(label) = original_label {
+                        button.set_label(&label);
+                    }
+                    match result {
+                        Ok(()) => {
+                            window.show_toast("Firewall rules applied");
+                            // Never trust the exit code alone to flip the banner
+                            // to "configured" — re-probe and let the detected
+                            // status decide whether the warning stays (no-op off
+                            // Windows).
+                            window.detect_firewall_status();
+                        }
+                        // A cancelled prompt or a failing rule both land here
+                        // (non-zero exit). Keep the message and point at
+                        // the manual fallback rather than claiming success.
+                        Err(_) => window.show_toast(
+                            "Firewall setup did not complete (cancelled or \
+                             failed) — you can copy the commands and run them \
+                             manually",
+                        ),
+                    }
+                }
+            ),
+        );
+    }
+
+    /// One-click handler for the startup firewall banner: apply the elevated
+    /// allow rules for the host OS (the same commands as the connectivity
+    /// dialog's "Apply"), then re-probe (via [`Self::apply_firewall_rules`]) so
+    /// the banner only clears once the rule is actually in place.
+    fn apply_firewall_banner(&self) {
+        let Some(os) = firewall::host_os() else {
+            return;
+        };
+        let port = self.imp().port.get();
+        let exe = current_exe_string();
+        let apply_cmds = firewall::apply_commands(os, &exe, port);
+        let Some(argv) = firewall::elevated_apply_command(os, &apply_cmds) else {
+            return;
+        };
+        let button = self.imp().firewall_apply_button.get();
+        self.apply_firewall_rules(&button, argv);
+    }
+
+    /// Startup firewall detection.
+    ///
+    /// On Windows, other machines can't reach this one until an inbound allow
+    /// rule for Mousehole exists and isn't shadowed by a Block. This probes that
+    /// state read-only (no elevation) at startup, and after each apply, running
+    /// the same `firewall` commands the connectivity dialog shows — but
+    /// asynchronously via `gio::Subprocess`, so the UI thread never blocks — and
+    /// reveals a prominent one-click banner at the top of Connections when the
+    /// rule is Missing or Blocked. On platforms without runtime detection
+    /// (Linux/macOS today) this is a no-op and the banner stays hidden.
+    pub(super) fn detect_firewall_status(&self) {
+        let Some(os) = firewall::host_os() else {
+            return;
+        };
+        let exe = current_exe_string();
+        let Some(probes) = firewall::inbound_probes(os, &exe) else {
+            return;
+        };
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = window)]
+            self,
+            async move {
+                let status = run_inbound_detection(probes).await;
+                window.update_firewall_banner(status);
+            }
+        ));
+    }
+
+    /// Reveal or hide the startup firewall banner from a detected status.
+    /// Missing/Blocked show the prominent warning + one-click button (with a
+    /// status-specific message); Allowed and Unknown keep it hidden — an
+    /// inconclusive probe must never nag with a possibly-wrong warning.
+    fn update_firewall_banner(&self, status: firewall::FirewallStatus) {
+        log::debug!("inbound firewall status: {status}");
+        let imp = self.imp();
+        match status {
+            firewall::FirewallStatus::Missing => {
+                imp.firewall_status_row
+                    .set_title("Mousehole isn't allowed through the firewall");
+                imp.firewall_status_row
+                    .set_subtitle("Other machines can't reach this one until you allow it through");
+                imp.firewall_group.set_visible(true);
+            }
+            firewall::FirewallStatus::Blocked => {
+                imp.firewall_status_row
+                    .set_title("Mousehole is blocked by the firewall");
+                imp.firewall_status_row.set_subtitle(
+                    "A firewall rule is blocking incoming connections — allow it through to fix this",
+                );
+                imp.firewall_group.set_visible(true);
+            }
+            firewall::FirewallStatus::Allowed | firewall::FirewallStatus::Unknown => {
+                imp.firewall_group.set_visible(false);
+            }
+        }
     }
 
     fn request_fingerprint_add(&self, desc: String, fp: String) {
@@ -1255,6 +1528,8 @@ impl Window {
             self,
             #[strong]
             answered,
+            #[strong]
+            fingerprint,
             move |_| {
                 if !answered.replace(true) {
                     window.request(FrontendRequest::RespondToFileOffer {
@@ -1263,10 +1538,52 @@ impl Window {
                         accept: false,
                     });
                 }
+                // stop tracking this offer's toast — whether the user answered,
+                // closed it, or it was dismissed by `dismiss_file_offer`
+                window
+                    .imp()
+                    .pending_offer_toasts
+                    .borrow_mut()
+                    .remove(&(fingerprint.clone(), batch));
                 window.remove_action(&action_name);
             }
         ));
+        // track the toast so a later `FileOfferExpired` can dismiss it
+        self.imp()
+            .pending_offer_toasts
+            .borrow_mut()
+            .insert((fingerprint, batch), toast.clone());
         self.add_toast(toast);
+    }
+
+    /// Dismiss the pending accept prompt for a held file offer that the daemon
+    /// reports is gone (auto-declined at the TTL, or dropped because the sending
+    /// peer disconnected) and show a brief explanatory toast. If the user
+    /// already answered (or the prompt was never shown) there is nothing to
+    /// dismiss, so this is a no-op.
+    pub(super) fn dismiss_file_offer(
+        &self,
+        fingerprint: String,
+        batch: u64,
+        reason: FileOfferExpiredReason,
+    ) {
+        let toast = self
+            .imp()
+            .pending_offer_toasts
+            .borrow_mut()
+            .remove(&(fingerprint.clone(), batch));
+        let Some(toast) = toast else {
+            // already answered / never prompted — nothing to dismiss
+            return;
+        };
+        // Dismissing fires `connect_dismissed`, which sends a (now redundant)
+        // decline for the already-removed offer — the daemon treats that as a
+        // debug-log no-op. Its map `remove` is harmless (we removed it above).
+        toast.dismiss();
+        self.show_toast(&file_offer_expired_message(
+            &short_fingerprint(&fingerprint),
+            reason,
+        ));
     }
 
     /// Best-effort system/desktop notification (banner shown by the OS even when
@@ -1837,5 +2154,20 @@ mod tests {
         let text = connectivity_explanation(Some(firewall::TargetOs::Windows), 4242);
         assert!(text.contains("4242"));
         assert!(text.to_lowercase().contains("private"));
+    }
+
+    // the stale-prompt dismissal names the peer and phrases the two
+    // cleanup reasons differently ("expired" for the TTL, "cancelled" for a
+    // peer disconnect).
+    #[test]
+    fn file_offer_expired_message_wording() {
+        assert_eq!(
+            file_offer_expired_message("ab:cd", FileOfferExpiredReason::TimedOut),
+            "File offer from ab:cd expired"
+        );
+        assert_eq!(
+            file_offer_expired_message("ab:cd", FileOfferExpiredReason::PeerDisconnected),
+            "File offer from ab:cd was cancelled"
+        );
     }
 }

@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 
 use adw::subclass::prelude::*;
-use adw::{ActionRow, PreferencesGroup, ToastOverlay, prelude::*};
+use adw::{ActionRow, PreferencesGroup, ToastOverlay, ViewStack, prelude::*};
 use glib::subclass::InitializingObject;
 use gtk::glib::clone;
 use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, glib};
@@ -25,6 +25,13 @@ pub struct Window {
     pub client_list: TemplateChild<ListBox>,
     #[template_child]
     pub client_placeholder: TemplateChild<ActionRow>,
+    /// Container for the visual arrangement grid; the [`LayoutGrid`] is
+    /// added at runtime in `Window::setup_clients`.
+    #[template_child]
+    pub layout_group: TemplateChild<PreferencesGroup>,
+    /// The arrangement grid itself, held so client add/remove/position changes
+    /// can refresh it.
+    pub layout_grid: RefCell<Option<crate::layout_grid::LayoutGrid>>,
     #[template_child]
     pub port_entry: TemplateChild<Entry>,
     #[template_child]
@@ -33,6 +40,10 @@ pub struct Window {
     pub hostname_label: TemplateChild<Label>,
     #[template_child]
     pub toast_overlay: TemplateChild<ToastOverlay>,
+    #[template_child]
+    pub sidebar_list: TemplateChild<ListBox>,
+    #[template_child]
+    pub main_stack: TemplateChild<ViewStack>,
     #[template_child]
     pub capture_emulation_group: TemplateChild<PreferencesGroup>,
     #[template_child]
@@ -43,6 +54,12 @@ pub struct Window {
     pub input_emulation_button: TemplateChild<Button>,
     #[template_child]
     pub input_capture_button: TemplateChild<Button>,
+    #[template_child]
+    pub firewall_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub firewall_status_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub firewall_apply_button: TemplateChild<Button>,
     #[template_child]
     pub authorized_list: TemplateChild<ListBox>,
     #[template_child]
@@ -78,6 +95,14 @@ pub struct Window {
     /// has crossed to a remote client, held so it can be dismissed when control
     /// returns (see `Window::set_control_status`).
     pub control_toast: RefCell<Option<adw::Toast>>,
+    /// The persistent `accept_files = prompt` accept toasts currently on screen,
+    /// keyed by the offer identity `(fingerprint, batch)`. Held so that when the
+    /// daemon reports the offer is gone (`FileOfferExpired`: TTL/peer-gone) the
+    /// matching toast can be dismissed instead of lingering forever (its
+    /// `timeout(0)` never auto-expires). An entry is removed when the toast is
+    /// dismissed for any reason (user answer, manual close, or this cleanup), so
+    /// an already-answered offer's later expiry is a no-op.
+    pub pending_offer_toasts: RefCell<std::collections::HashMap<(String, u64), adw::Toast>>,
     /// Handles of peers with a live data-plane connection (the `#46`
     /// reachability signal, mirrored from `update_connection_state`). The macOS
     /// tray drop zone reads this to pick send targets without opening the
@@ -214,6 +239,11 @@ impl Window {
     }
 
     #[template_callback]
+    fn handle_firewall_apply(&self, _button: &Button) {
+        self.obj().apply_firewall_banner();
+    }
+
+    #[template_callback]
     fn handle_shelf_push(&self, _button: &Button) {
         self.obj().request_shelf_push();
     }
@@ -250,6 +280,7 @@ impl ObjectImpl for Window {
         self.set_port(DEFAULT_PORT);
         let obj = self.obj();
         obj.setup_icon();
+        obj.setup_sidebar();
         obj.setup_clients();
         obj.setup_authorized();
         obj.setup_received_files();

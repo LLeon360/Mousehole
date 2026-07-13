@@ -295,6 +295,32 @@ pub enum FrontendEvent {
     /// prompting frontends (GTK) ignore it, so listing never spawns a duplicate
     /// prompt.
     FileOffers(Vec<FileOffer>),
+    /// a held file offer (`accept_files = prompt`) can no longer be answered —
+    /// it was auto-declined at `HELD_BATCH_TTL` or dropped because the sending
+    /// peer disconnected. Lets a prompting frontend (GTK) dismiss the stale
+    /// accept toast it raised from [`FrontendEvent::IncomingFilesPending`] and
+    /// tell the user why, instead of leaving a `timeout(0)` toast lingering
+    /// forever. `fingerprint`/`batch` match the pending prompt; `reason`
+    /// distinguishes the two cleanup paths for the user-facing wording. A
+    /// frontend that already answered the offer has nothing to dismiss (no-op).
+    FileOfferExpired {
+        fingerprint: String,
+        batch: u64,
+        reason: FileOfferExpiredReason,
+    },
+}
+
+/// Why a held file offer became unanswerable (see
+/// [`FrontendEvent::FileOfferExpired`]), used to phrase the frontend's
+/// dismissal message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileOfferExpiredReason {
+    /// the user never answered within `HELD_BATCH_TTL`, so the batch was
+    /// auto-declined and removed from disk
+    TimedOut,
+    /// the sending peer disconnected (or was torn down), so the offer can no
+    /// longer be usefully accepted
+    PeerDisconnected,
 }
 
 /// One file offer held pending the user's accept/decline decision
@@ -604,6 +630,41 @@ mod tests {
             serde_json::from_str::<FrontendRequest>(r#""ListFileOffers""#).unwrap(),
             FrontendRequest::ListFileOffers
         );
+    }
+
+    /// The stale-prompt dismissal sends `FileOfferExpired` when a held
+    /// offer is auto-declined (TTL) or dropped (peer gone); the GTK frontend
+    /// matches it against the pending prompt by `fingerprint`/`batch`. A rename
+    /// or field change would silently strand the `timeout(0)` toast, so pin the
+    /// wire shape (including the `reason` enum encoding) here.
+    #[test]
+    fn file_offer_expired_json_shape_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&FrontendEvent::FileOfferExpired {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+                reason: FileOfferExpiredReason::TimedOut,
+            })
+            .unwrap(),
+            r#"{"FileOfferExpired":{"fingerprint":"ab:cd","batch":7,"reason":"TimedOut"}}"#
+        );
+        // `FrontendEvent` isn't `PartialEq`, so assert on the decoded fields.
+        let decoded: FrontendEvent = serde_json::from_str(
+            r#"{"FileOfferExpired":{"fingerprint":"ab:cd","batch":7,"reason":"PeerDisconnected"}}"#,
+        )
+        .unwrap();
+        match decoded {
+            FrontendEvent::FileOfferExpired {
+                fingerprint,
+                batch,
+                reason,
+            } => {
+                assert_eq!(fingerprint, "ab:cd");
+                assert_eq!(batch, 7);
+                assert_eq!(reason, FileOfferExpiredReason::PeerDisconnected);
+            }
+            other => panic!("decoded wrong variant: {other:?}"),
+        }
     }
 
     /// Same rationale as the shelf test: pin the on-the-wire JSON of the

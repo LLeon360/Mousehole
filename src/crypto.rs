@@ -234,16 +234,164 @@ pub(crate) fn generate_key_and_cert(path: &Path) -> Result<Certificate, Error> {
     let parent = path.parent().expect("is a path");
     fs::create_dir_all(parent)?;
     let f = File::create(path)?;
-    #[cfg(unix)]
-    {
-        let mut perm = f.metadata()?.permissions();
-        perm.set_mode(0o400); /* r-- --- --- */
-        f.set_permissions(perm)?;
+    // Tighten permissions to the current user *before* writing any key
+    // material, so the secret is never momentarily exposed at a broad ACL.
+    // Fail closed: on error, remove the file rather than leave a private key
+    // that other local users might read.
+    if let Err(e) = restrict_key_file_permissions(path, &f) {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(e);
     }
-    /* FIXME windows permissions */
     let mut writer = BufWriter::new(f);
-    writer.write_all(serialized.as_bytes())?;
+    // Flush explicitly: BufWriter's Drop swallows flush errors, which would let
+    // us return Ok while leaving a truncated key that later fails to load. On
+    // any write/flush failure, remove the partial file so the next startup
+    // regenerates rather than choking on an unparsable key.
+    if let Err(e) = writer
+        .write_all(serialized.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        drop(writer);
+        let _ = fs::remove_file(path);
+        return Err(e.into());
+    }
     Ok(cert)
+}
+
+/// Restrict the freshly-created private-key file so only the current user can
+/// read it: mode `0o400` on Unix, an explicit owner-only DACL on Windows.
+#[cfg(unix)]
+fn restrict_key_file_permissions(_path: &Path, file: &File) -> Result<(), Error> {
+    let mut perm = file.metadata()?.permissions();
+    perm.set_mode(0o400); /* r-- --- --- */
+    file.set_permissions(perm)?;
+    Ok(())
+}
+
+/// Restrict the private-key file to the current user via an explicit,
+/// inheritance-protected DACL.
+///
+/// Verified to compile against `windows-sys` but the resulting ACL still needs
+/// checking on real Windows hardware.
+#[cfg(windows)]
+fn restrict_key_file_permissions(path: &Path, _file: &File) -> Result<(), Error> {
+    windows_permissions::restrict_to_current_user(path).map_err(|e| {
+        // Not silent: surface the failure loudly. The caller removes the file
+        // so we never leave a world-readable private key on disk.
+        log::warn!(
+            "could not restrict private-key file ACL to the current user ({e}); \
+             the key file will be removed to avoid leaving it readable by other \
+             local users"
+        );
+        Error::Io(e)
+    })
+}
+
+/// Fallback for targets that are neither Unix nor Windows. Lan Mouse only
+/// supports Linux/macOS (Unix) and Windows, so this should be unreachable; it
+/// exists so the workspace still builds elsewhere without silently persisting
+/// an unprotected key.
+#[cfg(not(any(unix, windows)))]
+fn restrict_key_file_permissions(_path: &Path, _file: &File) -> Result<(), Error> {
+    Err(Error::Io(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "restricting private-key file permissions is not implemented on this platform",
+    )))
+}
+
+#[cfg(windows)]
+mod windows_permissions {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, GENERIC_ALL, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetTokenInformation, NO_INHERITANCE,
+        PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// Replace the file's DACL with a single ACE granting the current user full
+    /// access, marking it protected so inherited (broader) ACEs are dropped.
+    pub(super) fn restrict_to_current_user(path: &Path) -> io::Result<()> {
+        // SAFETY: every pointer handed to the Win32 calls is either a valid
+        // stack local or a heap buffer we own for the duration of the call, and
+        // the SID borrowed from `buf` outlives the `SetEntriesInAclW` call that
+        // copies it into the new ACL.
+        unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // First call sizes the buffer; the second fills it.
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut _,
+                needed,
+                &mut needed,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // `buf` is a `Vec<u8>` (align 1) but `TOKEN_USER` needs pointer
+            // alignment, so copy it out with `read_unaligned` rather than
+            // materializing a misaligned `&TOKEN_USER` (which would be UB). The
+            // copied `Sid` still points into `buf`, which outlives the ACL call.
+            let token_user = ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+            let sid = token_user.User.Sid;
+
+            let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
+            ea.grfAccessPermissions = GENERIC_ALL;
+            ea.grfAccessMode = SET_ACCESS;
+            ea.grfInheritance = NO_INHERITANCE;
+            ea.Trustee = TRUSTEE_W {
+                pMultipleTrustee: ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: sid as *mut u16,
+            };
+
+            let mut acl: *mut ACL = ptr::null_mut();
+            let err = SetEntriesInAclW(1, &ea, ptr::null_mut(), &mut acl);
+            if err != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+
+            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            wide.push(0);
+            let err = SetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl,
+                ptr::null_mut(),
+            );
+            LocalFree(acl as HLOCAL);
+            if err != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +403,37 @@ mod tests {
 
     fn test_cert() -> Certificate {
         Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert")
+    }
+
+    /// A freshly generated private-key file must be owner-only on Unix so other
+    /// local users cannot read the key backing fingerprint-based mutual auth
+    ///. The Windows ACL equivalent needs real-hardware verification.
+    #[cfg(unix)]
+    #[test]
+    fn generated_key_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mousehole-key-test-{nonce}"));
+        let path = dir.join("key.pem");
+
+        generate_key_and_cert(&path).expect("generate key and cert");
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o400,
+            "private key must be owner read-only (r--------)"
+        );
+        assert_eq!(mode & 0o077, 0, "no group/other access to the private key");
+
+        // key must still be loadable by its owner despite the tight mode.
+        load_certificate(&path).expect("owner can still read the key");
+
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// The data-plane reliable channel must complete a mutual-TLS handshake

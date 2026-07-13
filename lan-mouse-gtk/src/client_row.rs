@@ -79,18 +79,6 @@ impl ClientRow {
             .sync_create()
             .build();
 
-        // bind position to selected position
-        let position_binding = client_object
-            .bind_property("position", &self.imp().position.get(), "selected")
-            .transform_to(|_, v: String| match v.as_str() {
-                "right" => Some(1u32),
-                "top" => Some(2u32),
-                "bottom" => Some(3u32),
-                _ => Some(0u32),
-            })
-            .sync_create()
-            .build();
-
         // bind resolving status to spinner visibility
         let resolve_binding = client_object
             .bind_property(
@@ -120,7 +108,6 @@ impl ClientRow {
         bindings.push(title_binding);
         bindings.push(port_binding);
         bindings.push(subtitle_binding);
-        bindings.push(position_binding);
         bindings.push(resolve_binding);
         bindings.push(ip_binding);
 

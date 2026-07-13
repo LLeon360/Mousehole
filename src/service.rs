@@ -11,10 +11,14 @@ use crate::{
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FileOffer, FrontendEvent, FrontendRequest,
-    IpcError, IpcListenerCreationError, Position, ShelfItem, Status,
+    AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FileOffer, FileOfferExpiredReason,
+    FrontendEvent, FrontendRequest, IpcError, IpcListenerCreationError, Position, ShelfItem,
+    Status,
 };
-use lan_mouse_share::{ClipboardSyncMode, EdgePosition, ShareEvent, ShareManager};
+use lan_mouse_share::{
+    ClipboardSyncMode, EdgePosition, FileOfferExpiredReason as ShareFileOfferExpiredReason,
+    ShareEvent, ShareManager,
+};
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -608,6 +612,24 @@ impl Service {
                     })
                     .collect();
                 self.notify_frontend(FrontendEvent::FileOffers(offers));
+            }
+            ShareEvent::FileOfferExpired {
+                fingerprint,
+                batch,
+                reason,
+            } => {
+                let reason = match reason {
+                    ShareFileOfferExpiredReason::TimedOut => FileOfferExpiredReason::TimedOut,
+                    ShareFileOfferExpiredReason::PeerDisconnected => {
+                        FileOfferExpiredReason::PeerDisconnected
+                    }
+                };
+                log::debug!("held file offer {batch} from {fingerprint} expired ({reason:?})");
+                self.notify_frontend(FrontendEvent::FileOfferExpired {
+                    fingerprint,
+                    batch,
+                    reason,
+                });
             }
         }
     }

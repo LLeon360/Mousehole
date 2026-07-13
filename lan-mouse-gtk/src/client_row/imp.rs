@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
 use adw::subclass::prelude::*;
-use adw::{ActionRow, ComboRow, prelude::*};
+use adw::{ActionRow, prelude::*};
 use glib::{Binding, subclass::InitializingObject};
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
@@ -23,8 +23,6 @@ pub struct ClientRow {
     #[template_child]
     pub port: TemplateChild<gtk::Entry>,
     #[template_child]
-    pub position: TemplateChild<ComboRow>,
-    #[template_child]
     pub delete_row: TemplateChild<ActionRow>,
     #[template_child]
     pub delete_button: TemplateChild<gtk::Button>,
@@ -41,7 +39,6 @@ pub struct ClientRow {
     pub bindings: RefCell<Vec<Binding>>,
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,
-    position_change_handler: RefCell<Option<SignalHandlerId>>,
     set_state_handler: RefCell<Option<SignalHandlerId>>,
     pub client_object: RefCell<Option<ClientObject>>,
 }
@@ -91,14 +88,6 @@ impl ObjectImpl for ClientRow {
             }
         ));
         self.port_change_handler.replace(Some(handler));
-        let handler = self.position.connect_selected_notify(clone!(
-            #[weak(rename_to = row)]
-            self,
-            move |position| {
-                row.handle_position_changed(position);
-            }
-        ));
-        self.position_change_handler.replace(Some(handler));
         let handler = self.enable_switch.connect_state_set(clone!(
             #[weak(rename_to = row)]
             self,
@@ -156,9 +145,6 @@ impl ObjectImpl for ClientRow {
                 Signal::builder("request-port-change")
                     .param_types([u32::static_type()])
                     .build(),
-                Signal::builder("request-position-change")
-                    .param_types([u32::static_type()])
-                    .build(),
                 Signal::builder("request-send-files").build(),
                 Signal::builder("request-send-clipboard-files").build(),
                 Signal::builder("request-send-files-paths")
@@ -210,11 +196,6 @@ impl ClientRow {
             .emit_by_name::<()>("request-hostname-change", &[&hostname_entry.text()]);
     }
 
-    fn handle_position_changed(&self, position: &ComboRow) {
-        self.obj()
-            .emit_by_name("request-position-change", &[&position.selected()])
-    }
-
     pub(super) fn set_hostname(&self, hostname: Option<String>) {
         let position = self.hostname.position();
         let handler = self.hostname_change_handler.borrow();
@@ -243,16 +224,16 @@ impl ClientRow {
         self.port.set_position(position);
     }
 
+    /// Mirror the authoritative position into the backing [`ClientObject`] so
+    /// the arrangement grid and `control_target_name` fallback stay in
+    /// sync. The row no longer shows an editable position control — placement
+    /// now lives entirely in the visual layout grid.
     pub(super) fn set_pos(&self, pos: Position) {
-        let handler = self.position_change_handler.borrow();
-        let handler = handler.as_ref().expect("signal handler");
-        self.position.block_signal(handler);
         self.client_object
             .borrow_mut()
             .as_mut()
             .expect("client object")
             .set_position(pos.to_string());
-        self.position.unblock_signal(handler);
     }
 
     pub(super) fn set_active(&self, active: bool) {

@@ -5,6 +5,8 @@ mod file_actions;
 mod fingerprint_window;
 mod key_object;
 mod key_row;
+mod layout;
+mod layout_grid;
 #[cfg(target_os = "macos")]
 mod macos_privacy;
 #[cfg(target_os = "macos")]
@@ -393,10 +395,23 @@ fn build_ui(app: &Application) {
                     // GTK frontend prompts from `IncomingFilesPending` instead,
                     // so it ignores this snapshot to avoid duplicate prompts.
                     FrontendEvent::FileOffers(_) => {}
+                    FrontendEvent::FileOfferExpired {
+                        fingerprint,
+                        batch,
+                        reason,
+                    } => {
+                        window.dismiss_file_offer(fingerprint, batch, reason);
+                    }
                 }
             }
         }
     ));
+
+    // Startup firewall detection: reveal a prominent one-click "allow
+    // through the firewall" banner in Connections when the inbound allow rule
+    // is missing or shadowed by a Block. Runs asynchronously and is a no-op on
+    // platforms without runtime detection (Linux/macOS today).
+    window.detect_firewall_status();
 
     #[cfg(not(target_os = "macos"))]
     window.present();

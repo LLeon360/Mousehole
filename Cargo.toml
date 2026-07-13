@@ -75,6 +75,17 @@ gethostname = "1.1.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.148"
 
+[target.'cfg(windows)'.dependencies]
+# Used to lock the persisted TLS/DTLS private-key file to the current user via
+# an explicit DACL (see src/crypto.rs). Already present transitively in the
+# lockfile at this version.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
 [features]
 default = [
     "gtk",

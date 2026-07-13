@@ -117,6 +117,24 @@ pub enum ShareEvent {
     /// decision (`accept_files = prompt`), in reply to [`ShareManager::list_file_offers`].
     /// Lets a headless responder enumerate what is pending.
     FileOffers(Vec<HeldOffer>),
+    /// a held offer (`accept_files = prompt`) was removed before the user
+    /// answered — auto-declined at `HELD_BATCH_TTL` or dropped because the
+    /// sending peer disconnected. Lets the frontend dismiss the stale accept
+    /// prompt it raised from [`ShareEvent::IncomingFilesPending`].
+    FileOfferExpired {
+        fingerprint: String,
+        batch: u64,
+        reason: FileOfferExpiredReason,
+    },
+}
+
+/// Why a held offer became unanswerable (see [`ShareEvent::FileOfferExpired`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOfferExpiredReason {
+    /// unanswered past `HELD_BATCH_TTL`; auto-declined and removed from disk
+    TimedOut,
+    /// the sending peer disconnected, so the offer can no longer be accepted
+    PeerDisconnected,
 }
 
 /// A file offer held pending the user's accept/decline decision
@@ -213,6 +231,66 @@ const PEER_QUEUE_BOUND: usize = 32;
 /// queue behind a multi-megabyte file transfer (head-of-line blocking). Clipboard
 /// is latest-wins, so a tiny depth is plenty; broadcasts drop rather than block.
 const CONTROL_QUEUE_BOUND: usize = 8;
+
+/// Bound on a single inbound batch's chunk hand-off queue, between the
+/// data-plane loop and that batch's dedicated assembler task. Caps how
+/// many 64 KiB chunks may sit buffered awaiting disk for one batch
+/// (32 × 64 KiB ≈ 2 MiB), so a slow disk backpressures onto the peer (TCP)
+/// rather than buffering the whole batch in memory — the receive-side mirror of
+/// [`PEER_QUEUE_BOUND`].
+const INBOUND_CHUNK_BOUND: usize = 32;
+
+/// A message routed from the data-plane loop to one batch's assembler task.
+///
+/// Moving bulk chunk writes onto a per-batch task (instead of assembling inline
+/// on the shared `select!` loop) is what stops a large transfer from
+/// head-of-line-blocking clipboard/control traffic, and lets concurrent batches
+/// assemble in parallel rather than serializing on the single loop.
+enum AssemblerMsg {
+    /// bytes for the file at `index`, in receive order
+    Chunk { index: u32, bytes: Vec<u8> },
+    /// terminator: all chunks sent, with the per-file SHA-256 to verify against
+    End { hashes: Vec<[u8; 32]> },
+}
+
+/// The loop's handle to one in-flight inbound batch's assembler task: the
+/// bounded channel feeding it chunks. Dropping it closes the channel, which
+/// makes the task abort its staged `.part` files (see [`spawn_assembler`]).
+struct Assembler {
+    tx: bounded::Sender<AssemblerMsg>,
+    /// monotonic id distinguishing this assembler from a later one that reuses
+    /// the same `(fingerprint, batch)` key. A `BatchReport::Failed` only removes
+    /// the map entry if its generation still matches, so a `Failed` from a
+    /// superseded assembler can't tear down the fresh batch that replaced it.
+    generation: u64,
+}
+
+/// Outcome an assembler task reports back to the loop once a batch stops
+/// streaming. The fully-written [`IncomingBatch`] is handed *back* so the
+/// existing verify + commit/hold logic — and the `held`/prompt machinery —
+/// stays centralized on the loop (see [`finalize_batch`]).
+enum BatchReport {
+    /// every chunk was written and a `FileEnd` arrived; the loop verifies and
+    /// then commits (or holds, in prompt mode)
+    Assembled {
+        batch: IncomingBatch,
+        hashes: Vec<[u8; 32]>,
+    },
+    /// a chunk write failed; the task already aborted the batch (removed its
+    /// staged `.part` dir). The loop just drops the handle and logs.
+    Failed { reason: String },
+}
+
+/// A [`BatchReport`] tagged with the batch it concerns, delivered from an
+/// assembler task to the data-plane loop.
+struct Report {
+    fp: String,
+    batch: u64,
+    /// generation of the assembler that produced this report (see
+    /// [`Assembler::generation`]); lets the loop ignore a stale `Failed`.
+    generation: u64,
+    report: BatchReport,
+}
 
 /// Per-peer exponential backoff for re-dialing. Kept keyed by dial address in
 /// the main loop; reset once a connection to that address establishes.
@@ -465,6 +543,10 @@ async fn run(
     // channel carrying inbound frames, tagged with the connection id that
     // produced them (None == that connection closed)
     let (inbound_tx, mut inbound_rx) = channel::<(String, u64, Option<DataMsg>)>();
+    // channel carrying per-batch assembler outcomes back to this loop (a batch
+    // finished streaming, or its write failed). Assembly of bulk file bytes runs
+    // on a dedicated task per batch so it never blocks this loop.
+    let (report_tx, mut report_rx) = channel::<Report>();
 
     // (re)bindable accept loop; `None` while no listener could be bound
     let mut accept_task = spawn_accept(port, server_config.clone(), conn_tx.clone()).await;
@@ -489,10 +571,15 @@ async fn run(
     let mut shelf = Shelf::default();
     // monotonic source of per-connection ids
     let mut next_id: u64 = 0;
-    // in-progress inbound file transfers, keyed by (peer fingerprint, batch id)
-    let mut batches: HashMap<(String, u64), IncomingBatch> = HashMap::new();
+    // in-progress inbound file transfers, keyed by (peer fingerprint, batch id).
+    // Each entry owns the bounded channel to that batch's dedicated assembler
+    // task; the task (not this loop) does the disk writes.
+    let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+    // monotonic source of assembler generations, so a stale `BatchReport::Failed`
+    // can't remove a fresh assembler that reused the same `(fp, batch)` key.
+    let mut next_assembler_gen: u64 = 0;
     // fully-received, verified batches awaiting the user's accept/decision in
-    // `accept_files = prompt` mode; keyed identically to `batches`. The
+    // `accept_files = prompt` mode; keyed identically to `assemblers`. The
     // `Instant` is the receipt time, used to expire unanswered prompts.
     //
     // Cleanup happens at exactly three sites, all via the idempotent
@@ -500,7 +587,10 @@ async fn run(
     // user's `RespondToFileOffer` (accept → `commit`, decline → `abort`),
     // (2) TTL expiry in the `poll.tick()` branch, and (3) peer teardown in
     // `abort_peer_transfers`. A new cleanup path MUST also drop/`abort` the held
-    // batch so its staged `.part` files don't leak.
+    // batch so its staged `.part` files don't leak. Sites (2) and (3) also emit
+    // `ShareEvent::FileOfferExpired` so the frontend can dismiss the stale
+    // accept prompt (site (1) is the user's own answer, so there is nothing to
+    // dismiss).
     let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
     // base directory received files are written into
     let dest_dir = transfer::received_dir();
@@ -650,7 +740,7 @@ async fn run(
                     )
                     .await;
                     for fp in dead {
-                        abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                        abort_peer_transfers(&fp, &mut assemblers, &mut held, &event_tx).await;
                     }
                 }
                 Some(ShareCmd::PushClipboardToShelf) => {
@@ -666,7 +756,7 @@ async fn run(
                     )
                     .await;
                     for fp in dead {
-                        abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                        abort_peer_transfers(&fp, &mut assemblers, &mut held, &event_tx).await;
                     }
                 }
                 Some(ShareCmd::ApplyShelfItem(id)) => {
@@ -707,7 +797,8 @@ async fn run(
                                     // `.part` files don't linger until the TTL, as
                                     // every other `remove_peer` site does.
                                     remove_peer(&fp, &mut peers, &mut connected, &event_tx);
-                                    abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                                    abort_peer_transfers(&fp, &mut assemblers, &mut held, &event_tx)
+                                        .await;
                                 }
                             }
                         }
@@ -764,7 +855,8 @@ async fn run(
                                 // batches; a FileEnd can no longer arrive on the
                                 // dead connection and the user can't accept a
                                 // held offer from a gone sender.
-                                abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                                abort_peer_transfers(&fp, &mut assemblers, &mut held, &event_tx)
+                                    .await;
                             }
                         }
                         Some(msg) => {
@@ -818,9 +910,9 @@ async fn run(
                                 });
                             }
                             file_msg => {
-                                handle_file_msg(
-                                    &fp, file_msg, &mut batches, &mut held,
-                                    prompt_incoming, &dest_dir, &event_tx,
+                                route_file_msg(
+                                    &fp, file_msg, &mut assemblers, &mut held,
+                                    &dest_dir, &report_tx, &mut next_assembler_gen,
                                 )
                                 .await
                             }
@@ -829,20 +921,38 @@ async fn run(
                     }
                 }
             },
-            _ = poll.tick() => {
-                // expire held offers the user never answered, so a peer can't
-                // tie up disk indefinitely behind an unanswered prompt
-                let expired: Vec<_> = held
-                    .iter()
-                    .filter(|(_, (_, t))| t.elapsed() >= HELD_BATCH_TTL)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                for key in expired {
-                    if let Some((b, _)) = held.remove(&key) {
-                        log::info!("file offer {} from {} expired unanswered; discarding", key.1, key.0);
-                        b.abort().await;
+            report = report_rx.recv() => if let Some(Report { fp, batch, generation, report }) = report {
+                match report {
+                    // the batch finished streaming: verify + commit (or hold),
+                    // reusing the same path the inline assembler used before.
+                    // Guarded by generation like `Failed`, so a report from a
+                    // superseded assembler (its key reused by a newer `FileOffer`
+                    // drained ahead of this report) is discarded, not finalized
+                    // over the fresh batch.
+                    BatchReport::Assembled { batch: b, hashes } => {
+                        finalize_or_discard(
+                            &fp, batch, generation, b, &hashes, prompt_incoming,
+                            &assemblers, &mut held, &event_tx,
+                        )
+                        .await;
+                    }
+                    // a chunk write failed mid-transfer: the task already aborted
+                    // and cleaned up its staged files; drop the (defunct) handle.
+                    // Only if it's still the *same* assembler generation — a
+                    // superseding `FileOffer` for this key may have been drained
+                    // ahead of this report and installed a fresh batch, which
+                    // this stale `Failed` must not tear down.
+                    BatchReport::Failed { reason } => {
+                        log::warn!("file transfer from {fp} aborted: {reason}");
+                        drop_failed_assembler(&mut assemblers, (fp, batch), generation);
                     }
                 }
+            },
+            _ = poll.tick() => {
+                // expire held offers the user never answered, so a peer can't
+                // tie up disk indefinitely behind an unanswered prompt; each
+                // expiry also tells the frontend to dismiss the stale prompt
+                expire_held_offers(&mut held, Instant::now(), &event_tx).await;
                 // re-dial any desired peer we don't have a live connection to,
                 // subject to its backoff — the reconnect engine.
                 let now = Instant::now();
@@ -883,7 +993,7 @@ async fn run(
                     log::warn!("data-plane peer {fp} heartbeat timed out; disconnecting");
                     remove_peer(&fp, &mut peers, &mut connected, &event_tx);
                     // a timed-out peer can no longer complete or accept transfers
-                    abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                    abort_peer_transfers(&fp, &mut assemblers, &mut held, &event_tx).await;
                 }
                 let mut dead = Vec::new();
                 poll_clipboard(
@@ -897,7 +1007,7 @@ async fn run(
                 )
                 .await;
                 for fp in dead {
-                    abort_peer_transfers(&fp, &mut batches, &mut held).await;
+                    abort_peer_transfers(&fp, &mut assemblers, &mut held, &event_tx).await;
                 }
             }
         }
@@ -1286,35 +1396,43 @@ async fn apply_inbound(
     }
 }
 
-/// Route an inbound file-transfer message into its batch: open files on
-/// `FileOffer`, append bytes on `FileChunk`, and verify + surface paths on
-/// `FileEnd`. Batches are keyed by `(peer fingerprint, batch id)` so transfers
-/// from different peers (or reused ids after completion) never collide.
-#[allow(clippy::too_many_arguments)]
-async fn handle_file_msg(
+/// Route an inbound file-transfer message to its batch's dedicated assembler
+/// task. On `FileOffer` a fresh [`IncomingBatch`] is created and an
+/// assembler task spawned; `FileChunk`/`FileEnd` are forwarded to that task over
+/// its bounded channel. The heavy disk work (chunk writes) therefore runs off
+/// this loop, so bulk bytes never head-of-line-block clipboard/control traffic
+/// and concurrent batches assemble in parallel. Batches are keyed by
+/// `(peer fingerprint, batch id)` so transfers from different peers (or reused
+/// ids after completion) never collide.
+///
+/// This may briefly `await` on `FileChunk` when a batch's bounded queue is full
+/// — that is the intended backpressure onto the (slow) peer via TCP, bounded by
+/// [`INBOUND_CHUNK_BOUND`] so it can never buffer the whole batch in memory. It
+/// never awaits disk directly.
+async fn route_file_msg(
     fp: &str,
     msg: DataMsg,
-    batches: &mut HashMap<(String, u64), IncomingBatch>,
+    assemblers: &mut HashMap<(String, u64), Assembler>,
     held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
-    prompt_incoming: bool,
     dest_dir: &Path,
-    event_tx: &Sender<ShareEvent>,
+    report_tx: &Sender<Report>,
+    next_generation: &mut u64,
 ) {
     match msg {
         DataMsg::FileOffer { batch, files } => {
             let key = (fp.to_string(), batch);
             // a resent offer for the same id supersedes the old one, whether it
-            // is still streaming or already held awaiting approval; clean it up
-            if let Some(old) = batches.remove(&key) {
-                old.abort().await;
-            }
+            // is still streaming or already held awaiting approval; clean it up.
+            // Dropping the assembler handle closes its channel, so the old task
+            // aborts its staged `.part` files on its own.
+            assemblers.remove(&key);
             if let Some((old, _)) = held.remove(&key) {
                 old.abort().await;
             }
             // bound the number of batches a peer can hold open, counting both
             // in-progress and held-for-approval batches so prompt mode can't be
             // abused to pin unbounded disk behind unanswered prompts
-            let inflight = batches.keys().filter(|(f, _)| f == fp).count()
+            let inflight = assemblers.keys().filter(|(f, _)| f == fp).count()
                 + held.keys().filter(|(f, _)| f == fp).count();
             if inflight >= transfer::MAX_INFLIGHT_BATCHES_PER_PEER {
                 log::warn!("too many in-flight batches from {fp}; rejecting offer {batch}");
@@ -1322,7 +1440,11 @@ async fn handle_file_msg(
             }
             match IncomingBatch::new(dest_dir, batch, &files).await {
                 Ok(b) => {
-                    batches.insert(key, b);
+                    let generation = *next_generation;
+                    *next_generation += 1;
+                    let assembler =
+                        spawn_assembler(fp.to_string(), batch, generation, b, report_tx.clone());
+                    assemblers.insert(key, assembler);
                 }
                 Err(e) => log::warn!("rejecting file offer from {fp}: {e}"),
             }
@@ -1333,50 +1455,27 @@ async fn handle_file_msg(
             bytes,
         } => {
             let key = (fp.to_string(), batch);
-            if let Some(b) = batches.get_mut(&key) {
-                if let Err(e) = b.write_chunk(index, &bytes).await {
-                    log::warn!("file transfer from {fp} aborted: {e}");
-                    if let Some(b) = batches.remove(&key) {
-                        b.abort().await;
-                    }
+            if let Some(a) = assemblers.get(&key) {
+                // Backpressure: awaits only when this batch's bounded queue is
+                // full (throttling the peer via TCP), never on the disk write
+                // itself. A closed channel means the task already ended (a write
+                // error it reported via `report_tx`); drop the stale handle.
+                if a.tx
+                    .send(AssemblerMsg::Chunk { index, bytes })
+                    .await
+                    .is_err()
+                {
+                    assemblers.remove(&key);
                 }
             }
         }
         DataMsg::FileEnd { batch, hashes } => {
             let key = (fp.to_string(), batch);
-            let Some(mut b) = batches.remove(&key) else {
-                return;
-            };
-            if let Err(e) = b.verify(&hashes).await {
-                log::warn!("file transfer from {fp} rejected: {e}");
-                b.abort().await;
-                return;
-            }
-            if prompt_incoming {
-                // hold the verified-but-uncommitted batch; the final files only
-                // appear once the user accepts (see `RespondToFileOffer`). The
-                // `.part` files stay quarantined meanwhile and are removed on
-                // decline / timeout / disconnect, so nothing leaks.
-                log::info!(
-                    "holding {} file(s) from {fp} pending user approval",
-                    b.file_count(),
-                );
-                let _ = event_tx.send(ShareEvent::IncomingFilesPending {
-                    fingerprint: fp.to_string(),
-                    batch,
-                    files: b.file_names(),
-                    total_bytes: b.total_bytes(),
-                });
-                held.insert(key, (b, Instant::now()));
-            } else {
-                match b.commit().await {
-                    Ok(paths) => {
-                        log::info!("received {} file(s) from {fp}", paths.len());
-                        place_received_files(&paths);
-                        let _ = event_tx.send(ShareEvent::FilesReceived(paths));
-                    }
-                    Err(e) => log::warn!("file transfer from {fp} rejected: {e}"),
-                }
+            // hand the terminator to the task and drop our handle: no more chunks
+            // will arrive for this batch. The task assembles the final bytes and
+            // reports back (`BatchReport::Assembled`) for verify + commit/hold.
+            if let Some(a) = assemblers.remove(&key) {
+                let _ = a.tx.send(AssemblerMsg::End { hashes }).await;
             }
         }
         // clipboard, shelf, heartbeat, and position messages are handled
@@ -1388,6 +1487,170 @@ async fn handle_file_msg(
         | DataMsg::Pong
         | DataMsg::ReciprocalPosition(_)
         | DataMsg::LockAll => {}
+    }
+}
+
+/// Spawn the dedicated assembler task for one inbound batch. It owns the
+/// [`IncomingBatch`] and applies every chunk write **off** the data-plane loop,
+/// so a large (multi-GiB) transfer never stalls clipboard/control handling and
+/// concurrent batches make progress in parallel.
+///
+/// - `AssemblerMsg::Chunk` → append to disk; a write error aborts the batch
+///   (removing its staged files) and reports [`BatchReport::Failed`].
+/// - `AssemblerMsg::End` → hand the fully-written batch back to the loop via
+///   [`BatchReport::Assembled`] for verify + commit/hold (keeping all `held`/
+///   prompt logic on the loop, unchanged).
+/// - channel closed before `End` (peer disconnect, superseding offer, heartbeat
+///   timeout — all drop the loop's handle) → abort the batch so no `.part`
+///   files leak, matching the previous inline cleanup guarantees.
+fn spawn_assembler(
+    fp: String,
+    batch: u64,
+    generation: u64,
+    mut incoming: IncomingBatch,
+    report_tx: Sender<Report>,
+) -> Assembler {
+    let (tx, mut rx) = bounded::channel::<AssemblerMsg>(INBOUND_CHUNK_BOUND);
+    spawn_local(async move {
+        loop {
+            match rx.recv().await {
+                Some(AssemblerMsg::Chunk { index, bytes }) => {
+                    if let Err(e) = incoming.write_chunk(index, &bytes).await {
+                        incoming.abort().await;
+                        let _ = report_tx.send(Report {
+                            fp,
+                            batch,
+                            generation,
+                            report: BatchReport::Failed {
+                                reason: e.to_string(),
+                            },
+                        });
+                        return;
+                    }
+                }
+                Some(AssemblerMsg::End { hashes }) => {
+                    let _ = report_tx.send(Report {
+                        fp,
+                        batch,
+                        generation,
+                        report: BatchReport::Assembled {
+                            batch: incoming,
+                            hashes,
+                        },
+                    });
+                    return;
+                }
+                // the loop dropped our handle before a `FileEnd`: the transfer
+                // was interrupted, so nothing should linger on disk.
+                None => {
+                    incoming.abort().await;
+                    return;
+                }
+            }
+        }
+    });
+    Assembler { tx, generation }
+}
+
+/// Whether a `BatchReport` for `key`/`generation` has been *superseded*: a
+/// different-generation assembler now occupies the same `(fingerprint, batch)`
+/// key. This happens when a resent `FileOffer` for the key is drained from the
+/// data-plane loop *ahead* of a still-in-flight report from the old assembler
+/// (the offer and the report arrive on separate `select!` arms). A superseded
+/// report must not act on the fresh batch — neither evict it (`Failed`) nor
+/// finalize the stale one over it (`Assembled`).
+fn report_superseded(
+    assemblers: &HashMap<(String, u64), Assembler>,
+    key: &(String, u64),
+    generation: u64,
+) -> bool {
+    assemblers
+        .get(key)
+        .is_some_and(|a| a.generation != generation)
+}
+
+/// Drop the assembler handle for `key` in response to a `BatchReport::Failed`,
+/// unless it has been superseded by a fresh assembler (see [`report_superseded`]).
+fn drop_failed_assembler(
+    assemblers: &mut HashMap<(String, u64), Assembler>,
+    key: (String, u64),
+    generation: u64,
+) {
+    if !report_superseded(assemblers, &key, generation) {
+        assemblers.remove(&key);
+    }
+}
+
+/// Handle a `BatchReport::Assembled`: finalize the fully-received batch
+/// (verify + commit/hold via [`finalize_batch`]) unless it has been superseded
+/// by a resent `FileOffer` for the same key (see [`report_superseded`]). A
+/// superseded batch is aborted so its staged `.part` files don't leak and its
+/// data can't be committed/held over the fresh transfer that replaced it.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_or_discard(
+    fp: &str,
+    batch: u64,
+    generation: u64,
+    b: IncomingBatch,
+    hashes: &[[u8; 32]],
+    prompt_incoming: bool,
+    assemblers: &HashMap<(String, u64), Assembler>,
+    held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
+    event_tx: &Sender<ShareEvent>,
+) {
+    if report_superseded(assemblers, &(fp.to_string(), batch), generation) {
+        log::debug!("discarding superseded batch {batch} from {fp}");
+        b.abort().await;
+        return;
+    }
+    finalize_batch(fp, batch, b, hashes, prompt_incoming, held, event_tx).await;
+}
+
+/// Verify a fully-assembled batch and either commit it (surfacing
+/// [`ShareEvent::FilesReceived`]) or, in `accept_files = prompt` mode, hold it
+/// uncommitted for the user's decision (surfacing
+/// [`ShareEvent::IncomingFilesPending`]). Runs on the data-plane loop — the
+/// heavy chunk writes already happened on the assembler task, so this only does
+/// the cheap finalize (hasher finalize + flush + atomic renames).
+async fn finalize_batch(
+    fp: &str,
+    batch: u64,
+    mut b: IncomingBatch,
+    hashes: &[[u8; 32]],
+    prompt_incoming: bool,
+    held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
+    event_tx: &Sender<ShareEvent>,
+) {
+    if let Err(e) = b.verify(hashes).await {
+        log::warn!("file transfer from {fp} rejected: {e}");
+        b.abort().await;
+        return;
+    }
+    if prompt_incoming {
+        // hold the verified-but-uncommitted batch; the final files only appear
+        // once the user accepts (see `RespondToFileOffer`). The `.part` files
+        // stay quarantined meanwhile and are removed on decline / timeout /
+        // disconnect, so nothing leaks.
+        log::info!(
+            "holding {} file(s) from {fp} pending user approval",
+            b.file_count(),
+        );
+        let _ = event_tx.send(ShareEvent::IncomingFilesPending {
+            fingerprint: fp.to_string(),
+            batch,
+            files: b.file_names(),
+            total_bytes: b.total_bytes(),
+        });
+        held.insert((fp.to_string(), batch), (b, Instant::now()));
+    } else {
+        match b.commit().await {
+            Ok(paths) => {
+                log::info!("received {} file(s) from {fp}", paths.len());
+                place_received_files(&paths);
+                let _ = event_tx.send(ShareEvent::FilesReceived(paths));
+            }
+            Err(e) => log::warn!("file transfer from {fp} rejected: {e}"),
+        }
     }
 }
 
@@ -1662,6 +1925,39 @@ async fn sync_clipboard_now(
     }
 }
 
+/// Remove and `abort` every held offer whose receipt time is older than
+/// `HELD_BATCH_TTL` relative to `now`, so a peer can't pin disk behind an
+/// unanswered prompt. Each removal emits `ShareEvent::FileOfferExpired`
+/// (`TimedOut`) so the frontend can dismiss the stale accept prompt.
+/// `now` is a parameter (rather than `Instant::now()` inside) so the expiry is
+/// unit-testable without waiting out the real TTL.
+async fn expire_held_offers(
+    held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
+    now: Instant,
+    event_tx: &Sender<ShareEvent>,
+) {
+    let expired: Vec<_> = held
+        .iter()
+        .filter(|(_, (_, t))| now.duration_since(*t) >= HELD_BATCH_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in expired {
+        if let Some((b, _)) = held.remove(&key) {
+            log::info!(
+                "file offer {} from {} expired unanswered; discarding",
+                key.1,
+                key.0
+            );
+            b.abort().await;
+            let _ = event_tx.send(ShareEvent::FileOfferExpired {
+                fingerprint: key.0.clone(),
+                batch: key.1,
+                reason: FileOfferExpiredReason::TimedOut,
+            });
+        }
+    }
+}
+
 /// Abort every in-flight and held (awaiting-approval) inbound batch from a
 /// disconnected peer, deleting their staged `.part` files immediately rather
 /// than waiting for the held-batch TTL. Shared by the reader-detected
@@ -1670,23 +1966,26 @@ async fn sync_clipboard_now(
 /// reader's later `None` a no-op and skip this cleanup).
 async fn abort_peer_transfers(
     fp: &str,
-    batches: &mut HashMap<(String, u64), IncomingBatch>,
+    assemblers: &mut HashMap<(String, u64), Assembler>,
     held: &mut HashMap<(String, u64), (IncomingBatch, Instant)>,
+    event_tx: &Sender<ShareEvent>,
 ) {
     // drop any in-flight inbound transfers from this peer; a FileEnd can no
-    // longer arrive on the dead connection
-    let stale: Vec<_> = batches.keys().filter(|(f, _)| f == fp).cloned().collect();
-    for key in stale {
-        if let Some(b) = batches.remove(&key) {
-            b.abort().await;
-        }
-    }
+    // longer arrive on the dead connection. Dropping the assembler handle closes
+    // its channel, so each task aborts its own staged `.part` files.
+    assemblers.retain(|(f, _), _| f != fp);
     // also drop any held (awaiting-approval) batches; the user can no longer
-    // usefully accept files from a disconnected sender
+    // usefully accept files from a disconnected sender. Each held batch had an
+    // accept prompt raised for it, so tell the frontend to dismiss it.
     let stale_held: Vec<_> = held.keys().filter(|(f, _)| f == fp).cloned().collect();
     for key in stale_held {
         if let Some((b, _)) = held.remove(&key) {
             b.abort().await;
+            let _ = event_tx.send(ShareEvent::FileOfferExpired {
+                fingerprint: key.0.clone(),
+                batch: key.1,
+                reason: FileOfferExpiredReason::PeerDisconnected,
+            });
         }
     }
 }
@@ -1875,6 +2174,101 @@ mod tests {
         assert!(matches!(events[0], ShareEvent::ClipboardImageReceived));
     }
 
+    /// A unique scratch directory under the system temp dir (mirrors the helper
+    /// in `transfer`'s tests, so no extra dev-dependency is needed).
+    fn unique_base() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "mh-manager-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Build a held, verified batch so the expiry/abort tests can populate
+    /// `held` without a real transfer.
+    async fn make_held_batch(name: &str) -> IncomingBatch {
+        let offer = [protocol::FileMeta {
+            name: name.to_string(),
+            size: 0,
+        }];
+        IncomingBatch::new(&unique_base(), 0, &offer).await.unwrap()
+    }
+
+    // a held offer left unanswered past `HELD_BATCH_TTL` is discarded AND
+    // reported to the frontend (so it can dismiss the stale accept prompt),
+    // while a still-fresh offer is left untouched with no event.
+    #[tokio::test]
+    async fn ttl_expiry_emits_file_offer_expired() {
+        let (event_tx, mut event_rx) = channel::<ShareEvent>();
+        let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+        let batch = make_held_batch("a.txt").await;
+        let t0 = Instant::now();
+        held.insert(("peerfp".to_string(), 7), (batch, t0));
+
+        // still within the TTL: nothing expires, nothing is emitted.
+        expire_held_offers(&mut held, t0, &event_tx).await;
+        assert_eq!(held.len(), 1, "fresh offer must not be expired");
+
+        // past the TTL: the offer is removed and a TimedOut event is emitted.
+        expire_held_offers(
+            &mut held,
+            t0 + HELD_BATCH_TTL + Duration::from_secs(1),
+            &event_tx,
+        )
+        .await;
+        assert!(held.is_empty(), "expired offer must be removed");
+
+        drop(event_tx);
+        let mut events = Vec::new();
+        while let Some(e) = event_rx.recv().await {
+            events.push(e);
+        }
+        assert_eq!(events.len(), 1, "exactly one expiry event");
+        assert!(matches!(
+            &events[0],
+            ShareEvent::FileOfferExpired { fingerprint, batch, reason: FileOfferExpiredReason::TimedOut }
+                if fingerprint == "peerfp" && *batch == 7
+        ));
+    }
+
+    // tearing down a peer drops its held offer and reports it as
+    // `PeerDisconnected` so the frontend dismisses the stale prompt. An
+    // unrelated peer's held offer is left alone.
+    #[tokio::test]
+    async fn abort_peer_transfers_emits_file_offer_expired() {
+        let (event_tx, mut event_rx) = channel::<ShareEvent>();
+        let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+        let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+
+        let gone = make_held_batch("a.txt").await;
+        let other = make_held_batch("b.txt").await;
+        held.insert(("gone".to_string(), 1), (gone, Instant::now()));
+        held.insert(("other".to_string(), 2), (other, Instant::now()));
+
+        abort_peer_transfers("gone", &mut assemblers, &mut held, &event_tx).await;
+
+        assert!(!held.contains_key(&("gone".to_string(), 1)), "dropped");
+        assert!(
+            held.contains_key(&("other".to_string(), 2)),
+            "unrelated peer untouched"
+        );
+
+        drop(event_tx);
+        let mut events = Vec::new();
+        while let Some(e) = event_rx.recv().await {
+            events.push(e);
+        }
+        assert_eq!(events.len(), 1, "only the disconnected peer's offer");
+        assert!(matches!(
+            &events[0],
+            ShareEvent::FileOfferExpired { fingerprint, batch, reason: FileOfferExpiredReason::PeerDisconnected }
+                if fingerprint == "gone" && *batch == 1
+        ));
+    }
+
     // on a simultaneous mutual dial (both ends within the grace window),
     // both peers must converge onto the *same* physical socket — the connection
     // dialed by the peer with the smaller fingerprint. "small" and "big" are the
@@ -1940,5 +2334,495 @@ mod tests {
             prev = after;
         }
         assert_eq!(prev, DIAL_BACKOFF_MAX, "delay must reach the cap");
+    }
+
+    // ---- per-batch assembler / head-of-line-blocking tests ----------
+
+    use crate::protocol::FileMeta;
+    use sha2::{Digest, Sha256};
+
+    fn unique_dst() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "mh-manager-test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Head-of-line: routing a `FileChunk` hands it to the batch's dedicated
+    /// assembler task instead of writing it inline on the loop, so bulk bytes do
+    /// not block control traffic. We assert (a) the byte is *not* on disk right
+    /// after routing (the write is offloaded, not done on the routing path) and
+    /// (b) a clipboard frame is still applied while the chunk write is pending —
+    /// i.e. control is not serialized behind the batch — then (c) the batch
+    /// still commits correctly once driven to completion.
+    #[tokio::test]
+    async fn assembler_offloads_writes_and_keeps_control_responsive() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (report_tx, mut report_rx) = channel::<Report>();
+                let (event_tx, mut event_rx) = channel::<ShareEvent>();
+                let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+                let mut generation: u64 = 0;
+                let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+                let mut clip = ClipHashes::default();
+                let dst = unique_dst();
+                let fp = "peerA";
+
+                route_file_msg(
+                    fp,
+                    DataMsg::FileOffer {
+                        batch: 1,
+                        files: vec![FileMeta {
+                            name: "big.bin".into(),
+                            size: 4,
+                        }],
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+
+                route_file_msg(
+                    fp,
+                    DataMsg::FileChunk {
+                        batch: 1,
+                        index: 0,
+                        bytes: b"data".to_vec(),
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+
+                // The routing path only hands the chunk to the task's queue; it
+                // must not perform the disk write itself. The `.part` file exists
+                // (created on the offer) but is still empty because the assembler
+                // task has not been polled yet.
+                let part = dst.join("batch-1").join(".big.bin.part");
+                let len = std::fs::metadata(&part).expect("staged .part file").len();
+                assert_eq!(len, 0, "chunk must not be written inline on the loop path");
+
+                // Meanwhile a control message (clipboard) is applied immediately,
+                // not stuck behind the batch's bulk write.
+                apply_inbound(
+                    DataMsg::ClipboardText("hi".into()),
+                    &None,
+                    &mut clip,
+                    &event_tx,
+                )
+                .await;
+                assert!(
+                    matches!(
+                        event_rx.recv().await,
+                        Some(ShareEvent::ClipboardTextReceived)
+                    ),
+                    "clipboard must be handled while the bulk write is still pending"
+                );
+
+                // Now finish the batch and drive it to completion.
+                let hash: [u8; 32] = Sha256::digest(b"data").into();
+                route_file_msg(
+                    fp,
+                    DataMsg::FileEnd {
+                        batch: 1,
+                        hashes: vec![hash],
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+
+                let report = report_rx.recv().await.expect("assembler report");
+                let (b, hashes) = match report.report {
+                    BatchReport::Assembled { batch, hashes } => (batch, hashes),
+                    BatchReport::Failed { reason } => panic!("unexpected failure: {reason}"),
+                };
+                finalize_batch(fp, report.batch, b, &hashes, false, &mut held, &event_tx).await;
+
+                match event_rx.recv().await {
+                    Some(ShareEvent::FilesReceived(paths)) => {
+                        assert_eq!(paths.len(), 1);
+                        assert_eq!(tokio::fs::read(&paths[0]).await.unwrap(), b"data");
+                    }
+                    other => panic!("expected FilesReceived, got {other:?}"),
+                }
+
+                tokio::fs::remove_dir_all(&dst).await.ok();
+            })
+            .await;
+    }
+
+    /// Concurrent batches must not serialize behind each other: a second batch
+    /// that finishes streaming completes (verify + commit) while the first is
+    /// still in flight, because each assembles on its own task.
+    #[tokio::test]
+    async fn concurrent_batches_do_not_serialize() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (report_tx, mut report_rx) = channel::<Report>();
+                let (event_tx, _event_rx) = channel::<ShareEvent>();
+                let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+                let mut generation: u64 = 0;
+                let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+                let dst = unique_dst();
+                let fp = "peerA";
+
+                let offer = |batch: u64, name: &str| DataMsg::FileOffer {
+                    batch,
+                    files: vec![FileMeta {
+                        name: name.into(),
+                        size: 1,
+                    }],
+                };
+
+                for (batch, name) in [(1u64, "a.bin"), (2u64, "b.bin")] {
+                    route_file_msg(
+                        fp,
+                        offer(batch, name),
+                        &mut assemblers,
+                        &mut held,
+                        &dst,
+                        &report_tx,
+                        &mut generation,
+                    )
+                    .await;
+                }
+
+                // interleave the two batches' chunks, then finish batch 2 first
+                for (batch, byte) in [(1u64, b'A'), (2u64, b'B')] {
+                    route_file_msg(
+                        fp,
+                        DataMsg::FileChunk {
+                            batch,
+                            index: 0,
+                            bytes: vec![byte],
+                        },
+                        &mut assemblers,
+                        &mut held,
+                        &dst,
+                        &report_tx,
+                        &mut generation,
+                    )
+                    .await;
+                }
+                route_file_msg(
+                    fp,
+                    DataMsg::FileEnd {
+                        batch: 2,
+                        hashes: vec![Sha256::digest(b"B").into()],
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+
+                // batch 2 reports and commits while batch 1 is still streaming
+                let report = report_rx.recv().await.expect("report");
+                assert_eq!(report.batch, 2, "batch 2 must finish without waiting on 1");
+                assert!(
+                    assemblers.contains_key(&(fp.to_string(), 1)),
+                    "batch 1 must still be in flight (not serialized behind batch 2)"
+                );
+                let (b, hashes) = match report.report {
+                    BatchReport::Assembled { batch, hashes } => (batch, hashes),
+                    BatchReport::Failed { reason } => panic!("unexpected failure: {reason}"),
+                };
+                finalize_batch(fp, report.batch, b, &hashes, false, &mut held, &event_tx).await;
+
+                // now finish batch 1 too
+                route_file_msg(
+                    fp,
+                    DataMsg::FileEnd {
+                        batch: 1,
+                        hashes: vec![Sha256::digest(b"A").into()],
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+                let report = report_rx.recv().await.expect("report");
+                assert_eq!(report.batch, 1);
+
+                tokio::fs::remove_dir_all(&dst).await.ok();
+            })
+            .await;
+    }
+
+    /// An interrupted transfer (peer disconnect via `abort_peer_transfers`) must
+    /// leave nothing staged on disk: dropping the assembler handle closes its
+    /// channel, and the task removes its `.part` directory before exiting.
+    #[tokio::test]
+    async fn interrupted_transfer_leaves_no_staged_files() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (report_tx, _report_rx) = channel::<Report>();
+                let (event_tx, _event_rx) = channel::<ShareEvent>();
+                let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+                let mut generation: u64 = 0;
+                let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+                let dst = unique_dst();
+                let fp = "peerA";
+
+                route_file_msg(
+                    fp,
+                    DataMsg::FileOffer {
+                        batch: 5,
+                        files: vec![FileMeta {
+                            name: "partial.bin".into(),
+                            size: 8,
+                        }],
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+                route_file_msg(
+                    fp,
+                    DataMsg::FileChunk {
+                        batch: 5,
+                        index: 0,
+                        bytes: b"half".to_vec(),
+                    },
+                    &mut assemblers,
+                    &mut held,
+                    &dst,
+                    &report_tx,
+                    &mut generation,
+                )
+                .await;
+
+                let dir = dst.join("batch-5");
+                assert!(dir.exists(), "staging dir should exist mid-transfer");
+
+                // peer drops: abort all its in-flight batches
+                abort_peer_transfers(fp, &mut assemblers, &mut held, &event_tx).await;
+                assert!(assemblers.is_empty());
+
+                // let the assembler task observe the closed channel and clean up
+                for _ in 0..1000 {
+                    if !dir.exists() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    !dir.exists(),
+                    "interrupted transfer must leave nothing on disk"
+                );
+
+                tokio::fs::remove_dir_all(&dst).await.ok();
+            })
+            .await;
+    }
+
+    /// A full multi-chunk, multi-file round trip through the routing + assembler
+    /// + finalize path preserves the receive-side guarantees (sanitize, size,
+    /// sha256 verify, atomic rename) end to end via the real message stream.
+    #[tokio::test]
+    async fn assembler_round_trip_preserves_guarantees() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // build the wire messages with the real sender
+                let src = unique_dst();
+                tokio::fs::create_dir_all(&src).await.unwrap();
+                let a = src.join("a.txt");
+                let b = src.join("b.bin");
+                tokio::fs::write(&a, b"hello world").await.unwrap();
+                tokio::fs::write(&b, vec![9u8; protocol::FILE_CHUNK_SIZE * 2 + 3])
+                    .await
+                    .unwrap();
+                let mut msgs = Vec::new();
+                transfer::stream_files(7, &[a, b], |m| {
+                    msgs.push(m);
+                    std::future::ready(Ok(()))
+                })
+                .await
+                .unwrap();
+
+                let (report_tx, mut report_rx) = channel::<Report>();
+                let (event_tx, mut event_rx) = channel::<ShareEvent>();
+                let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+                let mut generation: u64 = 0;
+                let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+                let dst = unique_dst();
+                let fp = "peerA";
+
+                for m in msgs {
+                    route_file_msg(
+                        fp,
+                        m,
+                        &mut assemblers,
+                        &mut held,
+                        &dst,
+                        &report_tx,
+                        &mut generation,
+                    )
+                    .await;
+                }
+                let report = report_rx.recv().await.expect("report");
+                let (batch, hashes) = match report.report {
+                    BatchReport::Assembled { batch, hashes } => (batch, hashes),
+                    BatchReport::Failed { reason } => panic!("unexpected failure: {reason}"),
+                };
+                finalize_batch(
+                    fp,
+                    report.batch,
+                    batch,
+                    &hashes,
+                    false,
+                    &mut held,
+                    &event_tx,
+                )
+                .await;
+
+                match event_rx.recv().await {
+                    Some(ShareEvent::FilesReceived(paths)) => {
+                        assert_eq!(paths.len(), 2);
+                        assert_eq!(tokio::fs::read(&paths[0]).await.unwrap(), b"hello world");
+                        assert_eq!(
+                            tokio::fs::read(&paths[1]).await.unwrap().len(),
+                            protocol::FILE_CHUNK_SIZE * 2 + 3
+                        );
+                        // final names published, no `.part` left behind
+                        assert!(paths.iter().all(|p| p.exists()));
+                    }
+                    other => panic!("expected FilesReceived, got {other:?}"),
+                }
+
+                tokio::fs::remove_dir_all(&src).await.ok();
+                tokio::fs::remove_dir_all(&dst).await.ok();
+            })
+            .await;
+    }
+
+    /// A `BatchReport::Failed` from a *superseded* assembler must not evict the
+    /// fresh assembler that reused the same `(fingerprint, batch)` key. The
+    /// generation guard distinguishes them; a `Failed` for the live generation
+    /// still evicts. (Regression for the ordering race across the two select
+    /// arms.)
+    #[test]
+    fn stale_failed_report_does_not_evict_superseding_batch() {
+        let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+        let key = ("peerA".to_string(), 1u64);
+
+        // generation 1 is the currently-installed (fresh) assembler for the key
+        let (tx, _rx) = bounded::channel::<AssemblerMsg>(1);
+        assemblers.insert(key.clone(), Assembler { tx, generation: 1 });
+
+        // a stale Failed from the superseded generation 0 must be ignored
+        drop_failed_assembler(&mut assemblers, key.clone(), 0);
+        assert!(
+            assemblers.contains_key(&key),
+            "stale Failed must not evict the fresh batch"
+        );
+
+        // a Failed matching the live generation does evict the handle
+        drop_failed_assembler(&mut assemblers, key.clone(), 1);
+        assert!(
+            !assemblers.contains_key(&key),
+            "Failed for the live generation must evict the handle"
+        );
+    }
+
+    /// Symmetric to the `Failed` guard: a `BatchReport::Assembled` from a
+    /// *superseded* assembler (its `(fingerprint, batch)` key reused by a newer
+    /// `FileOffer` before the report is drained) must be discarded — its staged
+    /// files aborted, nothing committed or held — not finalized over the fresh
+    /// batch. A report for the live generation still finalizes normally.
+    ///
+    #[tokio::test]
+    async fn stale_assembled_report_is_discarded_not_committed() {
+        let (event_tx, mut event_rx) = channel::<ShareEvent>();
+        let mut held: HashMap<(String, u64), (IncomingBatch, Instant)> = HashMap::new();
+        let dst = unique_dst();
+        let fp = "peerA";
+        let meta = |name: &str| FileMeta {
+            name: name.into(),
+            size: 4,
+        };
+
+        // a fully-staged batch from the old (generation 0) transfer
+        let stale = IncomingBatch::new(&dst, 1, &[meta("f.bin")]).await.unwrap();
+        let stale_dir = dst.join("batch-1");
+        assert!(stale_dir.exists());
+
+        // a resent FileOffer already installed a fresh assembler (generation 1)
+        // under the same key before the stale report is drained
+        let mut assemblers: HashMap<(String, u64), Assembler> = HashMap::new();
+        let (tx, _rx) = bounded::channel::<AssemblerMsg>(1);
+        assemblers.insert((fp.to_string(), 1), Assembler { tx, generation: 1 });
+
+        // the stale (generation 0) report is discarded: aborted, not finalized
+        finalize_or_discard(
+            fp,
+            1,
+            0,
+            stale,
+            &[[0u8; 32]],
+            false,
+            &assemblers,
+            &mut held,
+            &event_tx,
+        )
+        .await;
+        assert!(held.is_empty(), "superseded batch must not be held");
+        assert!(
+            !stale_dir.exists(),
+            "superseded batch's staging dir must be removed, not leaked"
+        );
+
+        // a report for the live generation (no superseding assembler) finalizes:
+        // the key is unoccupied (its assembler completed), so the batch commits.
+        assemblers.clear();
+        let mut good = IncomingBatch::new(&dst, 2, &[meta("g.bin")]).await.unwrap();
+        good.write_chunk(0, b"data").await.unwrap();
+        let hash: [u8; 32] = Sha256::digest(b"data").into();
+        finalize_or_discard(
+            fp,
+            2,
+            5,
+            good,
+            &[hash],
+            false,
+            &assemblers,
+            &mut held,
+            &event_tx,
+        )
+        .await;
+        match event_rx.recv().await {
+            Some(ShareEvent::FilesReceived(paths)) => {
+                assert_eq!(paths.len(), 1);
+                assert_eq!(tokio::fs::read(&paths[0]).await.unwrap(), b"data");
+            }
+            other => panic!("live-generation report must finalize, got {other:?}"),
+        }
+
+        tokio::fs::remove_dir_all(&dst).await.ok();
     }
 }

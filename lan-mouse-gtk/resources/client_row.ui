@@ -66,23 +66,6 @@
 				</child>
 			</object>
 		</child>
-		<!-- position -->
-		<child>
-			<object class="AdwComboRow" id="position">
-				<property name="title" translatable="yes">position</property>
-				<property name="tooltip-text" translatable="yes">Which edge of your screen crosses to this machine. Move the mouse past this edge to switch control.</property>
-				<property name="model">
-					<object class="GtkStringList">
-						<items>
-							<item>Left</item>
-							<item>Right</item>
-							<item>Top</item>
-							<item>Bottom</item>
-						</items>
-					</object>
-				</property>
-			</object>
-		</child>
 		<!-- send files -->
 		<child>
 			<object class="AdwActionRow" id="send_files_row">
