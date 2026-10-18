@@ -886,7 +886,13 @@ mod tests {
         let (_req_tx, request_rx) = channel();
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
         let (alive_tx, _alive_rx) = channel();
-        let conn = LanMouseConnection::new(cert, ClientManager::default(), alive_tx);
+        let conn = LanMouseConnection::new(
+            cert,
+            ClientManager::default(),
+            Default::default(),
+            channel().0,
+            alive_tx,
+        );
         let task = CaptureTask {
             active_client: None,
             backend: Some(Backend::Dummy),

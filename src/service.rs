@@ -19,6 +19,7 @@ use lan_mouse_share::{
     ClipboardSyncMode, EdgePosition, FileOfferExpiredReason as ShareFileOfferExpiredReason,
     ShareEvent, ShareManager,
 };
+use local_channel::mpsc::{Receiver, channel};
 use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -119,6 +120,8 @@ pub struct Service {
     /// (emulation-availability) flag flips, so the per-client "controllable"
     /// indicator can be rebroadcast to the frontend.
     alive_rx: local_channel::mpsc::Receiver<ClientHandle>,
+    /// fingerprints of peers we refused to connect to
+    rejected_peers: Receiver<String>,
 }
 
 /// Minimum spacing between peer-triggered locks; further `LockAll`s from peers
@@ -153,7 +156,14 @@ impl Service {
         // notifies the service loop when a client's pong `alive` flag
         // flips, so the "controllable" indicator is rebroadcast
         let (alive_tx, alive_rx) = local_channel::mpsc::channel();
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), alive_tx);
+        let (rejected_tx, rejected_peers) = channel();
+        let conn = LanMouseConnection::new(
+            cert.clone(),
+            client_manager.clone(),
+            authorized_keys.clone(),
+            rejected_tx,
+            alive_tx,
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -227,6 +237,7 @@ impl Service {
             active_control: None,
             share_desired: Default::default(),
             alive_rx,
+            rejected_peers,
         };
         Ok(service)
     }
@@ -263,6 +274,10 @@ impl Service {
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 event = self.discovery.event() => self.handle_discovery_event(event),
                 _ = resolve_retry.tick() => self.retry_unresolved_clients(),
+                fingerprint = self.rejected_peers.recv() => {
+                    let fingerprint = fingerprint.expect("channel closed");
+                    self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
+                }
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
