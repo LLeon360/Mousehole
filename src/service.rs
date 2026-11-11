@@ -754,12 +754,18 @@ impl Service {
             }
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
+                    let changed = self.port != port;
                     self.port = port;
                     // keep the data-plane listener on the same port as the input plane
                     self.share.change_port(port);
                     // and re-advertise so peers discover the new port over mDNS
                     self.discovery.change_port(port);
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
+                    // keep a port set in the window across restarts
+                    if changed {
+                        self.config.set_port(port);
+                        self.save_config();
+                    }
                 }
                 Err(e) => self
                     .notify_frontend(FrontendEvent::PortChanged(self.port, Some(format!("{e}")))),
