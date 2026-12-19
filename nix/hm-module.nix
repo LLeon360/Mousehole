@@ -5,18 +5,18 @@ self: {
   ...
 }:
 with lib; let
-  cfg = config.programs.lan-mouse;
+  cfg = config.programs.mousehole;
   defaultPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
   tomlFormat = pkgs.formats.toml {};
 in {
-  options.programs.lan-mouse = with types; {
-    enable = mkEnableOption "Whether or not to enable lan-mouse.";
+  options.programs.mousehole = with types; {
+    enable = mkEnableOption "Whether or not to enable mousehole.";
     package = mkOption {
       type = with types; nullOr package;
       default = defaultPackage;
-      defaultText = literalExpression "inputs.lan-mouse.packages.${pkgs.stdenv.hostPlatform.system}.default";
+      defaultText = literalExpression "inputs.mousehole.packages.${pkgs.stdenv.hostPlatform.system}.default";
       description = ''
-        The lan-mouse package to use.
+        The mousehole package to use.
 
         By default, this option will use the `packages.default` as exposed by this flake.
       '';
@@ -24,30 +24,30 @@ in {
     systemd = mkOption {
       type = types.bool;
       default = pkgs.stdenv.hostPlatform.isLinux;
-      description = "Whether to enable to systemd service for lan-mouse on linux.";
+      description = "Whether to enable to systemd service for mousehole on linux.";
     };
     launchd = mkOption {
       type = types.bool;
       default = pkgs.stdenv.hostPlatform.isDarwin;
-      description = "Whether to enable to launchd service for lan-mouse on macOS.";
+      description = "Whether to enable to launchd service for mousehole on macOS.";
     };
     settings = lib.mkOption {
       inherit (tomlFormat) type;
       default = {};
       example = builtins.fromTOML (builtins.readFile (self + /config.toml));
       description = ''
-        Optional configuration written to {file}`$XDG_CONFIG_HOME/lan-mouse/config.toml`.
+        Optional configuration written to {file}`$XDG_CONFIG_HOME/mousehole/config.toml`.
 
-        See <https://github.com/feschber/lan-mouse/> for
+        See <https://github.com/LLeon360/Mousehole/> for
         available options and documentation.
       '';
     };
   };
 
   config = mkIf cfg.enable {
-    systemd.user.services.lan-mouse = lib.mkIf cfg.systemd {
+    systemd.user.services.mousehole = lib.mkIf cfg.systemd {
       Unit = {
-        Description = "Systemd service for Lan Mouse";
+        Description = "Systemd service for Mousehole";
         Requires = ["graphical-session.target"];
       };
       Service = {
@@ -60,7 +60,7 @@ in {
       ];
     };
 
-    launchd.agents.lan-mouse = lib.mkIf cfg.launchd {
+    launchd.agents.mousehole = lib.mkIf cfg.launchd {
       enable = true;
       config = {
         ProgramArguments = [
@@ -75,7 +75,7 @@ in {
       cfg.package
     ];
 
-    xdg.configFile."lan-mouse/config.toml" = lib.mkIf (cfg.settings != {}) {
+    xdg.configFile."mousehole/config.toml" = lib.mkIf (cfg.settings != {}) {
       source = tomlFormat.generate "config.toml" cfg.settings;
     };
   };

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- for packaging: /usr/lib/firewalld/services/mousehole.xml -->
+<!-- configure manually: /etc/firewalld/services/mousehole.xml -->
+<service>
+  <short>Mousehole</short>
+  <description>mouse and keyboard sharing via LAN</description>
+  <port port="4242" protocol="udp"/>
+  <port port="4242" protocol="tcp"/>
+</service>

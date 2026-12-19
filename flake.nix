@@ -1,5 +1,5 @@
 {
-  description = "Nix Flake for lan-mouse";
+  description = "Nix Flake for mousehole";
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     rust-overlay = {
@@ -79,11 +79,11 @@
             cargo = rustToolchainForBuild;
             rustc = rustToolchainForBuild;
           };
-          lan-mouse = pkgs.callPackage ./nix { rustPlatform = customRustPlatform; };
+          mousehole = pkgs.callPackage ./nix { rustPlatform = customRustPlatform; };
         in
         {
-          default = lan-mouse;
-          inherit lan-mouse;
+          default = mousehole;
+          inherit mousehole;
         }
       );
       devShells = forEachPkgs (

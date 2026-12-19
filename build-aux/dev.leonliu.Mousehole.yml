@@ -27,23 +27,23 @@ finish-args:
   - "--share=network"
   - "--filesystem=xdg-config"
   - "--env=RUST_BACKTRACE=1"
-  - "--env=RUST_LOG=lan-mouse=debug"
+  - "--env=RUST_LOG=mousehole=debug"
   - "--env=GTK_PATH=/app/lib/gtk-4.0"
 
 modules:
-  - name: lan-mouse
+  - name: mousehole
     buildsystem: simple
     build-options:
       build-args:
         - "--share=network"
       append-path: /usr/lib/sdk/rust-stable/bin
       env:
-        CARGO_HOME: /run/build/lan-mouse/cargo
+        CARGO_HOME: /run/build/mousehole/cargo
     build-commands:
       - cargo fetch --manifest-path Cargo.toml --verbose
       - cargo build
       - install -Dm0755 target/debug/mousehole /app/bin/mousehole
-      - install -Dm0644 lan-mouse-gtk/resources/dev.leonliu.Mousehole.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      - install -Dm0644 mousehole-gtk/resources/dev.leonliu.Mousehole.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
       - install -Dm0644 dev.leonliu.Mousehole.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
     sources:
       - type: dir

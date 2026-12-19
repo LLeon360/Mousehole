@@ -2,9 +2,9 @@ use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto;
 use crate::listen::VerifyPeerCertificateFn;
-use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
+use mousehole_ipc::{ClientHandle, DEFAULT_PORT};
+use mousehole_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use rustls::pki_types::CertificateDer;
 use std::{
     cell::RefCell,
@@ -29,7 +29,7 @@ use webrtc_dtls::{
 use webrtc_util::Conn;
 
 #[derive(Debug, Error)]
-pub(crate) enum LanMouseConnectionError {
+pub(crate) enum ConnectionError {
     #[error(transparent)]
     Bind(#[from] io::Error),
     #[error(transparent)]
@@ -75,7 +75,7 @@ async fn connect(
     addr: SocketAddr,
     cert: Certificate,
     authorized_keys: Option<Arc<RwLock<HashMap<String, String>>>>,
-) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
+) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, ConnectionError)> {
     log::info!("connecting to {addr} ...");
     let conn = Arc::new(
         UdpSocket::bind("0.0.0.0:0")
@@ -102,11 +102,11 @@ async fn connect(
     };
     let timeout = tokio::time::sleep(DEFAULT_CONNECTION_TIMEOUT);
     tokio::select! {
-        _ = timeout => Err((addr, LanMouseConnectionError::Timeout)),
+        _ = timeout => Err((addr, ConnectionError::Timeout)),
         result = DTLSConn::new(conn, config, true, None) => match result {
             Ok(dtls_conn) => Ok((Arc::new(dtls_conn), addr)),
             Err(e) => match rejected.get() {
-                Some(fp) => Err((addr, LanMouseConnectionError::Unauthorized(fp.clone()))),
+                Some(fp) => Err((addr, ConnectionError::Unauthorized(fp.clone()))),
                 None => Err((addr, e.into())),
             },
         }
@@ -141,19 +141,19 @@ async fn connect_any(
     cert: Certificate,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
     rejected_tx: Sender<String>,
-) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), LanMouseConnectionError> {
+) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), ConnectionError> {
     let mut joinset = JoinSet::new();
     for &addr in addrs {
         joinset.spawn_local(connect(addr, cert.clone(), Some(authorized_keys.clone())));
     }
     loop {
         match joinset.join_next().await {
-            None => return Err(LanMouseConnectionError::NotConnected),
+            None => return Err(ConnectionError::NotConnected),
             Some(r) => match r.expect("join error") {
                 Ok(conn) => return Ok(conn),
                 Err((a, e)) => {
                     log::warn!("failed to connect to {a}: `{e}`");
-                    if let LanMouseConnectionError::Unauthorized(fingerprint) = e {
+                    if let ConnectionError::Unauthorized(fingerprint) = e {
                         rejected_tx.send(fingerprint).expect("channel closed");
                     }
                 }
@@ -162,7 +162,7 @@ async fn connect_any(
     }
 }
 
-pub(crate) struct LanMouseConnection {
+pub(crate) struct ClientConnections {
     cert: Certificate,
     client_manager: ClientManager,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -178,7 +178,7 @@ pub(crate) struct LanMouseConnection {
     alive_tx: Sender<ClientHandle>,
 }
 
-impl LanMouseConnection {
+impl ClientConnections {
     pub(crate) fn new(
         cert: Certificate,
         client_manager: ClientManager,
@@ -232,7 +232,7 @@ impl LanMouseConnection {
         &self,
         event: ProtoEvent,
         handle: ClientHandle,
-    ) -> Result<(), LanMouseConnectionError> {
+    ) -> Result<(), ConnectionError> {
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
         let buf = &buf[..len];
         if let Some(addr) = self.client_manager.active_addr(handle) {
@@ -242,7 +242,7 @@ impl LanMouseConnection {
             };
             if let Some(conn) = conn {
                 if !self.client_manager.alive(handle) {
-                    return Err(LanMouseConnectionError::TargetEmulationDisabled);
+                    return Err(ConnectionError::TargetEmulationDisabled);
                 }
                 match conn.send(buf).await {
                     Ok(_) => {}
@@ -260,7 +260,7 @@ impl LanMouseConnection {
                         // down; report it so the caller can release the grab
                         // on this frame instead of falsely treating the event
                         // as delivered.
-                        return Err(LanMouseConnectionError::NotConnected);
+                        return Err(ConnectionError::NotConnected);
                     }
                 }
                 log::trace!("{event} >->->->->- {addr}");
@@ -286,7 +286,7 @@ impl LanMouseConnection {
                 self.alive_tx.clone(),
             ));
         }
-        Err(LanMouseConnectionError::NotConnected)
+        Err(ConnectionError::NotConnected)
     }
 }
 
@@ -302,7 +302,7 @@ async fn connect_to_handle(
     rejected_tx: Sender<String>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     alive_tx: Sender<ClientHandle>,
-) -> Result<(), LanMouseConnectionError> {
+) -> Result<(), ConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
     if let Some(addrs) = client_manager.get_ips(handle) {
@@ -355,7 +355,7 @@ async fn connect_to_handle(
         return Ok(());
     }
     connecting.lock().await.remove(&handle);
-    Err(LanMouseConnectionError::NotConnected)
+    Err(ConnectionError::NotConnected)
 }
 
 async fn ping_pong(
@@ -453,7 +453,7 @@ async fn disconnect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listen::{LanMouseListener, ListenEvent};
+    use crate::listen::{ListenEvent, PeerListener};
     use futures::StreamExt;
 
     /// The edge-cross gate must refuse only clients we have *confirmed*
@@ -465,7 +465,7 @@ mod tests {
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
         let client_manager = ClientManager::default();
         let (alive_tx, _alive_rx) = channel();
-        let conn = LanMouseConnection::new(
+        let conn = ClientConnections::new(
             cert,
             client_manager.clone(),
             Default::default(),
@@ -523,14 +523,14 @@ mod tests {
 
     /// A listener on a free local port that authorizes nobody, with its address
     /// and certificate fingerprint.
-    async fn listener_without_authorized_keys() -> (LanMouseListener, SocketAddr, String) {
+    async fn listener_without_authorized_keys() -> (PeerListener, SocketAddr, String) {
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
         let fingerprint = crypto::certificate_fingerprint(&cert);
         let port = std::net::UdpSocket::bind("127.0.0.1:0")
             .and_then(|s| s.local_addr())
             .expect("free port")
             .port();
-        let listener = LanMouseListener::new(port, cert, Default::default())
+        let listener = PeerListener::new(port, cert, Default::default())
             .await
             .expect("listener");
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -544,7 +544,7 @@ mod tests {
                 let (_listener, addr, fingerprint) = listener_without_authorized_keys().await;
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
                 match connect(addr, cert, Some(Default::default())).await {
-                    Err((_, LanMouseConnectionError::Unauthorized(fp))) => {
+                    Err((_, ConnectionError::Unauthorized(fp))) => {
                         assert_eq!(fp, fingerprint)
                     }
                     Err((_, e)) => panic!("unexpected error: {e}"),

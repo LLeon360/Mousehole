@@ -182,14 +182,14 @@ fn request_macos_emulation_permissions() -> Result<(), MacOSEmulationCreationErr
 /// NOTE: type-checked for `aarch64-apple-darwin` but not yet runtime-verified
 /// on Apple hardware — these two preflights are exactly what construction
 /// already trusts, so if posting can still fail while they return `true`, the
-/// diagnostic logging in `lan_mouse::emulation` will surface it.
+/// diagnostic logging in `mousehole::emulation` will surface it.
 pub(crate) fn can_post_events() -> bool {
     request_accessibility_permission() && request_input_control_permission()
 }
 
 fn request_accessibility_permission() -> bool {
     // Silent check. The GUI owns the one-time user-visible prompt at
-    // startup (see lan_mouse_gtk::macos_privacy).
+    // startup (see mousehole_gtk::macos_privacy).
     unsafe { AXIsProcessTrusted() }
 }
 
@@ -285,7 +285,7 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
 /// hardware-faithful and safe for every app — no VM/bundle-id detection is
 /// required. See issue #450 and https://developer.apple.com/forums/thread/766014
 fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
-    // Device-dependent left/right modifier bits (IOLLEvent.h). lan-mouse collapses
+    // Device-dependent left/right modifier bits (IOLLEvent.h). mousehole collapses
     // left and right modifiers into a single mask, so we emit the left-hand device
     // bit; AltGr (Mod5 / ISO_Level3_Shift) is physically the right Alt, so it maps
     // to the right Option bit.

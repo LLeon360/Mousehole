@@ -1,6 +1,6 @@
 //! LAN peer discovery over mDNS / DNS-SD.
 //!
-//! Each daemon advertises a `_lan-mouse._udp.local.` service on its input/data
+//! Each daemon advertises a `_mousehole._udp.local.` service on its input/data
 //! plane port, carrying its public-key fingerprint, a human-readable name and
 //! the build's short commit in TXT records. It simultaneously browses for the
 //! same service type so peers on the same link show up automatically — removing
@@ -15,9 +15,9 @@ use std::{collections::HashMap, net::IpAddr};
 
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 
-/// mDNS service type for Lan Mouse. The service-name label (`_lan-mouse`) is 10
-/// bytes, within the 15-byte limit mandated by RFC 6763 / enforced by `mdns-sd`.
-const SERVICE_TYPE: &str = "_lan-mouse._udp.local.";
+/// mDNS service type for Mousehole. The name may be at most 15 bytes
+/// (RFC 6763).
+const SERVICE_TYPE: &str = "_mousehole._udp.local.";
 
 /// TXT record keys.
 const TXT_FINGERPRINT: &str = "fp";
@@ -94,7 +94,7 @@ impl Discovery {
         // when two machines happen to share a hostname; the fingerprint is the
         // stable identity, so derive the suffix from it.
         let fp_compact: String = fingerprint.chars().filter(|c| *c != ':').take(12).collect();
-        let host_name = format!("lan-mouse-{fp_compact}.local.");
+        let host_name = format!("mousehole-{fp_compact}.local.");
 
         let info = Self::service_info(instance_name, &host_name, &properties, port)?;
         daemon.register(info)?;
@@ -232,7 +232,7 @@ mod tests {
     /// Two daemons on the same host should discover each other over real mDNS,
     /// each filtering out its own advertisement. Ignored by default because it
     /// needs a multicast-capable network interface (not guaranteed in CI
-    /// sandboxes); run with `cargo test -p lan-mouse -- --ignored`.
+    /// sandboxes); run with `cargo test -p mousehole -- --ignored`.
     #[tokio::test]
     #[ignore = "requires a multicast-capable interface; run with --ignored"]
     async fn two_instances_discover_each_other() {

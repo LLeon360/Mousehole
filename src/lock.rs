@@ -2,7 +2,7 @@
 //!
 //! Each platform shells out to its native lock command. This is intentionally
 //! a fixed, per-OS list of well-known commands — never a value derived from the
-//! network — so a peer's [`LockAll`](lan_mouse_share::DataMsg::LockAll) request
+//! network — so a peer's [`LockAll`](mousehole_share::DataMsg::LockAll) request
 //! can only lock the screen, not run arbitrary programs. If no candidate
 //! succeeds (or the platform is unsupported) we log and no-op, matching the
 //! issue's acceptance criteria.

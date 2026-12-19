@@ -186,7 +186,7 @@ pub fn rustls_server_config(
             .with_single_cert(chain, key)?;
     // advertise data-plane heartbeat capability; older peers omit it and
     // negotiation yields no protocol, disabling the heartbeat toward them.
-    config.alpn_protocols = vec![lan_mouse_share::channel::DATA_PLANE_ALPN.to_vec()];
+    config.alpn_protocols = vec![mousehole_share::channel::DATA_PLANE_ALPN.to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -206,7 +206,7 @@ pub fn rustls_client_config(
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(chain, key)?;
     // advertise data-plane heartbeat capability; see server config.
-    config.alpn_protocols = vec![lan_mouse_share::channel::DATA_PLANE_ALPN.to_vec()];
+    config.alpn_protocols = vec![mousehole_share::channel::DATA_PLANE_ALPN.to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -238,10 +238,10 @@ pub(crate) fn generate_key_and_cert(path: &Path) -> Result<Certificate, Error> {
     // material, so the secret is never momentarily exposed at a broad ACL.
     // Fail closed: on error, remove the file rather than leave a private key
     // that other local users might read.
-    if let Err(e) = restrict_key_file_permissions(path, &f) {
+    if let Err(e) = restrict_key_file_permissions(path) {
         drop(f);
         let _ = fs::remove_file(path);
-        return Err(e);
+        return Err(e.into());
     }
     let mut writer = BufWriter::new(f);
     // Flush explicitly: BufWriter's Drop swallows flush errors, which would let
@@ -259,45 +259,16 @@ pub(crate) fn generate_key_and_cert(path: &Path) -> Result<Certificate, Error> {
     Ok(cert)
 }
 
-/// Restrict the freshly-created private-key file so only the current user can
-/// read it: mode `0o400` on Unix, an explicit owner-only DACL on Windows.
+/// Make the private key file readable by the current user only.
 #[cfg(unix)]
-fn restrict_key_file_permissions(_path: &Path, file: &File) -> Result<(), Error> {
-    let mut perm = file.metadata()?.permissions();
-    perm.set_mode(0o400); /* r-- --- --- */
-    file.set_permissions(perm)?;
-    Ok(())
+pub(crate) fn restrict_key_file_permissions(path: &Path) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400))
 }
 
-/// Restrict the private-key file to the current user via an explicit,
-/// inheritance-protected DACL.
-///
-/// Verified to compile against `windows-sys` but the resulting ACL still needs
-/// checking on real Windows hardware.
+/// Make the private key file readable by the current user only.
 #[cfg(windows)]
-fn restrict_key_file_permissions(path: &Path, _file: &File) -> Result<(), Error> {
-    windows_permissions::restrict_to_current_user(path).map_err(|e| {
-        // Not silent: surface the failure loudly. The caller removes the file
-        // so we never leave a world-readable private key on disk.
-        log::warn!(
-            "could not restrict private-key file ACL to the current user ({e}); \
-             the key file will be removed to avoid leaving it readable by other \
-             local users"
-        );
-        Error::Io(e)
-    })
-}
-
-/// Fallback for targets that are neither Unix nor Windows. Lan Mouse only
-/// supports Linux/macOS (Unix) and Windows, so this should be unreachable; it
-/// exists so the workspace still builds elsewhere without silently persisting
-/// an unprotected key.
-#[cfg(not(any(unix, windows)))]
-fn restrict_key_file_permissions(_path: &Path, _file: &File) -> Result<(), Error> {
-    Err(Error::Io(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "restricting private-key file permissions is not implemented on this platform",
-    )))
+pub(crate) fn restrict_key_file_permissions(path: &Path) -> io::Result<()> {
+    windows_permissions::restrict_to_current_user(path)
 }
 
 #[cfg(windows)]
@@ -397,8 +368,8 @@ mod windows_permissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lan_mouse_share::channel;
-    use lan_mouse_share::protocol::{DataMsg, read_frame, write_frame};
+    use mousehole_share::channel;
+    use mousehole_share::protocol::{DataMsg, read_frame, write_frame};
     use std::net::{Ipv4Addr, SocketAddr};
 
     fn test_cert() -> Certificate {

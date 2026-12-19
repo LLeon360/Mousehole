@@ -3,7 +3,7 @@
 # Compile-gate for the macOS-only code without a Mac (or paid macOS CI).
 #
 # The GTK frontend's menu-bar / tray integration is a raw `objc_msgSend` FFI
-# module (lan-mouse-gtk/src/macos_status_item.rs) gated behind
+# module (mousehole-gtk/src/macos_status_item.rs) gated behind
 # `cfg(target_os = "macos")`, so it never builds on Linux/Windows CI. This
 # script cross-*checks* it against the Apple targets: `cargo check`/`clippy`
 # type-check the macOS-gated code (selectors, argument/return types, the
@@ -16,8 +16,8 @@
 # What it does NOT catch: runtime behavior (popover presentation, the drag
 # session, pasteboard reads). That still requires real Apple hardware.
 #
-# Scope: only `lan-mouse-gtk` (+ its pure-Rust deps). Other crates with macOS
-# code (e.g. lan-mouse-share, input-capture, input-emulation) pull C deps such
+# Scope: only `mousehole-gtk` (+ its pure-Rust deps). Other crates with macOS
+# code (e.g. mousehole-share, input-capture, input-emulation) pull C deps such
 # as `ring`/`libz-sys` whose build scripts invoke the host `cc` with `-arch
 # arm64`, which a non-Apple toolchain can't honor — so they can't be
 # cross-checked this way and are intentionally excluded.
@@ -25,7 +25,7 @@
 # Run from the repo root: `bash scripts/check-macos.sh`
 set -euo pipefail
 
-CRATE="lan-mouse-gtk"
+CRATE="mousehole-gtk"
 TARGETS=("aarch64-apple-darwin" "x86_64-apple-darwin")
 
 export PKG_CONFIG_ALLOW_CROSS=1

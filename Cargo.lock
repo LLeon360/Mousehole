@@ -1732,7 +1732,7 @@ dependencies = [
 
 [[package]]
 name = "input-capture"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "ashpd",
  "async-trait",
@@ -1761,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "input-emulation"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "ashpd",
  "async-trait",
@@ -1787,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "input-event"
-version = "0.4.0"
+version = "0.1.0"
 dependencies = [
  "futures-core",
  "log",
@@ -1921,79 +1921,6 @@ dependencies = [
  "serde",
  "tokio",
  "zbus",
-]
-
-[[package]]
-name = "lan-mouse-cli"
-version = "0.3.0"
-dependencies = [
- "clap",
- "futures",
- "lan-mouse-ipc",
- "log",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
-name = "lan-mouse-gtk"
-version = "0.3.0"
-dependencies = [
- "async-channel",
- "glib-build-tools",
- "gtk4",
- "hostname",
- "ksni",
- "lan-mouse-ipc",
- "libadwaita",
- "log",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
-name = "lan-mouse-ipc"
-version = "0.3.0"
-dependencies = [
- "futures",
- "log",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.18",
- "tokio",
- "tokio-stream",
-]
-
-[[package]]
-name = "lan-mouse-proto"
-version = "0.3.0"
-dependencies = [
- "input-event",
- "num_enum",
- "paste",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "lan-mouse-share"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "bincode",
- "clipboard-win",
- "futures",
- "local-channel",
- "log",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "rustls",
- "serde",
- "sha2",
- "thiserror 2.0.18",
- "tokio",
- "tokio-rustls",
 ]
 
 [[package]]
@@ -2182,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "mousehole"
-version = "0.11.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "env_logger",
@@ -2191,15 +2118,15 @@ dependencies = [
  "input-capture",
  "input-emulation",
  "input-event",
- "lan-mouse-cli",
- "lan-mouse-gtk",
- "lan-mouse-ipc",
- "lan-mouse-proto",
- "lan-mouse-share",
  "libc",
  "local-channel",
  "log",
  "mdns-sd",
+ "mousehole-cli",
+ "mousehole-gtk",
+ "mousehole-ipc",
+ "mousehole-proto",
+ "mousehole-share",
  "notify",
  "rcgen",
  "rustls",
@@ -2216,6 +2143,79 @@ dependencies = [
  "webrtc-dtls",
  "webrtc-util",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mousehole-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures",
+ "log",
+ "mousehole-ipc",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
+name = "mousehole-gtk"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "glib-build-tools",
+ "gtk4",
+ "hostname",
+ "ksni",
+ "libadwaita",
+ "log",
+ "mousehole-ipc",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
+name = "mousehole-ipc"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "mousehole-proto"
+version = "0.1.0"
+dependencies = [
+ "input-event",
+ "num_enum",
+ "paste",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "mousehole-share"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "bincode",
+ "clipboard-win",
+ "futures",
+ "local-channel",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "rustls",
+ "serde",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

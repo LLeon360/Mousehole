@@ -61,7 +61,7 @@ fn get_token_file_path() -> PathBuf {
             PathBuf::from(home).join(".cache")
         });
 
-    cache_dir.join("lan-mouse").join("remote-desktop.token")
+    cache_dir.join("mousehole").join("remote-desktop.token")
 }
 
 /// Read the RemoteDesktop token from file

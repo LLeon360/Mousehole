@@ -1,0 +1,23 @@
+[package]
+name = "mousehole-cli"
+description = "Command line frontend for Mousehole"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures = "0.3.30"
+mousehole-ipc = { path = "../mousehole-ipc" }
+clap = { version = "4.4.11", features = ["derive"] }
+log = "0.4.20"
+thiserror = "2.0.0"
+tokio = { version = "1.32.0", features = [
+    "io-util",
+    "io-std",
+    "macros",
+    "net",
+    "rt",
+    "time",
+] }

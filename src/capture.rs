@@ -10,13 +10,13 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_ipc::DeviceLostReason;
-use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
+use mousehole_ipc::DeviceLostReason;
+use mousehole_proto::ProtoEvent;
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::{LanMouseConnection, LanMouseConnectionError};
+use crate::connect::{ClientConnections, ConnectionError};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -84,7 +84,7 @@ enum CaptureRequest {
 impl Capture {
     pub(crate) fn new(
         backend: Option<input_capture::Backend>,
-        conn: LanMouseConnection,
+        conn: ClientConnections,
         release_bind: Vec<scancode::Linux>,
         return_bind: Vec<scancode::Linux>,
     ) -> Self {
@@ -132,7 +132,7 @@ impl Capture {
     pub(crate) fn create(
         &self,
         handle: CaptureHandle,
-        pos: lan_mouse_ipc::Position,
+        pos: mousehole_ipc::Position,
         capture_type: CaptureType,
     ) {
         let pos = to_capture_pos(pos);
@@ -194,7 +194,7 @@ struct CaptureTask {
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
-    conn: LanMouseConnection,
+    conn: ClientConnections,
     /// per-client instant until which we refuse to (re)cross onto a client
     /// that just failed to accept input (unreachable / unresolved / dropped
     /// mid-handshake). Without this, the pointer hitting the edge of an
@@ -610,9 +610,7 @@ impl CaptureTask {
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
             let reason = match e {
-                LanMouseConnectionError::TargetEmulationDisabled => {
-                    DeviceLostReason::EmulationUnavailable
-                }
+                ConnectionError::TargetEmulationDisabled => DeviceLostReason::EmulationUnavailable,
                 // The handshake hadn't been acknowledged yet — usually the peer
                 // is offline / unreachable (wrong address, powered off), though
                 // it can also be a reachable peer dropping mid-handshake. We
@@ -809,12 +807,12 @@ enum State {
     Sending,
 }
 
-fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
+fn to_capture_pos(pos: mousehole_ipc::Position) -> input_capture::Position {
     match pos {
-        lan_mouse_ipc::Position::Left => input_capture::Position::Left,
-        lan_mouse_ipc::Position::Right => input_capture::Position::Right,
-        lan_mouse_ipc::Position::Top => input_capture::Position::Top,
-        lan_mouse_ipc::Position::Bottom => input_capture::Position::Bottom,
+        mousehole_ipc::Position::Left => input_capture::Position::Left,
+        mousehole_ipc::Position::Right => input_capture::Position::Right,
+        mousehole_ipc::Position::Top => input_capture::Position::Top,
+        mousehole_ipc::Position::Bottom => input_capture::Position::Bottom,
     }
 }
 
@@ -833,12 +831,12 @@ fn bind_triggered(
     !bind.is_empty() && keys_pressed(bind)
 }
 
-fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
+fn to_proto_pos(pos: input_capture::Position) -> mousehole_proto::Position {
     match pos {
-        input_capture::Position::Left => lan_mouse_proto::Position::Left,
-        input_capture::Position::Right => lan_mouse_proto::Position::Right,
-        input_capture::Position::Top => lan_mouse_proto::Position::Top,
-        input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
+        input_capture::Position::Left => mousehole_proto::Position::Left,
+        input_capture::Position::Right => mousehole_proto::Position::Right,
+        input_capture::Position::Top => mousehole_proto::Position::Top,
+        input_capture::Position::Bottom => mousehole_proto::Position::Bottom,
     }
 }
 
@@ -886,7 +884,7 @@ mod tests {
         let (_req_tx, request_rx) = channel();
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
         let (alive_tx, _alive_rx) = channel();
-        let conn = LanMouseConnection::new(
+        let conn = ClientConnections::new(
             cert,
             ClientManager::default(),
             Default::default(),

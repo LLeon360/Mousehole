@@ -1,10 +1,10 @@
 use crate::config::local_commit;
-use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::listen::{ListenEvent, ListenerCreationError, PeerListener};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
 use input_event::Event;
-use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
+use mousehole_proto::{Position, ProtoEvent};
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -37,7 +37,7 @@ pub(crate) enum EmulationEvent {
         /// address of the connection
         addr: SocketAddr,
         /// position of the connection
-        pos: lan_mouse_ipc::Position,
+        pos: mousehole_ipc::Position,
         /// certificate fingerprint of the connection
         fingerprint: String,
     },
@@ -74,10 +74,7 @@ enum EmulationRequest {
 }
 
 impl Emulation {
-    pub(crate) fn new(
-        backend: Option<input_emulation::Backend>,
-        listener: LanMouseListener,
-    ) -> Self {
+    pub(crate) fn new(backend: Option<input_emulation::Backend>, listener: PeerListener) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -130,7 +127,7 @@ impl Emulation {
 }
 
 struct ListenTask {
-    listener: LanMouseListener,
+    listener: PeerListener,
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
@@ -447,12 +444,12 @@ impl EmulationTask {
     }
 }
 
-fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
+fn to_ipc_pos(pos: Position) -> mousehole_ipc::Position {
     match pos {
-        Position::Left => lan_mouse_ipc::Position::Left,
-        Position::Right => lan_mouse_ipc::Position::Right,
-        Position::Top => lan_mouse_ipc::Position::Top,
-        Position::Bottom => lan_mouse_ipc::Position::Bottom,
+        Position::Left => mousehole_ipc::Position::Left,
+        Position::Right => mousehole_ipc::Position::Right,
+        Position::Top => mousehole_ipc::Position::Top,
+        Position::Bottom => mousehole_ipc::Position::Bottom,
     }
 }
 

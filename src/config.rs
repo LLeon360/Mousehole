@@ -1,11 +1,12 @@
 use crate::capture_test::TestCaptureArgs;
+use crate::crypto;
 use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::env::{self, VarError};
+use std::env::VarError;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::Write;
@@ -16,8 +17,8 @@ use thiserror::Error;
 use toml;
 use toml_edit::{self, DocumentMut};
 
-use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use mousehole_cli::CliArgs;
+use mousehole_ipc::{DEFAULT_PORT, Position};
 
 use input_event::scancode::{
     self,
@@ -29,7 +30,7 @@ use shadow_rs::shadow;
 shadow!(build);
 
 /// Local build's 8-byte ASCII short commit hash, suitable for use
-/// in [`lan_mouse_proto::ProtoEvent::Hello`]. Pads with `'?'` if
+/// in [`mousehole_proto::ProtoEvent::Hello`]. Pads with `'?'` if
 /// shadow_rs returns an unexpected length so the field is always
 /// well-formed on the wire.
 pub fn local_commit() -> [u8; 8] {
@@ -41,24 +42,7 @@ pub fn local_commit() -> [u8; 8] {
 }
 
 const CONFIG_FILE_NAME: &str = "config.toml";
-const CERT_FILE_NAME: &str = "lan-mouse.pem";
-
-fn default_path() -> Result<PathBuf, VarError> {
-    #[cfg(unix)]
-    let default_path = {
-        let xdg_config_home =
-            env::var("XDG_CONFIG_HOME").unwrap_or(format!("{}/.config", env::var("HOME")?));
-        format!("{xdg_config_home}/lan-mouse/")
-    };
-
-    #[cfg(not(unix))]
-    let default_path = {
-        let app_data =
-            env::var("LOCALAPPDATA").unwrap_or(format!("{}/.config", env::var("USERPROFILE")?));
-        format!("{app_data}\\lan-mouse\\")
-    };
-    Ok(PathBuf::from(default_path))
-}
+const CERT_FILE_NAME: &str = "mousehole.pem";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 struct ConfigToml {
@@ -105,7 +89,7 @@ impl ConfigToml {
 #[derive(Parser, Debug)]
 #[command(author, version=build::CLAP_LONG_VERSION, about, long_about = None)]
 struct Args {
-    /// the listen port for lan-mouse
+    /// the listen port for mousehole
     #[arg(short, long)]
     port: Option<u16>,
 
@@ -140,7 +124,7 @@ pub enum Command {
     TestEmulation(TestEmulationArgs),
     /// test input capture
     TestCapture(TestCaptureArgs),
-    /// Lan Mouse commandline interface
+    /// Mousehole commandline interface
     Cli(CliArgs),
     /// run in daemon mode
     Daemon,
@@ -370,6 +354,45 @@ pub enum ConfigError {
     Watcher(#[from] notify::Error),
 }
 
+/// Folder used by Lan Mouse, and by Mousehole before it had its own.
+const LEGACY_CONFIG_DIR: &str = "lan-mouse";
+
+/// Files taken over from [`LEGACY_CONFIG_DIR`], with their names here. Keeping the
+/// certificate means other computers still recognise this one after the move.
+const LEGACY_FILES: [(&str, &str); 3] = [
+    ("config.toml", CONFIG_FILE_NAME),
+    ("lan-mouse.pem", CERT_FILE_NAME),
+    ("gtk-theme", "gtk-theme"),
+];
+
+/// Copy an existing configuration into `dir` the first time Mousehole runs, leaving
+/// the original alone. Does nothing once `dir` exists.
+fn import_legacy_config(legacy_dir: &Path, dir: &Path) -> Result<(), io::Error> {
+    if dir.exists() || !legacy_dir.join("config.toml").exists() {
+        return Ok(());
+    }
+    // Fill a temporary folder and rename it, so that an interrupted copy cannot
+    // leave a half-filled folder that later runs would accept.
+    let partial = dir.with_extension("import");
+    if partial.exists() {
+        fs::remove_dir_all(&partial)?;
+    }
+    fs::create_dir_all(&partial)?;
+    for (from, to) in LEGACY_FILES {
+        let from = legacy_dir.join(from);
+        if from.exists() {
+            fs::copy(from, partial.join(to))?;
+        }
+    }
+    let cert = partial.join(CERT_FILE_NAME);
+    if cert.exists() {
+        crypto::restrict_key_file_permissions(&cert)?;
+    }
+    fs::rename(&partial, dir)?;
+    log::info!("imported the configuration in {legacy_dir:?} into {dir:?}");
+    Ok(())
+}
+
 const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
     [KeyLeftCtrl, KeyLeftShift, KeyLeftMeta, KeyLeftAlt];
 
@@ -377,11 +400,17 @@ impl Config {
     pub fn new() -> Result<Self, ConfigError> {
         let args = Args::parse();
 
+        let default_dir = mousehole_ipc::config_dir()?;
+        let legacy_dir = mousehole_ipc::config_base_dir()?.join(LEGACY_CONFIG_DIR);
+        if let Err(e) = import_legacy_config(&legacy_dir, &default_dir) {
+            log::warn!("could not import the configuration in {legacy_dir:?}: {e}");
+        }
+
         // --config <file> overrules default location
         let config_path = args
             .config
             .clone()
-            .unwrap_or(default_path()?.join(CONFIG_FILE_NAME));
+            .unwrap_or(default_dir.join(CONFIG_FILE_NAME));
         let config_dir = config_path
             .parent()
             .expect("config directory")
@@ -414,7 +443,7 @@ impl Config {
             .cert_path
             .clone()
             .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
-            .unwrap_or(default_path()?.join(CERT_FILE_NAME));
+            .unwrap_or(default_dir.join(CERT_FILE_NAME));
 
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
         let watcher = RecommendedWatcher::new(
@@ -577,9 +606,6 @@ impl Config {
 
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
-        if clients.is_empty() {
-            return;
-        }
         if self.config_toml.is_none() {
             self.config_toml = Some(Default::default());
         }
@@ -665,5 +691,74 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mousehole-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn imports_legacy_config_and_certificate_once() {
+        let base = scratch_dir("import");
+        let (legacy, dir) = (base.join("lan-mouse"), base.join("mousehole"));
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("config.toml"), "port = 4343").unwrap();
+        fs::write(legacy.join("lan-mouse.pem"), "key").unwrap();
+
+        import_legacy_config(&legacy, &dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap(),
+            "port = 4343"
+        );
+        assert_eq!(fs::read_to_string(dir.join(CERT_FILE_NAME)).unwrap(), "key");
+        assert!(legacy.join("lan-mouse.pem").exists());
+
+        fs::write(dir.join(CONFIG_FILE_NAME), "port = 5000").unwrap();
+        import_legacy_config(&legacy, &dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap(),
+            "port = 5000"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imported_certificate_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch_dir("import-mode");
+        let (legacy, dir) = (base.join("lan-mouse"), base.join("mousehole"));
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("config.toml"), "").unwrap();
+        fs::write(legacy.join("lan-mouse.pem"), "key").unwrap();
+        fs::set_permissions(
+            legacy.join("lan-mouse.pem"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        import_legacy_config(&legacy, &dir).unwrap();
+        let mode = fs::metadata(dir.join(CERT_FILE_NAME))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn nothing_to_import_creates_no_folder() {
+        let base = scratch_dir("no-import");
+        import_legacy_config(&base.join("lan-mouse"), &base.join("mousehole")).unwrap();
+        assert!(!base.join("mousehole").exists());
+        fs::remove_dir_all(base).unwrap();
     }
 }

@@ -3,20 +3,29 @@ members = [
     "input-capture",
     "input-emulation",
     "input-event",
-    "lan-mouse-ipc",
-    "lan-mouse-cli",
-    "lan-mouse-gtk",
-    "lan-mouse-proto",
-    "lan-mouse-share",
+    "mousehole-ipc",
+    "mousehole-cli",
+    "mousehole-gtk",
+    "mousehole-proto",
+    "mousehole-share",
 ]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/LLeon360/Mousehole"
+# Nothing here is published to crates.io; releases are built from this repository.
+publish = false
 
 [package]
 name = "mousehole"
-description = "Software KVM Switch / mouse & keyboard sharing software for Local Area Networks"
-version = "0.11.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
-repository = "https://github.com/feschber/lan-mouse"
+description = "Share one keyboard and mouse, the clipboard and files between computers on a local network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [profile.release]
 codegen-units = 1
@@ -28,14 +37,14 @@ panic = "abort"
 shadow-rs = "1.2.0"
 
 [dependencies]
-input-event = { path = "input-event", version = "0.4.0" }
-input-emulation = { path = "input-emulation", version = "0.4.0", default-features = false }
-input-capture = { path = "input-capture", version = "0.4.0", default-features = false }
-lan-mouse-cli = { path = "lan-mouse-cli", version = "0.3.0" }
-lan-mouse-gtk = { path = "lan-mouse-gtk", version = "0.3.0", optional = true }
-lan-mouse-ipc = { path = "lan-mouse-ipc", version = "0.3.0" }
-lan-mouse-proto = { path = "lan-mouse-proto", version = "0.3.0" }
-lan-mouse-share = { path = "lan-mouse-share", version = "0.1.0" }
+input-event = { path = "input-event" }
+input-emulation = { path = "input-emulation", default-features = false }
+input-capture = { path = "input-capture", default-features = false }
+mousehole-cli = { path = "mousehole-cli" }
+mousehole-gtk = { path = "mousehole-gtk", optional = true }
+mousehole-ipc = { path = "mousehole-ipc" }
+mousehole-proto = { path = "mousehole-proto" }
+mousehole-share = { path = "mousehole-share" }
 shadow-rs = { version = "1.2.0", features = ["metadata"] }
 
 toml = "0.8"
@@ -76,9 +85,7 @@ gethostname = "1.1.0"
 libc = "0.2.148"
 
 [target.'cfg(windows)'.dependencies]
-# Used to lock the persisted TLS/DTLS private-key file to the current user via
-# an explicit DACL (see src/crypto.rs). Already present transitively in the
-# lockfile at this version.
+# restricts the private key file to the current user (src/crypto.rs)
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -97,7 +104,7 @@ default = [
     "rdp_emulation",
     "x11_emulation",
 ]
-gtk = ["dep:lan-mouse-gtk"]
+gtk = ["dep:mousehole-gtk"]
 layer_shell_capture = ["input-capture/layer_shell"]
 x11_capture = ["input-capture/x11"]
 libei_capture = ["input-event/libei", "input-capture/libei"]
@@ -108,7 +115,7 @@ rdp_emulation = ["input-emulation/remote_desktop_portal"]
 
 [package.metadata.bundle]
 name = "Mousehole"
-icon = ["target/icon.icns", "lan-mouse-gtk/resources/dev.leonliu.Mousehole.svg"]
+icon = ["target/icon.icns", "mousehole-gtk/resources/dev.leonliu.Mousehole.svg"]
 identifier = "dev.leonliu.Mousehole"
 deb_depends = [ "libadwaita-1-0" ]
 resources = ["target/menubar-template.png"]

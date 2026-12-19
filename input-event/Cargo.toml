@@ -1,10 +1,11 @@
 [package]
 name = "input-event"
-description = "cross-platform input-event types for input-capture / input-emulation"
-version = "0.4.0"
-edition = "2021"
-license = "GPL-3.0-or-later"
-repository = "https://github.com/feschber/lan-mouse"
+description = "Input event types shared by input-capture and input-emulation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 futures-core = "0.3.30"

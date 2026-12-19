@@ -2,25 +2,25 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{AcceptFiles, Config, ConfigClient},
-    connect::LanMouseConnection,
+    connect::ClientConnections,
     crypto,
     discovery::{Discovery, DiscoveryEvent},
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
-    listen::{LanMouseListener, ListenerCreationError},
+    listen::{ListenerCreationError, PeerListener},
 };
 use futures::StreamExt;
-use lan_mouse_ipc::{
+use local_channel::mpsc::{Receiver, channel};
+use log;
+use mousehole_ipc::{
     AsyncFrontendListener, ClientHandle, DEFAULT_PORT, FileOffer, FileOfferExpiredReason,
     FrontendEvent, FrontendRequest, IpcError, IpcListenerCreationError, Position, ShelfItem,
     Status,
 };
-use lan_mouse_share::{
+use mousehole_share::{
     ClipboardSyncMode, EdgePosition, FileOfferExpiredReason as ShareFileOfferExpiredReason,
     ShareEvent, ShareManager,
 };
-use local_channel::mpsc::{Receiver, channel};
-use log;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -152,12 +152,12 @@ impl Service {
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         // listener + connection
         let listener =
-            LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
+            PeerListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
         // notifies the service loop when a client's pong `alive` flag
         // flips, so the "controllable" indicator is rebroadcast
         let (alive_tx, alive_rx) = local_channel::mpsc::channel();
         let (rejected_tx, rejected_peers) = channel();
-        let conn = LanMouseConnection::new(
+        let conn = ClientConnections::new(
             cert.clone(),
             client_manager.clone(),
             authorized_keys.clone(),
@@ -1358,7 +1358,7 @@ fn format_release_bind(keys: &[input_event::scancode::Linux]) -> String {
 mod tests {
     use super::{format_release_bind, from_edge_pos, to_edge_pos};
     use input_event::scancode::Linux::{KeyLeftAlt, KeyLeftCtrl, KeyLeftMeta, KeyLeftShift};
-    use lan_mouse_ipc::Position;
+    use mousehole_ipc::Position;
 
     #[test]
     fn release_bind_is_rendered_human_readable() {
