@@ -706,6 +706,13 @@ impl CaptureTask {
     async fn cleanup_active_client(&mut self, capture: &mut InputCapture) {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
+            // Surface the leave to the service layer so it can fire
+            // the per-client leave_hook and clear the control-location
+            // indicator. Sent before the network teardown below so we
+            // never race against the peer disappearing.
+            self.event_tx
+                .send(ICaptureEvent::ClientLeft(handle))
+                .expect("channel closed");
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
             // this, pressing the release-bind chord (typically all four
@@ -745,12 +752,6 @@ impl CaptureTask {
             if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
-
-            // Control has left this client — let the frontend clear its
-            // control-location indicator (paired with `ClientEntered`).
-            self.event_tx
-                .send(ICaptureEvent::ClientLeft(handle))
-                .expect("channel closed");
         }
     }
 
@@ -877,26 +878,71 @@ mod tests {
     /// captures and the [`InputCapture`] wrapper, and `release_capture` is a
     /// no-op while `active_client` is `None`.
     fn test_task() -> CaptureTask {
-        let (_event_tx, _) = channel();
+        test_task_with_events().0
+    }
+
+    fn test_task_with_events() -> (CaptureTask, Receiver<ICaptureEvent>) {
+        let (event_tx, event_rx) = channel();
         let (_req_tx, request_rx) = channel();
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
         let (alive_tx, _alive_rx) = channel();
         let conn = LanMouseConnection::new(cert, ClientManager::default(), alive_tx);
-        CaptureTask {
+        let task = CaptureTask {
             active_client: None,
             backend: Some(Backend::Dummy),
             cancellation_token: CancellationToken::new(),
             captures: Vec::new(),
             conn,
             cross_cooldown: Default::default(),
-            event_tx: _event_tx,
+            event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(Vec::new())),
             return_bind: Rc::new(RefCell::new(Vec::new())),
             state: State::default(),
             switching_enabled: true,
             waiting_since: None,
+        };
+        (task, event_rx)
+    }
+
+    /// Counts the `ClientLeft` events reported once `task` is done.
+    async fn clients_left(task: CaptureTask, mut events: Receiver<ICaptureEvent>) -> usize {
+        drop(task);
+        let mut count = 0;
+        while let Some(event) = events.recv().await {
+            if matches!(event, ICaptureEvent::ClientLeft(_)) {
+                count += 1;
+            }
         }
+        count
+    }
+
+    /// The leave hook runs once per `ClientLeft`, so every way of leaving a
+    /// client must report it exactly once.
+    #[tokio::test]
+    async fn leaving_a_client_is_reported_once() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // deliberate release
+                let (mut task, events) = test_task_with_events();
+                let mut cap = InputCapture::new(Some(Backend::Dummy))
+                    .await
+                    .expect("dummy");
+                task.active_client = Some(0);
+                task.release_capture(&mut cap).await.expect("release");
+                task.release_capture(&mut cap).await.expect("release");
+                assert_eq!(clients_left(task, events).await, 1);
+
+                // crossing onto a peer that cannot be reached
+                let (mut task, events) = test_task_with_events();
+                task.add_capture(0, Position::Left, CaptureType::Default);
+                task.handle_capture_event(&mut cap, (0, CaptureEvent::Begin))
+                    .await
+                    .expect("handle event");
+                assert_eq!(clients_left(task, events).await, 1);
+            })
+            .await;
     }
 
     /// Resuming after a suspend (and resuming with a capture added while

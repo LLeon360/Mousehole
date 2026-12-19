@@ -16,6 +16,12 @@
     }:
     let
       inherit (nixpkgs) lib;
+
+      nixpkgs-darwin = fetchTarball {
+        url = "https://github.com/NixOS/nixpkgs/archive/54a944dd593ecbb99207abbad072442e0c7fed09.tar.gz";
+        sha256 = "sha256-M9HVHBFmiu+xEVe7qImwJPpLfJTacmhqHQ+jguFes5w=";
+      };
+
       forEachPkgs =
         f:
         lib.genAttrs
@@ -28,9 +34,22 @@
           (
             system:
             let
-              pkgs = import nixpkgs {
+              pkgs = import (if system == "x86_64-darwin" then nixpkgs-darwin else nixpkgs) {
                 inherit system;
-                overlays = [ rust-overlay.overlays.default ];
+                overlays = [
+                  rust-overlay.overlays.default
+                ]
+                ++ lib.optionals (system == "x86_64-darwin") [
+                  # libfyaml leaks literal string "none required" into libfyaml.pc on x86_64-darwin.
+                  (final: prev: {
+                    libfyaml = prev.libfyaml.overrideAttrs (old: {
+                      postFixup = (old.postFixup or "") + ''
+                        substituteInPlace $dev/lib/pkgconfig/libfyaml.pc \
+                          --replace-fail "none required" ""
+                      '';
+                    });
+                  })
+                ];
               };
               # Default toolchain for devshell
               rustToolchain = pkgs.rust-bin.stable.latest.default.override {
@@ -80,7 +99,7 @@
                 libadwaita
                 librsvg
               ]
-              ++ lib.optionals pkgs.stdenv.isLinux [
+              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
                 libX11
                 libXtst
               ];

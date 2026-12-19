@@ -30,10 +30,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          # pinned to 2022: the `windows-latest` image moved to Server 2025 +
-          # VS2026, which gvsbuild can't yet detect ("Unable to find applicable
-          # Visual Studio"). 2022 ships VS2022, which gvsbuild builds GTK with.
-          - windows-2022
+          - windows-latest
           - macos-latest
           - macos-15-intel
         job:
@@ -51,11 +48,6 @@ jobs:
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
         run: brew install gtk4 libadwaita imagemagick
-      # Homebrew installs GTK before the Rust cache is restored so cached build
-      # artifacts never reference a stale versioned Cellar path (e.g. after a
-      # glib bump), which otherwise fails linking with `library 'gio-2.0' not
-      # found`. The native lib versions feed the cache key so a Homebrew update
-      # forces a clean rebuild with fresh pkg-config paths.
       - name: Record macOS native lib versions for cache key
         if: runner.os == 'macOS'
         run: |
@@ -94,7 +86,7 @@ jobs:
           py -m venv .venv
           .venv\Scripts\activate.ps1
           py -m pip install gvsbuild
-          gvsbuild build --msys-dir=C:\msys64 gtk4 libadwaita librsvg
+          gvsbuild build --vs-ver=vs2026 --msys-dir=C:\msys64 gtk4 libadwaita librsvg
       - name: cargo build
         if: matrix.job == 'build'
         run: cargo build
