@@ -78,7 +78,6 @@ enum LibeiNotifyEvent {
 
 #[allow(dead_code)]
 pub struct LibeiInputCapture {
-    input_capture: Pin<Box<InputCapture>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
     event_rx: Receiver<(Position, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
@@ -232,9 +231,8 @@ async fn libei_event_handler(
 
 impl LibeiInputCapture {
     pub async fn new() -> std::result::Result<Self, LibeiCaptureCreationError> {
-        let input_capture = Box::pin(InputCapture::new().await?);
-        let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
-        let first_session = Some(create_session(unsafe { &*input_capture_ptr }).await?);
+        let input_capture = InputCapture::new().await?;
+        let first_session = Some(create_session(&input_capture).await?);
 
         let (event_tx, event_rx) = mpsc::channel(1);
         let (notify_capture, notify_rx) = mpsc::channel(1);
@@ -243,7 +241,7 @@ impl LibeiInputCapture {
         let cancellation_token = CancellationToken::new();
 
         let capture = do_capture(
-            input_capture_ptr,
+            input_capture,
             notify_rx,
             notify_release.clone(),
             first_session,
@@ -253,7 +251,6 @@ impl LibeiInputCapture {
         let capture_task = tokio::task::spawn_local(capture);
 
         let producer = Self {
-            input_capture,
             event_rx,
             capture_task,
             notify_capture,
@@ -267,7 +264,7 @@ impl LibeiInputCapture {
 }
 
 async fn do_capture(
-    input_capture: *const InputCapture,
+    input_capture: InputCapture,
     mut capture_event: Receiver<LibeiNotifyEvent>,
     notify_release: Arc<Notify>,
     session: Option<(Session<InputCapture>, BitFlags<Capabilities>)>,
@@ -276,8 +273,7 @@ async fn do_capture(
 ) -> Result<(), CaptureError> {
     let mut session = session.map(|s| s.0);
 
-    /* safety: libei_task does not outlive Self */
-    let input_capture = unsafe { &*input_capture };
+    let input_capture = &input_capture;
     let mut active_clients: Vec<Position> = vec![];
     let mut next_barrier_id = NonZeroU32::new(1).expect("id must be non-zero");
 
@@ -444,7 +440,8 @@ async fn do_capture_session(
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
-                    event_tx.send((pos, CaptureEvent::Begin)).await.expect("no channel");
+                    // fails once the capture is dropped, which also cancels this session
+                    let _ = event_tx.send((pos, CaptureEvent::Begin)).await;
 
                     tokio::select! {
                         _ = notify_release.notified() => { /* capture release */
@@ -596,10 +593,8 @@ async fn handle_ei_event(
         _ => {
             if let Some(pos) = current_client {
                 for event in Event::from_ei_event(ei_event) {
-                    event_tx
-                        .send((pos, CaptureEvent::Input(event)))
-                        .await
-                        .expect("no channel");
+                    // fails once the capture is dropped, which also cancels this session
+                    let _ = event_tx.send((pos, CaptureEvent::Input(event))).await;
                 }
             }
         }
@@ -648,11 +643,9 @@ impl CaptureBackend for LibeiInputCapture {
 impl Drop for LibeiInputCapture {
     fn drop(&mut self) {
         if !self.terminated {
-            // async drop not stabilized; a panic here takes down the daemon on suspend/resume
-            // / compositor EIS restarts, upstream issue #386
-            log::error!(
-                "LibeiInputCapture dropped without being terminated! Cancelling capture task."
-            );
+            // Waiting for the capture task is impossible in `drop`, so it is cancelled and
+            // closes its session in the background (feschber/lan-mouse#386).
+            log::error!("libei capture dropped without being terminated");
             self.cancellation_token.cancel();
         }
     }

@@ -64,10 +64,9 @@ jobs:
         id: cache
         with:
           path: c:/gtk-build/gtk/x64/release/**
-          # keyed on the runner image: a GTK build is ABI-tied to its toolchain
-          # (VS version), so a different runner must not restore a stale build.
-          # exact-match only (no restore-keys): a prefix fallback would risk
-          # restoring another image's ABI-incompatible build.
+          # A GTK build only works with the Visual Studio version it was built
+          # with, so the key names the runner image and there is no restore-keys
+          # prefix that could match another image's build.
           key: gtk-windows-build-${{ matrix.os }}
       - name: Install Windows Dependencies - update PATH
         if: runner.os == 'Windows'

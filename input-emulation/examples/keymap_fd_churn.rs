@@ -1,4 +1,4 @@
-//! Reproduction for issue #478: "Too many references: cannot splice (os error 109)",
+//! Reproduction for feschber/lan-mouse#478: "Too many references: cannot splice (os error 109)",
 //! which is ETOOMANYREFS, on a wlroots compositor.
 //!
 //! `State::add_client` creates a virtual keyboard per emulation client and hands the

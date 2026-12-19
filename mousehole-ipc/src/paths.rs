@@ -11,7 +11,8 @@ const APP_DIR: &str = "mousehole";
 #[cfg(unix)]
 const SOCKET_NAME: &str = "mousehole.sock";
 
-/// Windows has no Unix sockets in tokio, so the daemon listens on loopback TCP.
+/// tokio has no Unix sockets on Windows, so the daemon listens on loopback TCP there. Unlike the
+/// Unix socket, which only its owner can open, every program on the computer can connect to it.
 #[cfg(windows)]
 pub(crate) const IPC_ADDR: &str = "127.0.0.1:5253";
 
@@ -30,8 +31,8 @@ pub fn config_base_dir() -> Result<PathBuf, VarError> {
     #[cfg(not(unix))]
     let (configured, home) = ("LOCALAPPDATA", "USERPROFILE");
     match env::var(configured) {
-        Ok(dir) => Ok(PathBuf::from(dir)),
-        Err(_) => Ok(PathBuf::from(env::var(home)?).join(".config")),
+        Ok(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
+        _ => Ok(PathBuf::from(env::var(home)?).join(".config")),
     }
 }
 

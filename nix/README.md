@@ -1,56 +1,40 @@
-# Nix Flake Usage
+# Nix
 
-## Run
+Run Mousehole without installing it:
 
-```bash
+```sh
 nix run github:LLeon360/Mousehole
-
-# With params
 nix run github:LLeon360/Mousehole -- --help
-
 ```
 
-## Home-manager module
+There is no binary cache, so Nix builds Mousehole from source the first time.
 
-Add input:
+## Home Manager
+
+Add the flake to your inputs:
 
 ```nix
-inputs = {
-    mousehole.url = "github:LLeon360/Mousehole";
-}
+inputs.mousehole.url = "github:LLeon360/Mousehole";
 ```
 
-Optional: add [our binary cache](https://app.cachix.org/cache/mousehole) to allow a faster package install.
+Then import the module and enable it:
 
 ```nix
-nixConfig = {
-    extra-substituters = [
-        "https://mousehole.cachix.org/"
-    ];
-    extra-trusted-public-keys = [
-      "mousehole.cachix.org-1:KlE2AEZUgkzNKM7BIzMQo8w9yJYqUpor1CAUNRY6OyM="
-    ];
-};
-```
-
-Enable mousehole:
-
-``` nix
+{ inputs, ... }:
 {
-  inputs,
-  ...
-}: {
-  # Add the Home Manager module
-  imports = [inputs.mousehole.homeManagerModules.default];
+  imports = [ inputs.mousehole.homeManagerModules.default ];
 
   programs.mousehole = {
     enable = true;
-    # systemd = false;
-    # package = inputs.mousehole.packages.${pkgs.stdenv.hostPlatform.system}.default
-    # Optional configuration in nix syntax, see config.toml for available options
-    # settings = { };
-    };
+    # The options in config.toml at the root of this repository, in Nix syntax
+    # settings = { port = 4242; };
   };
 }
-
 ```
+
+Mousehole cannot save changes made in its window while `settings` is used, because
+Home Manager links the configuration from the read-only Nix store.
+
+On Linux this also installs a systemd user service, and on macOS a launchd agent. Set
+`systemd = false` or `launchd = false` to start Mousehole yourself. The service starts
+automatically only in Hyprland and Sway sessions that Home Manager manages.

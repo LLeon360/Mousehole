@@ -1,0 +1,205 @@
+//! The TCP connections to peers that carry the clipboard, files and requests to lock the screen.
+
+use super::Service;
+use crate::lock::lock_session;
+use mousehole_ipc::{
+    ClientHandle, DEFAULT_PORT, FileOffer, FileOfferExpiredReason, FrontendEvent, ShelfItem,
+};
+use mousehole_share::{FileOfferExpiredReason as ShareFileOfferExpiredReason, ShareEvent};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use tokio::task::spawn_blocking;
+
+/// After locking for a peer, further requests are ignored for this long, because each one
+/// starts a thread and a process.
+const PEER_LOCK_COOLDOWN: Duration = Duration::from_secs(1);
+
+impl Service {
+    pub(super) fn handle_share_event(&mut self, event: ShareEvent) {
+        match event {
+            ShareEvent::PeerConnected { fingerprint, addr } => {
+                log::info!("data-plane connected: {fingerprint} ({addr})");
+                self.share_peers.insert(fingerprint, addr.ip());
+                self.update_data_connected();
+            }
+            ShareEvent::PeerDisconnected(fp) => {
+                log::info!("data-plane disconnected: {fp}");
+                self.share_peers.remove(&fp);
+                self.update_data_connected();
+            }
+            ShareEvent::ClipboardTextReceived => log::debug!("clipboard text synced from peer"),
+            ShareEvent::ClipboardImageReceived => log::debug!("clipboard image synced from peer"),
+            ShareEvent::FilesReceived(paths) => {
+                log::info!("received {} file(s) from peer", paths.len());
+                self.notify_frontend(FrontendEvent::IncomingFiles(paths));
+            }
+            ShareEvent::IncomingFilesPending {
+                fingerprint,
+                batch,
+                files,
+                total_bytes,
+            } => {
+                log::info!(
+                    "{} file(s) from {fingerprint} held pending approval",
+                    files.len()
+                );
+                self.notify_frontend(FrontendEvent::IncomingFilesPending {
+                    fingerprint,
+                    batch,
+                    files,
+                    total_bytes,
+                });
+            }
+            ShareEvent::FilesSent { count } => {
+                log::info!("sent {count} file(s) to peer(s)");
+                self.notify_frontend(FrontendEvent::FilesSent { count });
+            }
+            ShareEvent::FilesSendFailed(reason) => {
+                log::warn!("send-files failed: {reason}");
+                self.notify_frontend(FrontendEvent::FilesSendFailed(reason));
+            }
+            ShareEvent::LockRequested => self.lock_for_peer(),
+            ShareEvent::ShelfChanged(items) => {
+                let items = items.into_iter().map(|i| ShelfItem {
+                    id: i.id,
+                    kind: i.kind,
+                    preview: i.preview,
+                    pinned: i.pinned,
+                });
+                self.shelf = items.collect();
+                self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
+            }
+            ShareEvent::ReciprocalPositionReceived { fingerprint, pos } => {
+                self.apply_position_from_peer(&fingerprint, pos);
+            }
+            ShareEvent::FileOffers(offers) => {
+                let offers = offers.into_iter().map(|o| FileOffer {
+                    fingerprint: o.fingerprint,
+                    batch: o.batch,
+                    files: o.files,
+                    total_bytes: o.total_bytes,
+                });
+                self.notify_frontend(FrontendEvent::FileOffers(offers.collect()));
+            }
+            ShareEvent::FileOfferExpired {
+                fingerprint,
+                batch,
+                reason,
+            } => {
+                let reason = match reason {
+                    ShareFileOfferExpiredReason::TimedOut => FileOfferExpiredReason::TimedOut,
+                    ShareFileOfferExpiredReason::PeerDisconnected => {
+                        FileOfferExpiredReason::PeerDisconnected
+                    }
+                };
+                log::debug!("held file offer {batch} from {fingerprint} expired ({reason:?})");
+                self.notify_frontend(FrontendEvent::FileOfferExpired {
+                    fingerprint,
+                    batch,
+                    reason,
+                });
+            }
+        }
+    }
+
+    /// Dial the current addresses of a client, and stop dialing those it no longer has.
+    pub(super) fn ensure_share_peer(&mut self, handle: ClientHandle) {
+        let current = self.share_addrs(handle);
+        let previous = self.share_dialed.remove(&handle).unwrap_or_default();
+        for addr in previous.difference(&current) {
+            self.share.stop_peer(*addr);
+        }
+        for addr in &current {
+            self.share.ensure_peer(*addr);
+        }
+        if !current.is_empty() {
+            self.share_dialed.insert(handle, current);
+        }
+    }
+
+    /// Stop dialing a client. A connection that is already open stays open.
+    pub(super) fn stop_share_peer(&mut self, handle: ClientHandle) {
+        for addr in self.share_dialed.remove(&handle).unwrap_or_default() {
+            self.share.stop_peer(addr);
+        }
+    }
+
+    /// The address at which the client takes input, or all it may have if that is not known.
+    fn share_addrs(&self, handle: ClientHandle) -> HashSet<SocketAddr> {
+        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
+        let ips = match self.client_manager.active_addr(handle) {
+            Some(addr) => HashSet::from([addr.ip()]),
+            None => self.client_manager.get_ips(handle).unwrap_or_default(),
+        };
+        ips.into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect()
+    }
+
+    /// Tell the frontends which clients have a connection. Has to be called whenever a
+    /// connection, the list of clients or the addresses of a client change.
+    pub(super) fn update_data_connected(&mut self) {
+        let peers: HashSet<IpAddr> = self.share_peers.values().copied().collect();
+        for handle in self.client_manager.update_data_connected(&peers) {
+            self.broadcast_client(handle);
+        }
+    }
+
+    /// The certificate fingerprint of the connected peer at one of the client's addresses.
+    pub(super) fn share_peer(&self, handle: ClientHandle) -> Option<String> {
+        let ips = self.client_manager.get_ips(handle)?;
+        self.share_peers
+            .iter()
+            .find(|(_, ip)| ips.contains(ip))
+            .map(|(fp, _)| fp.clone())
+    }
+
+    /// Like [`Self::share_peer`], but tells the user that the files cannot be sent if there is
+    /// no connection. They must not go to the other peers instead.
+    fn share_peer_for_files(&mut self, handle: ClientHandle) -> Option<String> {
+        let peer = self.share_peer(handle);
+        if peer.is_none() {
+            log::warn!("cannot send files: client {handle} not connected on the data plane");
+            self.notify_frontend(FrontendEvent::FilesSendFailed(
+                "that computer is not connected".into(),
+            ));
+        }
+        peer
+    }
+
+    pub(super) fn send_files_to(&mut self, handle: ClientHandle, paths: Vec<PathBuf>) {
+        if let Some(fp) = self.share_peer_for_files(handle) {
+            self.share.send_files_to(fp, paths);
+        }
+    }
+
+    pub(super) fn send_clipboard_files_to(&mut self, handle: ClientHandle) {
+        if let Some(fp) = self.share_peer_for_files(handle) {
+            self.share.send_clipboard_files(Some(fp));
+        }
+    }
+
+    /// Lock the screen of this computer and of all connected peers.
+    pub(super) fn lock_all(&self) {
+        log::info!("lock-all requested: locking peers and this machine");
+        self.share.lock_all();
+        spawn_blocking(lock_session);
+    }
+
+    fn lock_for_peer(&mut self) {
+        if self
+            .last_peer_lock
+            .is_some_and(|t| t.elapsed() < PEER_LOCK_COOLDOWN)
+        {
+            log::debug!("lock-all: ignoring peer lock within cooldown");
+            return;
+        }
+        self.last_peer_lock = Some(Instant::now());
+        log::info!("lock-all: peer requested lock; locking this machine");
+        spawn_blocking(lock_session);
+    }
+}

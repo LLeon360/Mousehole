@@ -8,7 +8,7 @@
         <attribute name="label" translatable="yes">_Theme</attribute>
         <section>
           <item>
-            <attribute name="label" translatable="yes">Follow _System</attribute>
+            <attribute name="label" translatable="yes">Follow _system</attribute>
             <attribute name="action">app.theme</attribute>
             <attribute name="target">system</attribute>
           </item>
@@ -48,7 +48,7 @@
         <attribute name="action">win.suspend-switching</attribute>
       </item>
       <item>
-        <attribute name="label" translatable="yes">_Lock all machines</attribute>
+        <attribute name="label" translatable="yes">_Lock all computers</attribute>
         <attribute name="action">win.lock-all</attribute>
       </item>
       <item>
@@ -67,9 +67,8 @@
     <property name="content">
       <object class="AdwToastOverlay" id="toast_overlay">
         <property name="child">
-          <object class="AdwLeaflet" id="leaflet">
+          <object class="AdwLeaflet">
             <property name="can-unfold">true</property>
-            <!-- ===== SIDEBAR ===== -->
             <child>
               <object class="GtkBox">
                 <property name="orientation">vertical</property>
@@ -150,19 +149,18 @@
                 </child>
               </object>
             </child>
-            <!-- explicit divider so AdwLeaflet uses it and doesn't draw its own shade -->
+            <!-- without this separator, AdwLeaflet draws a thicker shade -->
             <child>
               <object class="GtkSeparator">
                 <property name="orientation">vertical</property>
                 <style><class name="sidebar-divider"/></style>
               </object>
             </child>
-            <!-- ===== CONTENT ===== -->
             <child>
               <object class="AdwViewStack" id="main_stack">
                 <property name="hexpand">true</property>
                 <property name="vexpand">true</property>
-                <!-- ==== CONNECTIONS ==== -->
+                <!-- Connections page -->
                 <child>
                   <object class="AdwViewStackPage">
                     <property name="name">connections</property>
@@ -197,23 +195,19 @@
                                   <object class="GtkBox">
                                     <property name="orientation">vertical</property>
                                     <property name="spacing">12</property>
-                                    <!-- Startup firewall warning banner (Windows). Hidden by
-                                         default; revealed only when startup detection finds the
-                                         inbound allow rule missing or shadowed by a Block. Sits
-                                         above the rest of the setup UI so it's the first thing
-                                         seen. See Window::detect_firewall_status. -->
+                                    <!-- shown by Window::detect_firewall_status -->
                                     <child>
                                       <object class="AdwPreferencesGroup" id="firewall_group">
                                         <property name="visible">false</property>
                                         <child>
                                           <object class="AdwActionRow" id="firewall_status_row">
-                                            <property name="title" translatable="yes">Mousehole is blocked by the firewall</property>
-                                            <property name="subtitle" translatable="yes">Other machines can't reach this one until you allow it through</property>
+                                            <property name="title" translatable="yes">The firewall does not allow Mousehole yet</property>
+                                            <property name="subtitle" translatable="yes">Other computers can't reach this one until you allow it</property>
                                             <property name="icon-name">dialog-warning-symbolic</property>
                                             <child>
                                               <object class="GtkButton" id="firewall_apply_button">
                                                 <property name="label" translatable="yes">Allow Mousehole through the firewall</property>
-                                                <property name="tooltip-text" translatable="yes">Runs the firewall commands for you and asks for an administrator password (UAC).</property>
+                                                <property name="tooltip-text" translatable="yes">Runs the firewall commands for you. Windows asks for administrator rights first.</property>
                                                 <signal name="clicked" handler="handle_firewall_apply" swapped="true"/>
                                                 <property name="valign">center</property>
                                                 <style>
@@ -231,18 +225,18 @@
                                     </child>
                                     <child>
                                       <object class="AdwPreferencesGroup" id="capture_emulation_group">
-                                      <property name="title" translatable="yes">Capture / Emulation Status</property>
+                                        <property name="title" translatable="yes">Input status</property>
                                         <child>
                                           <object class="AdwActionRow" id="capture_status_row">
-                                            <property name="title">input capture is disabled</property>
-                                            <property name="subtitle">required for outgoing and incoming connections</property>
+                                            <property name="title" translatable="yes">Input capture is off</property>
+                                            <property name="subtitle" translatable="yes">Needed to control other computers and to be controlled by them</property>
                                             <property name="icon-name">dialog-warning-symbolic</property>
                                             <child>
                                               <object class="GtkButton" id="input_capture_button">
                                                 <property name="child">
                                                   <object class="AdwButtonContent">
                                                     <property name="icon-name">object-rotate-right-symbolic</property>
-                                                    <property name="label" translatable="yes">Reenable</property>
+                                                    <property name="label" translatable="yes">Turn on</property>
                                                   </object>
                                                 </property>
                                                 <signal name="clicked" handler="handle_capture" swapped="true"/>
@@ -260,15 +254,15 @@
                                         </child>
                                         <child>
                                           <object class="AdwActionRow" id="emulation_status_row">
-                                            <property name="title">input emulation is disabled</property>
-                                            <property name="subtitle">required for incoming connections</property>
+                                            <property name="title" translatable="yes">Input emulation is off</property>
+                                            <property name="subtitle" translatable="yes">Needed for other computers to control this one</property>
                                             <property name="icon-name">dialog-warning-symbolic</property>
                                             <child>
-                                              <object class="GtkButton" id="input_emulation_button">
+                                              <object class="GtkButton">
                                                 <property name="child">
                                                   <object class="AdwButtonContent">
                                                     <property name="icon-name">object-rotate-right-symbolic</property>
-                                                    <property name="label" translatable="yes">Reenable</property>
+                                                    <property name="label" translatable="yes">Turn on</property>
                                                   </object>
                                                 </property>
                                                 <property name="valign">center</property>
@@ -279,8 +273,6 @@
                                                 </style>
                                               </object>
                                             </child>
-                                            <child>
-                                            </child>
                                             <style>
                                               <class name="warning"/>
                                             </style>
@@ -289,16 +281,16 @@
                                       </object>
                                     </child>
                                     <child>
-                                      <object class="AdwPreferencesGroup" id="discovered_group">
-                                        <property name="title" translatable="yes">Nearby Devices</property>
-                                        <property name="description" translatable="yes">other Mousehole devices found on your local network</property>
+                                      <object class="AdwPreferencesGroup">
+                                        <property name="title" translatable="yes">Nearby computers</property>
+                                        <property name="description" translatable="yes">Computers running Mousehole on your network. Choose Pair to connect one. Each computer has to authorize the other, and pairing does both.</property>
                                         <child>
                                           <object class="GtkListBox" id="discovered_list">
                                             <property name="selection-mode">none</property>
                                             <child type="placeholder">
-                                              <object class="AdwActionRow" id="discovered_placeholder">
-                                                <property name="title">no devices found</property>
-                                                <property name="subtitle">other machines running Mousehole on this network appear here</property>
+                                              <object class="AdwActionRow">
+                                                <property name="title" translatable="yes">No computers found</property>
+                                                <property name="subtitle" translatable="yes">Open Mousehole on the other computer. If it does not appear here, add it under Connections.</property>
                                               </object>
                                             </child>
                                             <style>
@@ -311,13 +303,13 @@
                                     <child>
                                       <object class="AdwPreferencesGroup" id="layout_group">
                                         <property name="title" translatable="yes">Arrangement</property>
-                                        <property name="description" translatable="yes">Where each machine sits around this one. Drag a machine onto an edge — or focus it and press an arrow key (←/→/↑/↓) — to set which screen edge crosses to it.</property>
+                                        <property name="description" translatable="yes">Drag each computer to the edge of the screen where it sits. Moving the mouse past that edge takes you to it. With the keyboard, focus a computer and press an arrow key.</property>
                                       </object>
                                     </child>
                                     <child>
                                       <object class="AdwPreferencesGroup">
                                         <property name="title" translatable="yes">Connections</property>
-                                        <property name="description" translatable="yes">Machines you connect out to. Add one by hostname + port; arrange it in the grid above to set which screen edge crosses to it.</property>
+                                        <property name="description" translatable="yes">Computers you can control from here. Turn on the switch next to one to use it.</property>
                                         <property name="header-suffix">
                                           <object class="GtkBox">
                                             <property name="spacing">6</property>
@@ -325,7 +317,7 @@
                                               <object class="GtkMenuButton">
                                                 <property name="icon-name">help-about-symbolic</property>
                                                 <property name="valign">center</property>
-                                                <property name="tooltip-text" translatable="yes">How to pair two machines</property>
+                                                <property name="tooltip-text" translatable="yes">How to connect two computers</property>
                                                 <style>
                                                   <class name="flat"/>
                                                 </style>
@@ -341,14 +333,20 @@
                                                         <property name="margin-bottom">12</property>
                                                         <property name="margin-start">12</property>
                                                         <property name="margin-end">12</property>
-                                                        <property name="label" translatable="yes">&lt;b&gt;Pair two machines&lt;/b&gt;
+                                                        <property name="label" translatable="yes">&lt;b&gt;Connect two computers&lt;/b&gt;
 
-1. On &lt;i&gt;each&lt;/i&gt; machine, find its &lt;b&gt;certificate fingerprint&lt;/b&gt; (on the &lt;b&gt;Settings&lt;/b&gt; page).
-2. On the &lt;i&gt;other&lt;/i&gt; machine, click &lt;b&gt;Authorize&lt;/b&gt; and paste this machine's fingerprint.
-3. Here, click &lt;b&gt;Add&lt;/b&gt; and enter the other machine's &lt;b&gt;hostname + port&lt;/b&gt; (the hostname it shows on its &lt;b&gt;Settings&lt;/b&gt; page; on macOS add &lt;tt&gt;.local&lt;/tt&gt;).
-4. In the &lt;b&gt;Arrangement&lt;/b&gt; grid, place it on the screen edge that should cross to it.
+1. Open Mousehole on both computers.
+2. Here, choose &lt;b&gt;Pair&lt;/b&gt; next to the other computer under &lt;b&gt;Nearby computers&lt;/b&gt;. On the other computer, select the code shown here. Then choose &lt;b&gt;Confirm&lt;/b&gt; here. Now each computer has authorized the other.
+3. Under &lt;b&gt;Arrangement&lt;/b&gt;, drag the other computer to the edge of the screen where it sits.
+4. Under &lt;b&gt;Connections&lt;/b&gt;, turn on its switch. Then move the mouse past that edge.
 
-Both machines must allow the port (default 4242) through the firewall.</property>
+&lt;b&gt;If it is not listed as nearby&lt;/b&gt;
+
+Choose &lt;b&gt;Add&lt;/b&gt; and enter the hostname and port from its Settings page. On a Mac, add &lt;tt&gt;.local&lt;/tt&gt; to the hostname. Then choose &lt;b&gt;Authorize&lt;/b&gt; on both computers, each time with the fingerprint of the other one.
+
+To control this computer from the other one too, add this one there.
+
+The firewalls of both computers must allow the port (4242 unless you changed it, TCP and UDP).</property>
                                                       </object>
                                                     </property>
                                                   </object>
@@ -358,7 +356,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                             <child>
                                               <object class="GtkButton">
                                                 <signal name="clicked" handler="handle_add_client_pressed" swapped="true"/>
-                                                <property name="tooltip-text" translatable="yes">Add a machine to control by its hostname and port</property>
+                                                <property name="tooltip-text" translatable="yes">Add a computer to control by its hostname and port</property>
                                                 <property name="child">
                                                   <object class="AdwButtonContent">
                                                     <property name="icon-name">list-add-symbolic</property>
@@ -377,8 +375,8 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                             <property name="selection-mode">none</property>
                                             <child type="placeholder">
                                               <object class="AdwActionRow" id="client_placeholder">
-                                                <property name="title">No connections yet</property>
-                                                <property name="subtitle">Click the (?) above for pairing steps.</property>
+                                                <property name="title" translatable="yes">No computers added yet</property>
+                                                <property name="subtitle" translatable="yes">Choose Pair next to a nearby computer, or Add to enter its hostname. The help button above explains the steps.</property>
                                               </object>
                                             </child>
                                             <style>
@@ -390,12 +388,12 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                     </child>
                                     <child>
                                       <object class="AdwPreferencesGroup">
-                                        <property name="title" translatable="yes">Incoming Connections</property>
-                                        <property name="description" translatable="yes">Machines allowed to connect to you. Authorize one by adding its certificate fingerprint (shown on its Settings page).</property>
+                                        <property name="title" translatable="yes">Authorized computers</property>
+                                        <property name="description" translatable="yes">Mousehole only connects to the computers listed here, and only they can connect to this one. The other computer has to authorize this one too.</property>
                                         <property name="header-suffix">
                                           <object class="GtkButton">
                                             <signal name="clicked" handler="handle_add_cert_fingerprint" swapped="true"/>
-                                            <property name="tooltip-text" translatable="yes">Authorize a machine by pasting its certificate fingerprint (found on its Settings page)</property>
+                                            <property name="tooltip-text" translatable="yes">Authorize a computer by the certificate fingerprint shown on its Settings page</property>
                                             <property name="child">
                                               <object class="AdwButtonContent">
                                                 <property name="icon-name">auth-fingerprint-symbolic</property>
@@ -412,8 +410,8 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                             <property name="selection-mode">none</property>
                                             <child type="placeholder">
                                               <object class="AdwActionRow" id="authorized_placeholder">
-                                                <property name="title">No authorized devices</property>
-                                                <property name="subtitle">Paste a remote machine's fingerprint using Authorize above. See the (?) next to Connections above for full pairing steps.</property>
+                                                <property name="title" translatable="yes">No authorized computers</property>
+                                                <property name="subtitle" translatable="yes">Pairing adds a computer here. You can also choose Authorize and paste the fingerprint from its Settings page.</property>
                                               </object>
                                             </child>
                                             <style>
@@ -433,7 +431,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                     </property>
                   </object>
                 </child>
-                <!-- ==== CLIPBOARD ==== -->
+                <!-- Clipboard page -->
                 <child>
                   <object class="AdwViewStackPage">
                     <property name="name">clipboard</property>
@@ -470,15 +468,15 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                     <property name="spacing">12</property>
                                     <child>
                                       <object class="AdwPreferencesGroup">
-                                        <property name="title" translatable="yes">Clipboard Shelf</property>
-                                        <property name="description" translatable="yes">explicitly pushed clipboard items, shared across machines</property>
+                                        <property name="title" translatable="yes">Clipboard shelf</property>
+                                        <property name="description" translatable="yes">Items you keep here from the clipboard. They are shared with your connected computers.</property>
                                         <property name="header-suffix">
                                           <object class="GtkBox">
                                             <property name="spacing">6</property>
                                             <child>
                                               <object class="GtkButton">
                                                 <signal name="clicked" handler="handle_shelf_push" swapped="true"/>
-                                                <property name="tooltip-text" translatable="yes">Push the current clipboard onto the shelf</property>
+                                                <property name="tooltip-text" translatable="yes">Add what is on the clipboard to the shelf</property>
                                                 <property name="child">
                                                   <object class="AdwButtonContent">
                                                     <property name="icon-name">list-add-symbolic</property>
@@ -493,7 +491,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                             <child>
                                               <object class="GtkButton">
                                                 <signal name="clicked" handler="handle_shelf_clear" swapped="true"/>
-                                                <property name="tooltip-text" translatable="yes">Remove all unpinned items</property>
+                                                <property name="tooltip-text" translatable="yes">Remove all items that are not pinned</property>
                                                 <property name="child">
                                                   <object class="AdwButtonContent">
                                                     <property name="icon-name">user-trash-symbolic</property>
@@ -519,15 +517,15 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                     </child>
                                     <child>
                                       <object class="AdwPreferencesGroup">
-                                        <property name="title" translatable="yes">Received Files</property>
-                                        <property name="description" translatable="yes">files sent to this machine (staged in ~/Downloads/Mousehole)</property>
+                                        <property name="title" translatable="yes">Received files</property>
+                                        <property name="description" translatable="yes">Files sent to this computer. They are saved in ~/Downloads/Mousehole.</property>
                                         <property name="header-suffix">
                                           <object class="GtkBox">
                                             <property name="spacing">6</property>
                                             <child>
                                               <object class="GtkButton">
                                                 <signal name="clicked" handler="handle_received_clear" swapped="true"/>
-                                                <property name="tooltip-text" translatable="yes">Clear this list (files stay on disk)</property>
+                                                <property name="tooltip-text" translatable="yes">Clear this list. The files are kept.</property>
                                                 <property name="child">
                                                   <object class="AdwButtonContent">
                                                     <property name="icon-name">user-trash-symbolic</property>
@@ -561,7 +559,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                     </property>
                   </object>
                 </child>
-                <!-- ==== SETTINGS ==== -->
+                <!-- Settings page -->
                 <child>
                   <object class="AdwViewStackPage">
                     <property name="name">settings</property>
@@ -599,13 +597,13 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                     <child>
                                       <object class="AdwPreferencesGroup">
                                         <property name="title" translatable="yes">General</property>
-                                        <property name="description" translatable="yes">This machine's identity. Other machines pair with you using the hostname and certificate fingerprint below.</property>
+                                        <property name="description" translatable="yes">Other computers need this information to connect to this one, unless you pair them.</property>
                                         <child>
                                           <object class="AdwActionRow">
-                                            <property name="title">hostname &#38;amp; port</property>
+                                            <property name="title" translatable="yes">Hostname and port</property>
                                             <child>
-                                              <object class="GtkButton" id="copy-hostname-button">
-                                                <property name="tooltip-text" translatable="yes">The name other machines use to reach you. Enter this under Connections on the other machine. On macOS, add the .local suffix (e.g. my-mac.local). Click to copy.</property>
+                                              <object class="GtkButton">
+                                                <property name="tooltip-text" translatable="yes">Enter this under Connections on the other computer. If that is a Mac, add .local, for example my-pc.local. Click to copy.</property>
                                                 <property name="valign">center</property>
                                                 <signal name="clicked" handler="handle_copy_hostname" swapped="true"/>
                                                 <child>
@@ -613,7 +611,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                                     <property name="spacing">30</property>
                                                     <child>
                                                       <object class="GtkLabel" id="hostname_label">
-                                                        <property name="label">&lt;span font_style=&quot;italic&quot; font_weight=&quot;light&quot; foreground=&quot;darkgrey&quot;&gt;could not determine hostname&lt;/span&gt;</property>
+                                                        <property name="label">&lt;span font_style=&quot;italic&quot; font_weight=&quot;light&quot; foreground=&quot;darkgrey&quot;&gt;Unknown hostname&lt;/span&gt;</property>
                                                         <property name="use-markup">true</property>
                                                         <property name="valign">center</property>
                                                       </object>
@@ -629,7 +627,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                             </child>
                                             <child>
                                               <object class="GtkEntry" id="port_entry">
-                                                <property name="tooltip-text" translatable="yes">Port Mousehole listens on (default 4242). Must match on both machines and be allowed through the firewall.</property>
+                                                <property name="tooltip-text" translatable="yes">The port Mousehole uses on this computer (4242 by default). Enter it for this computer on the other one, and allow it in the firewall here.</property>
                                                 <property name="max-width-chars">5</property>
                                                 <signal name="activate" handler="handle_port_edit_apply" swapped="true"/>
                                                 <signal name="changed" handler="handle_port_changed" swapped="true"/>
@@ -646,7 +644,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                                 <property name="icon-name">object-select-symbolic</property>
                                                 <property name="valign">center</property>
                                                 <property name="visible">false</property>
-                                                <property name="name">port-edit-apply</property>
+                                                <property name="tooltip-text" translatable="yes">Change the port</property>
                                                 <style><class name="success"/></style>
                                               </object>
                                             </child>
@@ -656,7 +654,7 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                                 <property name="icon-name">process-stop-symbolic</property>
                                                 <property name="valign">center</property>
                                                 <property name="visible">false</property>
-                                                <property name="name">port-edit-cancel</property>
+                                                <property name="tooltip-text" translatable="yes">Keep the current port</property>
                                                 <style><class name="error"/></style>
                                               </object>
                                             </child>
@@ -664,13 +662,13 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                         </child>
                                         <child>
                                           <object class="AdwActionRow" id="fingerprint_row">
-                                            <property name="title">certificate fingerprint</property>
-                                            <property name="tooltip-text" translatable="yes">Your unique identity (SHA-256 fingerprint). Copy it and paste it into the Authorize dialog on the other machine to allow it to connect to you.</property>
+                                            <property name="title" translatable="yes">Certificate fingerprint</property>
+                                            <property name="tooltip-text" translatable="yes">Identifies this computer (SHA-256). Choose Authorize on the other computer and paste it there, so that the two can connect.</property>
                                             <property name="icon-name">auth-fingerprint-symbolic</property>
                                             <child>
-                                              <object class="GtkButton" id="copy-fingerprint-button">
+                                              <object class="GtkButton">
                                                 <property name="icon-name">edit-copy-symbolic</property>
-                                                <property name="tooltip-text" translatable="yes">Copy this machine's fingerprint, then Authorize it on the machine you want to connect with.</property>
+                                                <property name="tooltip-text" translatable="yes">Copy the fingerprint</property>
                                                 <property name="valign">center</property>
                                                 <signal name="clicked" handler="handle_copy_fingerprint" swapped="true"/>
                                               </object>
@@ -678,16 +676,16 @@ Both machines must allow the port (default 4242) through the firewall.</property
                                           </object>
                                         </child>
                                         <child>
-                                          <object class="AdwActionRow" id="connectivity_row">
-                                            <property name="title" translatable="yes">First-run networking</property>
-                                            <property name="subtitle" translatable="yes">If another machine can't reach you, this is usually the host firewall</property>
+                                          <object class="AdwActionRow">
+                                            <property name="title" translatable="yes">Firewall setup</property>
+                                            <property name="subtitle" translatable="yes">If other computers can't reach this one, the firewall is usually the reason</property>
                                             <property name="icon-name">network-wireless-symbolic</property>
                                             <child>
-                                              <object class="GtkButton" id="connectivity_setup_button">
-                                                <property name="label" translatable="yes">Run setup / Fix connectivity…</property>
-                                                <property name="tooltip-text" translatable="yes">Show, in plain language, the firewall / hostname setup needed for other machines to reach this one — including the exact commands so you can review them before running.</property>
+                                              <object class="GtkButton">
+                                                <property name="label" translatable="yes">Set up…</property>
+                                                <property name="tooltip-text" translatable="yes">Shows what has to change, with the exact commands, before anything is run</property>
                                                 <property name="valign">center</property>
-                                                <signal name="clicked" handler="handle_connectivity_setup" swapped="true"/>
+                                                <signal name="clicked" handler="handle_firewall_setup" swapped="true"/>
                                               </object>
                                             </child>
                                           </object>

@@ -1,5 +1,4 @@
-# Local "CI" for Windows (PowerShell) — same checks as scripts/ci.sh.
-# The bash pre-commit hook does not run in native PowerShell, so use this on the Windows box.
+# Runs the same checks as scripts/ci.sh on Windows.
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
@@ -15,4 +14,4 @@ Write-Host "== cargo test =="
 cargo test --workspace --all-features
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "ci: all checks passed ✓"
+Write-Host "All checks passed."

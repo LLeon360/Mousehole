@@ -1,6 +1,5 @@
 mod imp;
 
-use adw::subclass::prelude::*;
 use gtk::glib::{self, Object};
 
 use mousehole_ipc::{ClientConfig, ClientHandle, ClientState};
@@ -30,20 +29,18 @@ impl ClientObject {
             .build()
     }
 
-    pub fn get_data(&self) -> ClientData {
-        self.imp().data.borrow().clone()
+    /// The hostname, or `None` if the user has not entered one yet.
+    pub fn display_name(&self) -> Option<String> {
+        self.hostname().filter(|name| !name.is_empty())
     }
 }
 
-/// Render the 8-byte ASCII commit hash carried in
-/// [`mousehole_ipc::ClientState::peer_commit`] as a `String`. `None`
-/// in → `None` out (peer hasn't sent a Hello yet, or speaks an older
-/// proto).
+/// The commit the other computer's Mousehole was built from, which is sent as ASCII.
 pub fn peer_commit_to_string(commit: Option<[u8; 8]>) -> Option<String> {
     commit.and_then(|c| std::str::from_utf8(&c).ok().map(str::to_string))
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct ClientData {
     pub handle: ClientHandle,
     pub hostname: Option<String>,

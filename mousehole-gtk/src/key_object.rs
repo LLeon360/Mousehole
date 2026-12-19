@@ -1,6 +1,5 @@
 mod imp;
 
-use adw::subclass::prelude::*;
 use gtk::glib::{self, Object};
 
 glib::wrapper! {
@@ -8,18 +7,10 @@ glib::wrapper! {
 }
 
 impl KeyObject {
-    pub fn new(desc: String, fp: String) -> Self {
+    pub fn new(description: String, fingerprint: String) -> Self {
         Object::builder()
-            .property("description", desc)
-            .property("fingerprint", fp)
+            .property("description", description)
+            .property("fingerprint", fingerprint)
             .build()
-    }
-
-    pub fn get_description(&self) -> String {
-        self.imp().description.borrow().clone()
-    }
-
-    pub fn get_fingerprint(&self) -> String {
-        self.imp().fingerprint.borrow().clone()
     }
 }

@@ -6,18 +6,15 @@ sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
   - org.freedesktop.Sdk.Extension.llvm20
-command: /app/bin/mousehole
+command: mousehole
 build-options:
   append-path: "/usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin"
+  prepend-ld-library-path: "/usr/lib/sdk/llvm20/lib"
   env:
     "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": "clang"
     "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=/usr/lib/sdk/rust-stable/bin/mold"
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "clang"
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C link-arg=-fuse-ld=/usr/lib/sdk/rust-stable/bin/mold"
-    build-args:
-      "--share=network"
-    prepend-ld-library-path:
-      "/usr/lib/sdk/llvm19/lib"
 
 finish-args:
   - "--socket=wayland"
@@ -26,23 +23,23 @@ finish-args:
   - "--socket=session-bus"
   - "--share=network"
   - "--filesystem=xdg-config"
+  # received files are saved here
+  - "--filesystem=xdg-download"
   - "--env=RUST_BACKTRACE=1"
-  - "--env=RUST_LOG=mousehole=debug"
   - "--env=GTK_PATH=/app/lib/gtk-4.0"
 
 modules:
   - name: mousehole
     buildsystem: simple
     build-options:
+      # cargo downloads the dependencies during the build
       build-args:
         - "--share=network"
-      append-path: /usr/lib/sdk/rust-stable/bin
       env:
         CARGO_HOME: /run/build/mousehole/cargo
     build-commands:
-      - cargo fetch --manifest-path Cargo.toml --verbose
-      - cargo build
-      - install -Dm0755 target/debug/mousehole /app/bin/mousehole
+      - cargo build --release --locked
+      - install -Dm0755 target/release/mousehole ${FLATPAK_DEST}/bin/mousehole
       - install -Dm0644 mousehole-gtk/resources/dev.leonliu.Mousehole.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
       - install -Dm0644 dev.leonliu.Mousehole.desktop ${FLATPAK_DEST}/share/applications/${FLATPAK_ID}.desktop
     sources:

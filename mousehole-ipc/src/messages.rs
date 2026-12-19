@@ -1,0 +1,406 @@
+//! The messages exchanged between the daemon and its frontends.
+//!
+//! Each message is one line of JSON, tagged with the name of its variant. The daemon sends every
+//! event to every connected frontend, so an event that answers one frontend's request also
+//! reaches the others. A frontend that connects first receives the daemon's whole current state.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ClientConfig, ClientHandle, ClientState, Position};
+
+/// Sent by the daemon to its frontends.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FrontendEvent {
+    /// a client was created
+    Created(ClientHandle, ClientConfig, ClientState),
+    /// no such client
+    NoSuchClient(ClientHandle),
+    /// state changed
+    State(ClientHandle, ClientConfig, ClientState),
+    /// the client was deleted
+    Deleted(ClientHandle),
+    /// new port, reason of failure (if failed)
+    PortChanged(u16, Option<String>),
+    /// list of all clients, used for initial state synchronization
+    Enumerate(Vec<(ClientHandle, ClientConfig, ClientState)>),
+    /// an error occurred
+    Error(String),
+    /// capture status
+    CaptureStatus(Status),
+    /// emulation status
+    EmulationStatus(Status),
+    /// the authorized certificates have been updated (fingerprint to description)
+    AuthorizedUpdated(HashMap<String, String>),
+    /// public key fingerprint of this device
+    PublicKeyFingerprint(String),
+    /// new device connected
+    DeviceConnected {
+        addr: SocketAddr,
+        fingerprint: String,
+    },
+    /// incoming device entered the screen
+    DeviceEntered {
+        fingerprint: String,
+        addr: SocketAddr,
+        pos: Position,
+    },
+    /// incoming disconnected
+    IncomingDisconnected(SocketAddr),
+    /// A computer whose certificate is not authorized tried to connect to this one.
+    ConnectionAttempt { fingerprint: String },
+    /// files were received from a peer and written to these paths
+    IncomingFiles(Vec<PathBuf>),
+    /// Files were received and are held until the user accepts or declines them
+    /// (`accept_files = "prompt"`). Answered with [`FrontendRequest::RespondToFileOffer`].
+    IncomingFilesPending {
+        fingerprint: String,
+        batch: u64,
+        files: Vec<String>,
+        total_bytes: u64,
+    },
+    /// Files were sent. This does not say whose request it answers, so with several frontends
+    /// sending at once it may belong to another one.
+    FilesSent { count: usize },
+    /// Files could not be sent. See [`FrontendEvent::FilesSent`] about several frontends.
+    FilesSendFailed(String),
+    /// whether the pointer may cross to other computers (`false` while suspended)
+    SwitchingEnabled(bool),
+    /// a peer was discovered on the local network via mDNS
+    DiscoveredPeer {
+        /// the name the peer advertises
+        name: String,
+        /// SHA-256 fingerprint of the certificate the peer claims to have
+        fingerprint: String,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    },
+    /// a discovered peer is no longer advertised
+    DiscoveredPeerLost { fingerprint: String },
+    /// The client being controlled became unavailable, so control returned to this computer.
+    ActiveDeviceLost {
+        client: String,
+        reason: DeviceLostReason,
+    },
+    /// reply to [`FrontendRequest::Ping`] with the same number
+    Pong(u64),
+    /// the clipboard shelf changed; carries all entries, newest first
+    ShelfUpdated(Vec<ShelfItem>),
+    /// Control moved to a client, or back to this computer (`active_client` is `None`). Sent only
+    /// if the `show_control_indicator` setting is on.
+    ControlStatus {
+        active_client: Option<ClientHandle>,
+        /// the shortcut that returns control, for display; `None` when control is here
+        release_bind: Option<String>,
+    },
+    /// Reply to [`FrontendRequest::ListFileOffers`]: every offer still waiting for an answer.
+    /// The user was already asked about these through [`FrontendEvent::IncomingFilesPending`], so
+    /// a frontend should not ask again when it sees this.
+    FileOffers(Vec<FileOffer>),
+    /// A held file offer can no longer be answered, so a prompt for it should be closed.
+    FileOfferExpired {
+        fingerprint: String,
+        batch: u64,
+        reason: FileOfferExpiredReason,
+    },
+    /// We did not connect to a client because the machine answering at its
+    /// address has a certificate the user has not authorized. Sent once per
+    /// client and certificate, not on every attempt to cross to it.
+    PeerNotAuthorized {
+        /// the client's hostname, or its address if it has none
+        name: String,
+        fingerprint: String,
+        addr: SocketAddr,
+    },
+}
+
+/// Sent by a frontend to the daemon.
+#[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
+pub enum FrontendRequest {
+    /// activate/deactivate client
+    Activate(ClientHandle, bool),
+    /// add a new client
+    Create,
+    /// change the listen port (recreate udp listener)
+    ChangePort(u16),
+    /// remove a client
+    Delete(ClientHandle),
+    /// request an enumeration of all clients
+    Enumerate(),
+    /// resolve dns
+    ResolveDns(ClientHandle),
+    /// update hostname
+    UpdateHostname(ClientHandle, Option<String>),
+    /// update port
+    UpdatePort(ClientHandle, u16),
+    /// update position
+    UpdatePosition(ClientHandle, Position),
+    /// update fix-ips
+    UpdateFixIps(ClientHandle, Vec<IpAddr>),
+    /// request reenabling input capture
+    EnableCapture,
+    /// request reenabling input emulation
+    EnableEmulation,
+    /// synchronize all state
+    Sync,
+    /// authorize fingerprint (description, fingerprint)
+    AuthorizeKey(String, String),
+    /// remove fingerprint (fingerprint)
+    RemoveAuthorizedKey(String),
+    /// change the command run when the pointer enters the client
+    UpdateEnterHook(ClientHandle, Option<String>),
+    /// change the command run when the pointer leaves the client
+    UpdateLeaveHook(ClientHandle, Option<String>),
+    /// save config file
+    SaveConfiguration,
+    /// send files to every connected peer
+    SendFiles(Vec<PathBuf>),
+    /// send files to one client
+    SendFilesTo(ClientHandle, Vec<PathBuf>),
+    /// Allow the pointer to cross to other computers, or suspend that (`false`), for example
+    /// while a full-screen game runs.
+    SetSwitchingEnabled(bool),
+    /// Accept or decline the files announced by [`FrontendEvent::IncomingFilesPending`].
+    /// Declined files are deleted.
+    RespondToFileOffer {
+        fingerprint: String,
+        batch: u64,
+        accept: bool,
+    },
+    /// lock the screen of this computer and of every connected peer
+    LockAll,
+    /// send the files on this computer's clipboard to every connected peer
+    SendClipboardFiles,
+    /// send the files on this computer's clipboard to one client
+    SendClipboardFilesTo(ClientHandle),
+    /// Send every clipboard change to the peers automatically, or only on
+    /// [`FrontendRequest::SyncClipboard`] (`false`).
+    SetClipboardAutoSync(bool),
+    /// send the current clipboard to the peers now
+    SyncClipboard,
+    /// Ask for a [`FrontendEvent::Pong`] with the same number. The daemon reads the requests of
+    /// one connection in order, so the reply proves that it has read all earlier ones.
+    Ping(u64),
+    /// put the current clipboard on the shared shelf
+    ShelfPush,
+    /// copy the shelf entry with this id to the clipboard
+    ShelfApply(u64),
+    /// remove the shelf entry with this id
+    ShelfRemove(u64),
+    /// pin or unpin the shelf entry with this id
+    ShelfPin(u64, bool),
+    /// remove all shelf entries that are not pinned
+    ShelfClear,
+    /// authorize a discovered peer and create a client for it
+    AddDiscovered {
+        name: String,
+        fingerprint: String,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    },
+    /// ask for the file offers waiting for an answer, see [`FrontendEvent::FileOffers`]
+    ListFileOffers,
+    /// Connect to a discovered peer once, so that it learns our certificate and can show the
+    /// same [pairing code](crate::sas). This authorizes nothing; send
+    /// [`FrontendRequest::AddDiscovered`] after the user has confirmed the code.
+    InitiatePairing {
+        fingerprint: String,
+        addrs: Vec<IpAddr>,
+        port: u16,
+    },
+    /// copy files that were already received to the clipboard, to be pasted in a file manager
+    CopyFilesToClipboard(Vec<PathBuf>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Status {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl From<Status> for bool {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Enabled => true,
+            Status::Disabled => false,
+        }
+    }
+}
+
+/// Why control returned from a client, see [`FrontendEvent::ActiveDeviceLost`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum DeviceLostReason {
+    /// The client is connected but cannot inject input, for example because macOS has not been
+    /// given the Accessibility permission.
+    EmulationUnavailable,
+    /// an established connection dropped or timed out
+    Disconnected,
+    /// the client could not be reached in the first place
+    Unreachable,
+}
+
+/// Why a file offer can no longer be answered, see [`FrontendEvent::FileOfferExpired`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileOfferExpiredReason {
+    /// the user did not answer in time, so the files were deleted
+    TimedOut,
+    /// the sending peer disconnected
+    PeerDisconnected,
+}
+
+/// Received files held until the user accepts or declines them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOffer {
+    /// SHA-256 certificate fingerprint of the sending peer
+    pub fingerprint: String,
+    /// identifies the offer among those of the same peer
+    pub batch: u64,
+    /// file names, sanitized
+    pub files: Vec<String>,
+    /// total size in bytes
+    pub total_bytes: u64,
+}
+
+/// An entry of the clipboard shelf, without its full content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShelfItem {
+    /// only meaningful on this computer; peers may number the same entry differently
+    pub id: u64,
+    /// `"text"` or `"image"`
+    pub kind: String,
+    /// one line describing the content
+    pub preview: String,
+    /// pinned entries are not dropped when the shelf is full
+    pub pinned: bool,
+}
+
+/// Encodes a message as the line that is sent over the channel.
+pub(crate) fn encode_line(message: &impl Serialize) -> String {
+    let mut line = serde_json::to_string(message).expect("messages are valid JSON");
+    line.push('\n');
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+
+    /// Not every message implements `PartialEq`, so this compares the encoded form.
+    fn assert_round_trips<M: Serialize + DeserializeOwned>(message: M) {
+        let line = encode_line(&message);
+        let json = line.strip_suffix('\n').unwrap();
+        assert!(!json.contains('\n'), "must be a single line: {json}");
+        let decoded: M = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(encode_line(&decoded), line);
+    }
+
+    fn client() -> (ClientConfig, ClientState) {
+        let addr: SocketAddr = "[fe80::1]:4242".parse().unwrap();
+        let config = ClientConfig {
+            hostname: Some("laptop".into()),
+            fix_ips: vec![addr.ip()],
+            port: 5000,
+            pos: Position::Top,
+            cmd: Some("first line\nsecond \"line\"".into()),
+            leave_cmd: None,
+        };
+        let state = ClientState {
+            active: true,
+            active_addr: Some(addr),
+            dns_ips: vec![addr.ip()],
+            ips: [addr.ip()].into(),
+            peer_commit: Some(*b"c3b5d20f"),
+            ..Default::default()
+        };
+        (config, state)
+    }
+
+    #[test]
+    fn events_round_trip() {
+        let addr: SocketAddr = "192.168.0.2:4242".parse().unwrap();
+        let fingerprint = || "ab:cd".to_string();
+        let (config, state) = client();
+        let events = [
+            FrontendEvent::Enumerate(vec![(3, config.clone(), state.clone())]),
+            FrontendEvent::Created(3, config, state),
+            FrontendEvent::PortChanged(4242, Some("in use".into())),
+            FrontendEvent::CaptureStatus(Status::Enabled),
+            FrontendEvent::AuthorizedUpdated([(fingerprint(), "laptop".into())].into()),
+            FrontendEvent::DeviceEntered {
+                fingerprint: fingerprint(),
+                addr,
+                pos: Position::Left,
+            },
+            FrontendEvent::IncomingFiles(vec!["/tmp/a b.txt".into()]),
+            FrontendEvent::DiscoveredPeer {
+                name: "laptop".into(),
+                fingerprint: fingerprint(),
+                addrs: vec![addr.ip()],
+                port: 4242,
+            },
+            FrontendEvent::ActiveDeviceLost {
+                client: "laptop".into(),
+                reason: DeviceLostReason::Unreachable,
+            },
+            FrontendEvent::Pong(u64::MAX),
+            FrontendEvent::ShelfUpdated(vec![ShelfItem {
+                id: 3,
+                kind: "text".into(),
+                preview: "hello".into(),
+                pinned: true,
+            }]),
+            FrontendEvent::ControlStatus {
+                active_client: Some(5),
+                release_bind: None,
+            },
+            FrontendEvent::FileOffers(vec![FileOffer {
+                fingerprint: fingerprint(),
+                batch: 7,
+                files: vec!["a.txt".into()],
+                total_bytes: 42,
+            }]),
+            FrontendEvent::FileOfferExpired {
+                fingerprint: fingerprint(),
+                batch: 7,
+                reason: FileOfferExpiredReason::PeerDisconnected,
+            },
+        ];
+        for event in events {
+            assert_round_trips(event);
+        }
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let requests = [
+            FrontendRequest::Create,
+            FrontendRequest::Enumerate(),
+            FrontendRequest::Activate(0, true),
+            FrontendRequest::UpdateHostname(0, None),
+            FrontendRequest::UpdatePosition(0, Position::Bottom),
+            FrontendRequest::UpdateFixIps(0, vec!["::1".parse().unwrap()]),
+            FrontendRequest::SendFilesTo(0, vec!["/tmp/a\nb".into()]),
+            FrontendRequest::Ping(u64::MAX),
+            FrontendRequest::RespondToFileOffer {
+                fingerprint: "ab:cd".into(),
+                batch: 7,
+                accept: true,
+            },
+            FrontendRequest::InitiatePairing {
+                fingerprint: "ab:cd".into(),
+                addrs: vec!["192.168.0.2".parse().unwrap()],
+                port: 4242,
+            },
+        ];
+        for request in requests {
+            assert_round_trips(request);
+        }
+    }
+}

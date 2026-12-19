@@ -16,17 +16,10 @@ log = "0.4.20"
 mousehole-ipc = { path = "../mousehole-ipc" }
 thiserror = "2.0.0"
 
-# Linux system tray (StatusNotifierItem / AppIndicator) reflecting whether
-# control is on a remote machine. Pure-Rust (zbus) SNI, no C deps.
-# Runs on a dedicated thread with its own current-thread tokio runtime: the
-# portal stack (ashpd) pulls in `zbus/tokio`, and cargo feature unification
-# means one shared `zbus` build — so the tray's async runtime must be tokio
-# too, otherwise its zbus connection panics with "no reactor running".
+# for the tray icon; src/tray.rs explains why it needs tokio
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.5"
-# `net` + `time` enable the I/O and timer drivers that the tray runtime's
-# `enable_all()` (and therefore zbus) rely on, so the requirement is explicit
-# here rather than depending on workspace feature unification.
+# zbus needs the reactors behind `net` and `time`
 tokio = { version = "1.32.0", features = ["rt", "net", "time"] }
 
 [build-dependencies]

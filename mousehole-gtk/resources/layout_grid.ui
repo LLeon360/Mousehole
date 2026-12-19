@@ -12,7 +12,6 @@
 				<style>
 					<class name="layout-grid"/>
 				</style>
-				<!-- top edge -->
 				<child>
 					<object class="GtkBox" id="top_edge">
 						<property name="orientation">horizontal</property>
@@ -20,10 +19,10 @@
 						<property name="halign">center</property>
 						<property name="valign">center</property>
 						<property name="hexpand">true</property>
-						<property name="tooltip-text" translatable="yes">Top edge — machines here are reached by moving the mouse off the top of your screen.</property>
+						<property name="tooltip-text" translatable="yes">Top edge: move the mouse past the top of your screen to reach the computers placed here</property>
 						<property name="focusable">true</property>
 						<accessibility>
-							<property name="label" translatable="yes">Top edge drop zone. Drag a machine here, or focus a machine and press the Up arrow key to move it to the top edge.</property>
+							<property name="label" translatable="yes">Top edge. Drag a computer here, or focus a computer and press the Up arrow key.</property>
 						</accessibility>
 						<style>
 							<class name="layout-edge"/>
@@ -34,7 +33,6 @@
 						</layout>
 					</object>
 				</child>
-				<!-- left edge -->
 				<child>
 					<object class="GtkBox" id="left_edge">
 						<property name="orientation">vertical</property>
@@ -42,10 +40,10 @@
 						<property name="halign">center</property>
 						<property name="valign">center</property>
 						<property name="vexpand">true</property>
-						<property name="tooltip-text" translatable="yes">Left edge — machines here are reached by moving the mouse off the left of your screen.</property>
+						<property name="tooltip-text" translatable="yes">Left edge: move the mouse past the left of your screen to reach the computers placed here</property>
 						<property name="focusable">true</property>
 						<accessibility>
-							<property name="label" translatable="yes">Left edge drop zone. Drag a machine here, or focus a machine and press the Left arrow key to move it to the left edge.</property>
+							<property name="label" translatable="yes">Left edge. Drag a computer here, or focus a computer and press the Left arrow key.</property>
 						</accessibility>
 						<style>
 							<class name="layout-edge"/>
@@ -56,7 +54,6 @@
 						</layout>
 					</object>
 				</child>
-				<!-- this machine (centre) -->
 				<child>
 					<object class="GtkBox">
 						<property name="orientation">vertical</property>
@@ -79,7 +76,7 @@
 						</child>
 						<child>
 							<object class="GtkLabel">
-								<property name="label" translatable="yes">This machine</property>
+								<property name="label" translatable="yes">This computer</property>
 								<style>
 									<class name="heading"/>
 								</style>
@@ -87,7 +84,6 @@
 						</child>
 					</object>
 				</child>
-				<!-- right edge -->
 				<child>
 					<object class="GtkBox" id="right_edge">
 						<property name="orientation">vertical</property>
@@ -95,10 +91,10 @@
 						<property name="halign">center</property>
 						<property name="valign">center</property>
 						<property name="vexpand">true</property>
-						<property name="tooltip-text" translatable="yes">Right edge — machines here are reached by moving the mouse off the right of your screen.</property>
+						<property name="tooltip-text" translatable="yes">Right edge: move the mouse past the right of your screen to reach the computers placed here</property>
 						<property name="focusable">true</property>
 						<accessibility>
-							<property name="label" translatable="yes">Right edge drop zone. Drag a machine here, or focus a machine and press the Right arrow key to move it to the right edge.</property>
+							<property name="label" translatable="yes">Right edge. Drag a computer here, or focus a computer and press the Right arrow key.</property>
 						</accessibility>
 						<style>
 							<class name="layout-edge"/>
@@ -109,7 +105,6 @@
 						</layout>
 					</object>
 				</child>
-				<!-- bottom edge -->
 				<child>
 					<object class="GtkBox" id="bottom_edge">
 						<property name="orientation">horizontal</property>
@@ -117,10 +112,10 @@
 						<property name="halign">center</property>
 						<property name="valign">center</property>
 						<property name="hexpand">true</property>
-						<property name="tooltip-text" translatable="yes">Bottom edge — machines here are reached by moving the mouse off the bottom of your screen.</property>
+						<property name="tooltip-text" translatable="yes">Bottom edge: move the mouse past the bottom of your screen to reach the computers placed here</property>
 						<property name="focusable">true</property>
 						<accessibility>
-							<property name="label" translatable="yes">Bottom edge drop zone. Drag a machine here, or focus a machine and press the Down arrow key to move it to the bottom edge.</property>
+							<property name="label" translatable="yes">Bottom edge. Drag a computer here, or focus a computer and press the Down arrow key.</property>
 						</accessibility>
 						<style>
 							<class name="layout-edge"/>

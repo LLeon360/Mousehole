@@ -1,71 +1,54 @@
-//! The clipboard *shelf*: a small, bounded, explicitly-curated list of items
-//! the user has pushed for transfer across machines.
+//! The clipboard shelf: a short list of items the user pushed to share between computers.
 //!
-//! Unlike the live clipboard sync (which mirrors the *current* clipboard), the
-//! shelf is an explicit-push buffer — the user chooses what lands on it. This
-//! keeps it out of the auto-capture / secret-leak surface of a full clipboard
-//! *history* manager: nothing reaches the shelf unless the user asks. Items
-//! sync across peers on push; the buffer is capped and oldest-unpinned entries
-//! are evicted first.
+//! Unlike a clipboard history, it only holds what the user put there.
 
 use std::collections::VecDeque;
 
-use crate::clipboard::Image;
-use crate::protocol::ShelfContent;
+use crate::protocol::{Image, ShelfContent};
 
-/// Default maximum number of entries kept on the shelf. Pinned entries are
-/// never evicted by this bound (but still count toward it).
-pub const DEFAULT_SHELF_CAPACITY: usize = 16;
+/// Number of entries kept. Pinned entries count towards it but are never evicted.
+const DEFAULT_SHELF_CAPACITY: usize = 16;
 
-/// How many characters of a text item to keep for the human-readable preview.
+/// Length of a text preview in characters.
 const PREVIEW_LEN: usize = 80;
 
-/// One entry on the shelf.
 #[derive(Clone, Debug)]
 pub struct ShelfEntry {
-    /// stable, monotonic id assigned by *this* daemon (used by the frontend/CLI
-    /// to address an entry for apply/remove/pin). Ids are local: a synced item
-    /// gets a fresh id on each machine.
+    /// Identifies the entry on this computer. The same item has another id on other computers.
     pub id: u64,
-    /// the item's content (text or image)
     pub content: ShelfContent,
-    /// pinned entries are protected from capacity-based eviction
     pub pinned: bool,
 }
 
 impl ShelfEntry {
-    /// A short, human-readable, one-line preview for listings (never the full
-    /// image bytes). Text is trimmed of newlines and truncated.
+    /// One line that describes the entry in a list.
     pub fn preview(&self) -> String {
         match &self.content {
-            ShelfContent::Text(t) => {
-                let one_line: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                if one_line.chars().count() > PREVIEW_LEN {
-                    let truncated: String = one_line.chars().take(PREVIEW_LEN).collect();
-                    format!("{truncated}…")
-                } else {
-                    one_line
+            ShelfContent::Text(text) => {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                match line.char_indices().nth(PREVIEW_LEN) {
+                    Some((end, _)) => format!("{}…", &line[..end]),
+                    None => line,
                 }
             }
-            ShelfContent::Image { width, height, .. } => {
+            ShelfContent::Image(Image { width, height, .. }) => {
                 format!("[image {width}×{height}]")
             }
         }
     }
 
-    /// `"text"` or `"image"` — a stable kind tag for frontends.
+    /// `"text"` or `"image"`; frontends receive this string.
     pub fn kind(&self) -> &'static str {
         match &self.content {
             ShelfContent::Text(_) => "text",
-            ShelfContent::Image { .. } => "image",
+            ShelfContent::Image(_) => "image",
         }
     }
 }
 
-/// A bounded, explicit-push clipboard shelf.
 #[derive(Debug)]
 pub struct Shelf {
-    /// newest entries at the front
+    /// newest first
     entries: VecDeque<ShelfEntry>,
     capacity: usize,
     next_id: u64,
@@ -78,10 +61,10 @@ impl Default for Shelf {
 }
 
 impl Shelf {
-    pub fn with_capacity(capacity: usize) -> Self {
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: VecDeque::new(),
-            capacity: capacity.max(1),
+            capacity,
             next_id: 0,
         }
     }
@@ -91,20 +74,8 @@ impl Shelf {
         self.entries.iter()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Push `content` onto the front of the shelf, returning the new entry's id.
-    ///
-    /// If an entry with identical content already exists it is *moved* to the
-    /// front (and its id reused) rather than duplicated — re-pushing the same
-    /// thing just bumps its recency. Capacity is enforced by evicting the
-    /// oldest non-pinned entry.
-    ///
-    /// Takes `content` by reference and only clones it when a new entry is
-    /// actually inserted, so re-pushing a large image (the dedup path) doesn't
-    /// allocate+copy a buffer that would be immediately discarded.
+    /// Add `content` as the newest entry and return its id. If the shelf already has the same
+    /// content, that entry moves to the front and keeps its id.
     pub fn push(&mut self, content: &ShelfContent) -> u64 {
         if let Some(pos) = self.entries.iter().position(|e| &e.content == content) {
             let existing = self.entries.remove(pos).expect("position valid");
@@ -123,24 +94,18 @@ impl Shelf {
         id
     }
 
-    /// Look up an entry's content by id (for applying it to the clipboard).
     pub fn get(&self, id: u64) -> Option<&ShelfContent> {
         self.entries.iter().find(|e| e.id == id).map(|e| &e.content)
     }
 
-    /// Remove the entry with `id`. Returns true if one was removed.
+    /// Returns whether an entry was removed.
     pub fn remove(&mut self, id: u64) -> bool {
-        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
-            self.entries.remove(pos);
-            true
-        } else {
-            false
-        }
+        let before = self.entries.len();
+        self.entries.retain(|e| e.id != id);
+        self.entries.len() != before
     }
 
-    /// Set the pinned flag of the entry with `id`. Returns true if the flag
-    /// actually changed (so callers can skip a redundant frontend update when
-    /// the entry is missing or already in the requested state).
+    /// Returns whether the entry exists and its state changed.
     pub fn set_pinned(&mut self, id: u64, pinned: bool) -> bool {
         match self.entries.iter_mut().find(|e| e.id == id) {
             Some(e) if e.pinned != pinned => {
@@ -151,42 +116,22 @@ impl Shelf {
         }
     }
 
-    /// Remove all non-pinned entries. Returns true if anything was removed.
+    /// Remove all entries that are not pinned. Returns whether there were any.
     pub fn clear(&mut self) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.pinned);
         self.entries.len() != before
     }
 
-    /// Evict oldest non-pinned entries until within capacity. Position 0 (the
-    /// entry just pushed to the front) is never evicted, so an explicit push
-    /// always lands even when every *older* entry is pinned — in that case the
-    /// shelf may temporarily exceed capacity, the same as when all entries are
-    /// pinned. Without this guard a push made while every slot is pinned would
-    /// self-evict and silently vanish locally while still being sent to peers.
+    /// Evict the oldest entries that are not pinned. The newest one always stays, so a push is
+    /// never lost. If all others are pinned, the shelf exceeds its capacity.
     fn enforce_capacity(&mut self) {
         while self.entries.len() > self.capacity {
-            let Some(pos) = self
-                .entries
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(i, e)| *i > 0 && !e.pinned)
-                .map(|(i, _)| i)
-            else {
-                break;
+            match self.entries.iter().rposition(|e| !e.pinned) {
+                Some(oldest) if oldest > 0 => self.entries.remove(oldest),
+                _ => break,
             };
-            self.entries.remove(pos);
         }
-    }
-}
-
-/// Convert a clipboard image into shelf content.
-pub fn image_content(image: Image) -> ShelfContent {
-    ShelfContent::Image {
-        width: image.width,
-        height: image.height,
-        rgba: image.rgba,
     }
 }
 
@@ -198,76 +143,58 @@ mod tests {
         ShelfContent::Text(s.into())
     }
 
+    fn ids(shelf: &Shelf) -> Vec<u64> {
+        shelf.entries().map(|e| e.id).collect()
+    }
+
     #[test]
-    fn push_orders_newest_first_and_assigns_ids() {
+    fn newest_entry_is_first() {
         let mut s = Shelf::default();
         let a = s.push(&text("a"));
         let b = s.push(&text("b"));
         assert_ne!(a, b);
-        let ids: Vec<u64> = s.entries().map(|e| e.id).collect();
-        assert_eq!(ids, vec![b, a], "newest first");
+        assert_eq!(ids(&s), [b, a]);
     }
 
     #[test]
-    fn duplicate_push_moves_to_front_keeping_id() {
+    fn duplicate_push_moves_entry_to_front() {
         let mut s = Shelf::default();
         let a = s.push(&text("a"));
-        let _b = s.push(&text("b"));
-        let a_again = s.push(&text("a"));
-        assert_eq!(a, a_again, "re-pushing identical content reuses the id");
-        assert_eq!(s.entries().count(), 2, "no duplicate entry created");
-        assert_eq!(s.entries().next().unwrap().id, a, "moved to front");
+        let b = s.push(&text("b"));
+        assert_eq!(s.push(&text("a")), a);
+        assert_eq!(ids(&s), [a, b]);
     }
 
     #[test]
-    fn capacity_evicts_oldest_unpinned() {
-        let mut s = Shelf::with_capacity(2);
-        let a = s.push(&text("a"));
-        let _b = s.push(&text("b"));
-        let _c = s.push(&text("c"));
-        assert_eq!(s.entries().count(), 2);
-        assert!(s.get(a).is_none(), "oldest 'a' evicted");
-    }
-
-    #[test]
-    fn pinned_entries_survive_eviction() {
+    fn oldest_unpinned_entry_is_evicted() {
         let mut s = Shelf::with_capacity(2);
         let a = s.push(&text("a"));
         assert!(s.set_pinned(a, true));
-        let _b = s.push(&text("b"));
-        let _c = s.push(&text("c"));
-        assert!(s.get(a).is_some(), "pinned 'a' is protected");
-        assert_eq!(s.entries().count(), 2);
+        s.push(&text("b"));
+        let c = s.push(&text("c"));
+        assert_eq!(ids(&s), [c, a]);
     }
 
     #[test]
-    fn push_lands_even_when_all_existing_entries_pinned() {
+    fn push_succeeds_when_all_entries_are_pinned() {
         let mut s = Shelf::with_capacity(2);
         let a = s.push(&text("a"));
         let b = s.push(&text("b"));
-        assert!(s.set_pinned(a, true));
-        assert!(s.set_pinned(b, true));
-        // shelf is full and every entry is pinned; an explicit push must still
-        // land (and is not allowed to self-evict), temporarily exceeding cap.
+        s.set_pinned(a, true);
+        s.set_pinned(b, true);
         let c = s.push(&text("c"));
-        assert!(s.get(c).is_some(), "explicit push must not vanish");
-        assert_eq!(s.entries().next().unwrap().id, c, "newest is at the front");
-        assert_eq!(
-            s.entries().count(),
-            3,
-            "pinned entries survive, cap exceeded"
-        );
+        assert_eq!(ids(&s), [c, b, a]);
     }
 
     #[test]
-    fn clear_keeps_pinned() {
+    fn clear_keeps_pinned_entries() {
         let mut s = Shelf::default();
-        let a = s.push(&text("a"));
+        s.push(&text("a"));
         let b = s.push(&text("b"));
         s.set_pinned(b, true);
-        s.clear();
-        assert!(s.get(a).is_none());
-        assert!(s.get(b).is_some());
+        assert!(s.clear());
+        assert_eq!(ids(&s), [b]);
+        assert!(!s.clear());
     }
 
     #[test]
@@ -275,39 +202,20 @@ mod tests {
         let mut s = Shelf::default();
         let a = s.push(&text("a"));
         assert!(s.remove(a));
-        assert!(!s.remove(a), "second remove is a no-op");
-        assert!(s.is_empty());
+        assert!(!s.remove(a));
+        assert!(s.get(a).is_none());
     }
 
     #[test]
-    fn preview_is_single_line_and_truncated() {
-        let entry = ShelfEntry {
+    fn preview_is_one_truncated_line() {
+        let entry = |content| ShelfEntry {
             id: 0,
-            content: text(&"x ".repeat(100)),
+            content,
             pinned: false,
         };
-        let p = entry.preview();
-        assert!(
-            p.chars().count() <= PREVIEW_LEN + 1,
-            "truncated with ellipsis"
-        );
-        assert!(!p.contains('\n'));
-    }
-
-    #[test]
-    fn valid_dims_rejects_mismatched_image() {
-        let good = ShelfContent::Image {
-            width: 2,
-            height: 2,
-            rgba: vec![0; 2 * 2 * 4],
-        };
-        let bad = ShelfContent::Image {
-            width: 2,
-            height: 2,
-            rgba: vec![0; 3],
-        };
-        assert!(good.valid_dims());
-        assert!(!bad.valid_dims());
-        assert!(text("anything").valid_dims());
+        assert_eq!(entry(text("a\n b\tc")).preview(), "a b c");
+        let long = entry(text(&"é\n".repeat(100))).preview();
+        assert_eq!(long.chars().count(), PREVIEW_LEN + 1);
+        assert!(long.ends_with('…'));
     }
 }

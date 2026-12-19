@@ -1,6 +1,6 @@
 [Unit]
 Description=Mousehole
-# mousehole needs an active graphical session
+# Mousehole needs an active graphical session
 After=graphical-session.target
 # make sure the service terminates with the graphical session
 BindsTo=graphical-session.target

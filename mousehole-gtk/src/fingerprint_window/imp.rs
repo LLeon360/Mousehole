@@ -16,8 +16,6 @@ pub struct FingerprintWindow {
     pub description: TemplateChild<Text>,
     #[template_child]
     pub fingerprint: TemplateChild<Text>,
-    #[template_child]
-    pub confirm_button: TemplateChild<Button>,
 }
 
 #[glib::object_subclass]
@@ -44,6 +42,10 @@ impl FingerprintWindow {
     fn handle_confirm(&self, _button: Button) {
         let desc = self.description.text().as_str().trim().to_owned();
         let fp = self.fingerprint.text().as_str().trim().to_owned();
+        if fp.is_empty() {
+            self.fingerprint.grab_focus();
+            return;
+        }
         self.obj().emit_by_name("confirm-clicked", &[&desc, &fp])
     }
 }
@@ -63,5 +65,4 @@ impl ObjectImpl for FingerprintWindow {
 
 impl WidgetImpl for FingerprintWindow {}
 impl WindowImpl for FingerprintWindow {}
-impl ApplicationWindowImpl for FingerprintWindow {}
 impl AdwWindowImpl for FingerprintWindow {}

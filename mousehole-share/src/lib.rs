@@ -1,24 +1,35 @@
-//! Reliable data-plane side-channel for Mousehole / Mousehole.
+//! Clipboard sync and file transfer between computers.
 //!
-//! The input plane (mouse/keyboard) is latency-sensitive and uses UDP + DTLS.
-//! Clipboard contents — and, in a later phase, file transfers — instead need
-//! reliable, ordered delivery, so they travel over a separate TCP + TLS channel
-//! ([`channel`]) that reuses the same self-signed certificate and SHA-256
-//! fingerprint authorization as the input plane.
+//! Mouse and keyboard events need low latency and travel over UDP with DTLS. Clipboard contents
+//! and files need reliable, ordered delivery, so this crate carries them over TCP with TLS, on
+//! the same port number and with the same certificates. This connection is called the data plane.
 //!
-//! [`ShareManager`] is the entry point: the service constructs one, feeds it
-//! peer addresses via [`ShareManager::ensure_peer`], and drains
-//! [`ShareEvent`]s from its event loop.
+//! [`ShareManager`] is the entry point. The service creates one, tells it which addresses to stay
+//! connected to with [`ShareManager::ensure_peer`], and reads [`ShareEvent`]s in its event loop.
+//!
+//! Inside the crate:
+//! - `manager`: the handle and its events; `data_plane`: the task behind it, which owns all state
+//! - `channel`: TLS connections; `connect`: listening and dialing; `peers`: the live connections
+//! - `protocol`: the messages and how they are framed
+//! - `clipboard_sync`: which clipboard changes to send, on top of `clipboard`
+//! - `shelf`: the list of clipboard items the user pushed
+//! - `transfer`: sending files, writing received ones, and offers waiting for an answer
+//! - `clipboard_files`: lists of files on the OS clipboard, for copy and paste in a file manager
 
 pub mod channel;
-pub mod clipboard;
-pub mod clipboard_files;
-pub mod manager;
+mod clipboard;
+mod clipboard_files;
+mod clipboard_sync;
+mod connect;
+mod data_plane;
+mod manager;
+mod peers;
 pub mod protocol;
-pub mod shelf;
-pub mod transfer;
+mod shelf;
+#[cfg(test)]
+mod testing;
+mod transfer;
 
-pub use clipboard::Image;
-pub use manager::{ClipboardSyncMode, FileOfferExpiredReason, HeldOffer, ShareEvent, ShareManager};
-pub use protocol::{DataMsg, EdgePosition, ShelfContent};
-pub use shelf::{Shelf, ShelfEntry};
+pub use clipboard_sync::ClipboardSyncMode;
+pub use manager::{FileOfferExpiredReason, HeldOffer, ShareEvent, ShareManager, ShelfItemInfo};
+pub use protocol::{DataMsg, EdgePosition};

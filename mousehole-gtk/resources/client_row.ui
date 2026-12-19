@@ -1,110 +1,94 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <interface>
 	<template class="ClientRow" parent="AdwExpanderRow">
-		<property name="title">hostname</property>
-		<!-- enabled -->
 		<child type="prefix">
 			<object class="GtkSwitch" id="enable_switch">
 				<property name="valign">center</property>
 				<property name="halign">end</property>
-				<property name="tooltip-text" translatable="yes">enable</property>
+				<property name="tooltip-text" translatable="yes">Turn on to use this computer</property>
 			</object>
 		</child>
 		<child type="suffix">
 			<object class="GtkButton" id="dns_button">
 				<signal name="clicked" handler="handle_request_dns" swapped="true"/>
-				<!--<property name="icon-name">network-wired-disconnected-symbolic</property>-->
 				<property name="icon-name">network-wired-symbolic</property>
 				<property name="valign">center</property>
 				<property name="halign">end</property>
-				<property name="tooltip-text" translatable="yes">resolve host</property>
 			</object>
 		</child>
-		<!-- controllable (pong `alive`) indicator, distinct from the
-		     dns_button "connected" (data-plane) dot: green when the peer can
-		     actually accept input, dimmed when reachable but not pilotable -->
 		<child type="suffix">
 			<object class="GtkImage" id="controllable_indicator">
 				<property name="icon-name">input-mouse-symbolic</property>
 				<property name="valign">center</property>
 				<property name="halign">end</property>
-				<property name="tooltip-text" translatable="yes">controllable</property>
 			</object>
 		</child>
 		<child type="suffix">
 			<object class="GtkSpinner" id="dns_loading_indicator">
 			</object>
 		</child>
-		<!-- host -->
 		<child>
 			<object class="AdwActionRow">
-				<property name="title">hostname</property>
-				<property name="subtitle">port</property>
-				<!-- hostname -->
+				<property name="title" translatable="yes">Address</property>
+				<property name="subtitle" translatable="yes">Hostname or IP address, and port</property>
 				<child>
 					<object class="GtkEntry" id="hostname">
-						<!-- <property name="title" translatable="yes">hostname</property> -->
 						<property name="xalign">0.5</property>
 						<property name="valign">center</property>
-						<property name="placeholder-text">hostname</property>
-						<property name="tooltip-text" translatable="yes">The hostname shown in the other machine's General section. On macOS, append .local (e.g. my-mac.local).</property>
+						<property name="placeholder-text" translatable="yes">Hostname</property>
+						<property name="tooltip-text" translatable="yes">The hostname shown on the other computer's Settings page, or its IP address. On a Mac, add .local to the hostname, for example my-pc.local.</property>
 						<property name="width-chars">-1</property>
 					</object>
 				</child>
-				<!-- port -->
 				<child>
 					<object class="GtkEntry" id="port">
-						<!-- <property name="title" translatable="yes">port</property> -->
-                        <property name="max-width-chars">5</property>
+						<property name="max-width-chars">5</property>
 						<property name="input_purpose">GTK_INPUT_PURPOSE_NUMBER</property>
 						<property name="xalign">0.5</property>
 						<property name="valign">center</property>
 						<property name="placeholder-text">4242</property>
-						<property name="tooltip-text" translatable="yes">Port the other machine listens on (default 4242). Must match its General section.</property>
+						<property name="tooltip-text" translatable="yes">The port shown on the other computer's Settings page (4242 unless it was changed there)</property>
 						<property name="width-chars">5</property>
 					</object>
 				</child>
 			</object>
 		</child>
-		<!-- send files -->
 		<child>
-			<object class="AdwActionRow" id="send_files_row">
-				<property name="title">send files to this client</property>
-				<property name="subtitle">drop files, pick them, or send what you copied</property>
+			<object class="AdwActionRow">
+				<property name="title" translatable="yes">Send files to this computer</property>
+				<property name="subtitle" translatable="yes">Drop files here, send the files you copied, or choose them</property>
 				<child>
-					<object class="GtkButton" id="send_clipboard_files_button">
+					<object class="GtkButton">
 						<signal name="clicked" handler="handle_request_send_clipboard_files" swapped="true"/>
 						<property name="icon-name">edit-paste-symbolic</property>
 						<property name="valign">center</property>
 						<property name="halign">center</property>
-						<property name="name">send-clipboard-files-button</property>
-						<property name="tooltip-text" translatable="yes">send copied files (from clipboard)</property>
+						<property name="tooltip-text" translatable="yes">Send the files you copied</property>
 					</object>
 				</child>
 				<child>
-					<object class="GtkButton" id="send_files_button">
+					<object class="GtkButton">
 						<signal name="clicked" handler="handle_request_send_files" swapped="true"/>
 						<property name="icon-name">document-send-symbolic</property>
 						<property name="valign">center</property>
 						<property name="halign">center</property>
-						<property name="name">send-files-button</property>
-						<property name="tooltip-text" translatable="yes">send files…</property>
+						<property name="tooltip-text" translatable="yes">Choose files to send</property>
 						<style><class name="suggested-action"/></style>
 					</object>
 				</child>
 			</object>
 		</child>
-		<!-- delete button -->
 		<child>
-			<object class="AdwActionRow" id="delete_row">
-				<property name="title">delete this client</property>
+			<object class="AdwActionRow">
+				<property name="title" translatable="yes">Remove this computer</property>
+				<property name="subtitle" translatable="yes">It stays under Authorized computers until you remove it there too</property>
 				<child>
-					<object class="GtkButton" id="delete_button">
-						<signal name="activate" handler="handle_client_delete" object="delete_row" swapped="true"/>
+					<object class="GtkButton">
+						<signal name="clicked" handler="handle_client_delete" swapped="true"/>
 						<property name="icon-name">user-trash-symbolic</property>
 						<property name="valign">center</property>
 						<property name="halign">center</property>
-						<property name="name">delete-button</property>
+						<property name="tooltip-text" translatable="yes">Remove</property>
 						<style><class name="error"/></style>
 					</object>
 				</child>

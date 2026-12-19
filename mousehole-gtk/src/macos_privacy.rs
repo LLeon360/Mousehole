@@ -1,11 +1,7 @@
-//! Tiny macOS Privacy-pane helpers used by the GUI.
+//! The macOS permissions Mousehole needs, and relaunching the app after they change.
 //!
-//! On macOS 13+, the Accessibility grant transitively confers the
-//! listen-only event-tap privilege that Input Monitoring gates and the
-//! synthesize-event privilege that Post Event gates, and the bundle
-//! typically isn't even listed in those separate panes. So the single
-//! user-facing action for any missing-capture or missing-emulation
-//! scenario is "re-toggle Accessibility" — we don't route elsewhere.
+//! Since macOS 13, the Accessibility permission also covers what Input Monitoring and Post
+//! Event allow, so Accessibility is the only one the user is asked to turn on.
 
 use std::ffi::{c_uchar, c_void};
 use std::io;
@@ -17,15 +13,13 @@ use std::sync::{Mutex, Once};
 
 use gtk::glib;
 
-// Launch Services can briefly retain the old registration after process exit;
-// `-n` guarantees the scheduled one-shot starts a fresh process.
+// Waits until stdin is closed, then runs `open -n <bundle>`. Without `-n`, macOS may still
+// consider the app running shortly after it exited, and not start it.
 const RELAUNCH_AFTER_EXIT_SCRIPT: &str = "while IFS= read -r _; do :; done; exec \"$1\" -n \"$2\"";
 static RELAUNCH_SIGNAL: Mutex<Option<UnixStream>> = Mutex::new(None);
 
-// Apple declares `AXIsProcessTrusted` as returning `Boolean` (`unsigned char`),
-// NOT C's `bool`. Rust's `bool` has a strict bit pattern (0 or 1) so binding
-// a `Boolean`-returning function as `-> bool` is technically UB if Apple ever
-// returns a non-canonical true value. Keep these as `c_uchar` and normalize.
+// These return `Boolean`, which is an `unsigned char` and not a C `bool`. Declaring them as
+// `-> bool` would be undefined behavior for any value other than 0 and 1.
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> c_uchar;
@@ -60,10 +54,6 @@ extern "C" {
     fn CGRequestListenEventAccess() -> c_uchar;
     fn CGRequestPostEventAccess() -> c_uchar;
 
-    // CFMachPortRef CGEventTapCreate(
-    //     CGEventTapLocation tap, CGEventTapPlacement place,
-    //     CGEventTapOptions options, CGEventMask eventsOfInterest,
-    //     CGEventTapCallBack callback, void *userInfo);
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -81,28 +71,18 @@ pub fn accessibility_granted() -> bool {
 }
 
 pub enum AccessibilityChange {
-    /// AX was missing at startup and the user has now granted it.
-    /// Capture/emulation still need a relaunch to take effect, since
-    /// the daemon subprocess already bailed.
+    /// The daemon could not start capture and emulation without the permission, and only a
+    /// relaunch makes it try again.
     Granted,
-    /// AX was granted and the user has now revoked it. Quit immediately
-    /// — leaving the process alive with an active CGEventTap at
-    /// HeadInsertEventTap can wedge system input (clicks/keys silently
-    /// consumed) until the process dies. See
-    /// macos-cgeventtap-drop-fallthrough-tcc-revoke skill for the
-    /// underlying event-tap-disable footgun.
+    /// The app has to quit at once. An event tap that is still active after the permission
+    /// is gone can swallow all clicks and keys until its process ends.
     Revoked,
 }
 
-/// Poll for Accessibility grant/revoke transitions. Starts a 1-second
-/// GLib timer that fires `on_change` every time `AXIsProcessTrusted()`
-/// flips, and keeps running for the lifetime of the process.
-///
-/// We rely on polling rather than AXObserver because the AX notification
-/// API requires a trusted process to subscribe — the precondition we
-/// can't assume. This runs on the GTK main thread (via
-/// `timeout_add_seconds_local`).
-pub fn watch_accessibility_state<F>(mut on_change: F)
+/// Call `on_change` on the GTK main thread whenever the Accessibility permission changes.
+/// This polls, because macOS only sends accessibility notifications to apps that already have
+/// the permission.
+pub fn watch_accessibility<F>(mut on_change: F)
 where
     F: FnMut(AccessibilityChange) + 'static,
 {
@@ -127,12 +107,11 @@ pub fn open_accessibility_settings() {
     open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
 }
 
-/// Schedule a fresh instance of the current `.app` bundle.
+/// Start the app again once this process has exited. After this returns `Ok`, the caller has
+/// to quit.
 ///
-/// The helper waits for this process to exit. When this GUI owns the daemon,
-/// that follows the graceful shutdown and reap performed by `main`, so the
-/// next instance cannot race its IPC socket. Separately managed daemons are
-/// left untouched. The caller should quit only after this returns successfully.
+/// Waiting for the exit matters because `main` stops the daemon on the way out. A new instance
+/// started earlier would connect to that daemon and lose it.
 pub fn relaunch_bundle() -> io::Result<()> {
     let bundle = bundle_path(&std::env::current_exe()?)?;
     let mut signal = RELAUNCH_SIGNAL
@@ -142,9 +121,8 @@ pub fn relaunch_bundle() -> io::Result<()> {
         return Ok(());
     }
 
-    // The daemon was spawned before this pair exists, so it cannot keep the
-    // write end alive. The OS closes it when this GUI process exits, which
-    // releases the helper without relying on a delay or a reusable PID.
+    // The operating system closes `write_end` when this process exits, however that happens.
+    // The daemon is already running and did not inherit it, so it cannot keep it open.
     let (read_end, write_end) = UnixStream::pair()?;
     relaunch_command(&bundle, read_end).spawn().map(drop)?;
     *signal = Some(write_end);
@@ -197,31 +175,19 @@ fn relaunch_command_with_opener(opener: &Path, bundle: &Path, read_end: UnixStre
     command
 }
 
-/// Make sure the app appears in System Settings → Privacy → Input Monitoring.
+/// Make the app appear under Privacy > Input Monitoring in the system settings.
 ///
-/// `CGRequestListenEventAccess()` is *supposed* to register the app in the
-/// list (and prompt) on first call, but in practice — particularly after a
-/// `tccutil reset ListenEvent <bundle>` — it often silently no-ops and the
-/// app never gets added. The reliable way to force registration is to
-/// attempt a protected action: create a `CGEventTap`. If permission is
-/// missing the call returns null, but the attempt itself causes TCC to add
-/// the bundle to the Input Monitoring pane so the user can toggle it on.
-/// If permission already exists the tap is created successfully, and we
-/// tear it down immediately so it doesn't intercept events.
+/// `CGRequestListenEventAccess` should do that but often does nothing, in particular after
+/// `tccutil reset ListenEvent`. Trying to create an event tap does it reliably, even when the
+/// attempt fails.
 unsafe fn ensure_listed_in_input_monitoring() {
     let req = CGRequestListenEventAccess();
     log::debug!("CGRequestListenEventAccess() = {req}");
     let cb = input_monitoring_noop_tap_callback as *const c_void;
-    // Use kCGSessionEventTap (1), NOT kCGHIDEventTap (0). The HID tap sits
-    // below window-server input and requires Accessibility in addition to
-    // Input Monitoring, so attempting it when Accessibility isn't granted
-    // surfaces an Accessibility prompt as a side effect — which is confusing
-    // on top of the real Accessibility prompt we already fire explicitly.
-    // The session tap requires only Input Monitoring, so its failure is a
-    // clean "Input Monitoring missing" signal that TCC uses to list the
-    // bundle under the Input Monitoring pane.
-    // kCGHeadInsertEventTap = 0, kCGEventTapOptionListenOnly = 1,
-    // mask kCGEventKeyDown = 1 << 10.
+    // A session tap (1) needs only Input Monitoring. A HID tap (0) needs Accessibility as
+    // well, and asking for one would show a second Accessibility prompt.
+    // The other arguments: kCGHeadInsertEventTap = 0, kCGEventTapOptionListenOnly = 1, and a
+    // mask of kCGEventKeyDown = 1 << 10.
     let tap = CGEventTapCreate(1, 0, 1, 1 << 10, cb, std::ptr::null());
     log::debug!("CGEventTapCreate(kCGSessionEventTap) -> {tap:?}");
     if !tap.is_null() {
@@ -235,9 +201,7 @@ extern "C" fn input_monitoring_noop_tap_callback(
     event: *const c_void,
     _refcon: *const c_void,
 ) -> *const c_void {
-    // Pass through unchanged. This tap is never added to a run loop, so
-    // in practice the callback never fires — it exists only so the tap
-    // can be created (and the attempt is what forces TCC registration).
+    // Never called, because the tap is not added to a run loop.
     event
 }
 
@@ -247,32 +211,18 @@ fn open_url(url: &str) {
     }
 }
 
-/// One-shot, at GUI startup: if a permission is missing, fire the system
-/// prompt. This is where the familiar first-launch "Mousehole.app would
-/// like to control this computer" alert comes from. Subsequent clicks on
-/// the Reenable button use URL-scheme navigation instead, so we never
-/// double up alerts on retries.
-///
-/// Guarded with a `Once` because GApplication::activate can fire more
-/// than once in a process (reactivation, window presentation) and we
-/// must not re-pop the TCC alert on each activation — that looks like a
-/// bug to the user.
-pub fn fire_initial_prompts() {
-    static FIRED: Once = Once::new();
-    FIRED.call_once(fire_initial_prompts_inner);
+/// Show the system prompt for the Accessibility permission if it is missing. Does nothing when
+/// called again, so that activating the app does not repeat the prompt.
+pub fn request_permissions() {
+    static REQUESTED: Once = Once::new();
+    REQUESTED.call_once(request_permissions_once);
 }
 
-fn fire_initial_prompts_inner() {
+fn request_permissions_once() {
     if !accessibility_granted() {
-        // When Accessibility isn't granted yet, ONLY fire the Accessibility
-        // prompt. Do NOT also try to register Input Monitoring or Post Event
-        // — those paths have been observed to surface a second Accessibility
-        // dialog on top of the one we fire explicitly (Post Event is part of
-        // the Accessibility category on modern macOS, and CGEventTap attempts
-        // can bail on Accessibility before they reach the Input Monitoring
-        // check). Once the user grants Accessibility and relaunches, this
-        // branch is skipped and we register the other grants cleanly below.
-        log::info!("firing first-launch Accessibility prompt");
+        // Only this prompt. Registering for the other two permissions without Accessibility
+        // can show a second Accessibility prompt on top, so that waits for the next launch.
+        log::info!("asking for the Accessibility permission");
         unsafe {
             let key = kAXTrustedCheckOptionPrompt;
             let value = kCFBooleanTrue;
@@ -289,18 +239,12 @@ fn fire_initial_prompts_inner() {
         }
         return;
     }
-    // Accessibility is granted. Attempt Input Monitoring registration
-    // unconditionally — even if preflight returns true — so the bundle gets
-    // listed in System Settings under its own identity (otherwise launches
-    // from a parent process that already has Input Monitoring, e.g. Terminal,
-    // inherit the grant but the bundle is never listed for the user to
-    // toggle persistently).
+    // Do this even if the permission seems to be granted: an app started from a terminal
+    // inherits the permission of the terminal and is not listed itself.
     log::info!("ensuring Mousehole is listed under Input Monitoring");
     unsafe {
         ensure_listed_in_input_monitoring();
     }
-    // Same for Post Event: now that Accessibility is present, this call is
-    // safe — it won't surface the generic Accessibility prompt.
     log::info!("ensuring Mousehole is listed under Accessibility > Post Event");
     unsafe {
         CGRequestPostEventAccess();
@@ -341,7 +285,7 @@ mod tests {
 
     #[test]
     fn relaunch_arguments_preserve_bundle_path() {
-        let bundle = Path::new("/Applications/Lan $Mouse `테스트`.app");
+        let bundle = Path::new("/Applications/Mouse $hole `테스트`.app");
         let (read_end, _write_end) = UnixStream::pair().unwrap();
         let command = relaunch_command(bundle, read_end);
         assert_eq!(command.get_program(), OsStr::new("/bin/sh"));
@@ -358,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_waits_for_exit_signal_past_old_delay() {
+    fn relaunch_waits_for_the_exit_signal() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -379,13 +323,12 @@ mod tests {
             .spawn()
             .unwrap();
 
-        // The old implementation opened after one second even if this process
-        // was still alive. Keep its exit signal alive past that boundary.
+        // As long as `write_end` is open, the app must not be started.
         thread::sleep(Duration::from_millis(1250));
         assert!(!marker.exists());
 
         drop(write_end);
-        // Generous upper bound (10s) so slow shared CI runners don't flake.
+        // Wait up to 10 seconds, for slow CI runners.
         let status = (0..400).find_map(|_| {
             let status = helper.try_wait().unwrap();
             if status.is_none() {

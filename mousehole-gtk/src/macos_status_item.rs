@@ -1,3 +1,9 @@
+//! The menu bar icon on macOS. A left click opens a small area to drop files on, a right
+//! click opens a menu.
+//!
+//! This calls AppKit through `objc_msgSend`, which is declared once for every signature that is
+//! used here.
+
 #![allow(clashing_extern_declarations)]
 
 use std::{
@@ -18,12 +24,8 @@ type Class = *mut c_void;
 type Sel = *mut c_void;
 type Bool = i8;
 
-/// `NSRect` / `CGRect` (origin + size, four `CGFloat`s). Declared `#[repr(C)]`
-/// and passed *by value* so the compiler applies the correct per-architecture C
-/// ABI: on x86_64 a 32-byte struct is classified MEMORY and passed on the stack,
-/// whereas on ARM64 it is a homogeneous float aggregate passed in `d0`-`d3`.
-/// Decomposing it into four `c_double` arguments only happens to match ARM64 and
-/// would corrupt the call on Intel Macs, so we never do that.
+/// `NSRect`. It has to be passed by value as one struct: splitting it into four numbers works on
+/// ARM64, which passes both in the same registers, but not on x86_64.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NsRect {
@@ -39,13 +41,8 @@ struct StatusItem {
     _hold: gio::ApplicationHoldGuard,
     _delegate: Id,
     _status_item: Id,
-    /// The Open/Quit menu, kept so a right/control-click can pop it up now that
-    /// the button's primary (left) click is bound to the drop-zone popover
-    /// instead of `setMenu:`.
     menu: Id,
-    /// The `NSStatusBarButton`, used to anchor the popover and the pop-up menu.
     button: Id,
-    /// The tray-anchored file drop zone popover, toggled on left-click.
     popover: Id,
 }
 
@@ -90,7 +87,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
             );
             let status_item = msg_send_id_f64(status_bar, sel(c"statusItemWithLength:"), -1.0);
             assert!(!status_item.is_null(), "statusItemWithLength returned null");
-            // Retain so the status item survives autorelease pool drain.
+            // Without `retain`, the next autorelease pool drain frees it.
             let status_item = msg_send_id(status_item, sel(c"retain"));
 
             let button = msg_send_id(status_item, sel(c"button"));
@@ -102,11 +99,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 msg_send_void_id(item, sel(c"setTarget:"), delegate);
             }
 
-            // Bind the button's action to the delegate rather than using
-            // `setMenu:`. A left-click toggles the drop-zone popover; a
-            // right/control-click pops the Open/Quit menu (see
-            // `status_item_clicked`). `sendActionOn:` makes both mouse buttons
-            // fire the action so we can route them ourselves.
+            // Not `setMenu:`, which would open the menu on every click.
             msg_send_void_id(button, sel(c"setTarget:"), delegate);
             msg_send_void_sel(button, sel(c"setAction:"), sel(c"statusItemClicked:"));
             const EVENT_MASK_LEFT_MOUSE_DOWN: usize = 1 << 1;
@@ -137,9 +130,8 @@ pub fn setup(app: &adw::Application, window: &Window) {
     });
 }
 
-// Prefer a pre-rendered template PNG (black silhouette with alpha) so macOS
-// auto-tints the glyph to match the menu bar in light and dark modes.
-// Falls back to the full-color icns, then to "LM" text.
+/// Show the template image, which macOS tints to match the menu bar. The app icon and the text
+/// are there in case the bundle lacks it.
 unsafe fn set_button_image(button: Id) {
     if let Some(image) = load_menubar_template() {
         msg_send_void_bool(image, sel(c"setTemplate:"), 1);
@@ -151,7 +143,7 @@ unsafe fn set_button_image(button: Id) {
         return;
     }
     log::warn!("no menu bar image available; falling back to text title");
-    msg_send_void_id(button, sel(c"setTitle:"), nsstring(c"LM"));
+    msg_send_void_id(button, sel(c"setTitle:"), nsstring(c"MH"));
 }
 
 unsafe fn load_menubar_template() -> Option<Id> {
@@ -184,11 +176,11 @@ unsafe fn load_resource_image(name: &CStr, ext: &CStr, size_pt: c_double) -> Opt
     if image.is_null() {
         return None;
     }
-    // Render at menu bar height; 22pt is the full status bar icon height.
     msg_send_void_size(image, sel(c"setSize:"), size_pt, size_pt);
     Some(image)
 }
 
+/// In points. This is the full height of the menu bar.
 const MENUBAR_ICON_SIZE: c_double = 22.0;
 
 unsafe fn menu(items: &[Id]) -> Id {
@@ -252,8 +244,6 @@ fn delegate_class() -> Class {
             status_item_clicked as *const c_void,
             c"v@:@".as_ptr(),
         );
-        // kAEReopenApplication handler — fires when the user re-launches
-        // the .app while it's already running (Finder, `open`, Dock).
         class_addMethod(
             class,
             sel(c"handleReopenEvent:withReplyEvent:"),
@@ -270,7 +260,7 @@ extern "C" fn show_mousehole(_this: Id, _cmd: Sel, _sender: Id) {
 }
 
 extern "C" fn handle_reopen_event(_this: Id, _cmd: Sel, _event: Id, _reply: Id) {
-    log::debug!("kAEReopenApplication received — presenting main window");
+    log::debug!("app opened again, showing the window");
     present_window();
 }
 
@@ -291,42 +281,26 @@ fn present_window() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Tray-anchored file drop zone
-//
-// A left-click on the status-item button toggles an `NSPopover` whose content
-// view is a custom `NSView` dragging destination; dropping file(s) on it hands
-// their paths to the existing directed-send path (`Window::send_files_from_tray`
-// -> `FrontendRequest::SendFilesTo`), so no new transfer/networking is added.
-//
-// ---------------------------------------------------------------------------
-
-/// `NSDragOperationCopy` — the operation we advertise/accept for file drops.
+// Constants from AppKit.
+/// `NSDragOperationCopy`
 const NS_DRAG_OPERATION_COPY: usize = 1;
-/// `NSPopoverBehaviorTransient` — the popover closes when the user interacts
-/// outside of it, so we don't have to track focus loss ourselves.
+/// `NSPopoverBehaviorTransient`: closes when the user clicks elsewhere.
 const NS_POPOVER_BEHAVIOR_TRANSIENT: isize = 1;
-/// `NSRectEdgeMinY` — anchor the popover below the menu-bar button.
+/// `NSRectEdgeMinY`: below the button.
 const NS_RECT_EDGE_MIN_Y: usize = 1;
-/// `NSTextAlignmentCenter`.
+/// `NSTextAlignmentCenter`
 const NS_TEXT_ALIGNMENT_CENTER: isize = 2;
-/// `NSEventTypeRightMouseDown`.
+/// `NSEventTypeRightMouseDown`
 const NS_EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
-/// `NSEventModifierFlagControl` (control-click == secondary click).
+/// `NSEventModifierFlagControl`. Control-click counts as a right click.
 const NS_EVENT_MODIFIER_FLAG_CONTROL: usize = 1 << 18;
 
 const DROP_ZONE_WIDTH: c_double = 260.0;
 const DROP_ZONE_HEIGHT: c_double = 140.0;
 
-/// The delegate action bound to the status-item button. Routes a secondary
-/// (right/control) click to the Open/Quit menu and a primary click to the
-/// drop-zone popover.
 extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
-    // Copy the raw handles out and drop the `STATUS_ITEM` borrow *before*
-    // calling into AppKit: `popUpMenuPositioningItem:` tracks the menu modally
-    // and fires the selected item's action (e.g. `showMousehole:` ->
-    // `present_window`) synchronously, which re-borrows `STATUS_ITEM` — holding
-    // the borrow across that call would panic with a double borrow.
+    // Release the borrow before calling AppKit. The menu runs the chosen action before it
+    // returns, and that action borrows `STATUS_ITEM` too.
     let Some((menu, button, popover)) = STATUS_ITEM.with(|item| {
         item.borrow()
             .as_ref()
@@ -346,9 +320,6 @@ extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
         };
 
         if secondary {
-            // Pop the existing Open/Quit menu at the button. Using
-            // `popUpMenuPositioningItem:atLocation:inView:` avoids re-triggering
-            // the button action (which `performClick:` would).
             msg_send_void_id_point_id(
                 menu,
                 sel(c"popUpMenuPositioningItem:atLocation:inView:"),
@@ -368,12 +339,10 @@ unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
         msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
         return;
     }
-    // A menu-bar-only (accessory) app is not active by default; activate so the
-    // popover can become key and receive the drag session.
+    // An app without a Dock icon is not active by default, and its popover would not get the
+    // drag.
     msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
-    // A zero positioning rect makes AppKit fall back to `button.bounds`, so the
-    // popover anchors to the whole status button (documented `NSZeroRect`
-    // behaviour) without us needing a struct-returning `bounds` message.
+    // An empty rect stands for the whole button.
     msg_send_show_popover(
         popover,
         sel(c"showRelativeToRect:ofView:preferredEdge:"),
@@ -388,8 +357,7 @@ unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
     );
 }
 
-/// Build the popover whose content view is the file drop zone. Retained so it
-/// survives the autorelease pool drain, like the status item itself.
+/// The popover with the area to drop files on.
 unsafe fn build_drop_popover() -> Id {
     let drop_view = new_drop_view();
 
@@ -414,8 +382,6 @@ unsafe fn build_drop_popover() -> Id {
     msg_send_id(popover, sel(c"retain"))
 }
 
-/// Create the custom `NSView` dragging destination and register it for file-URL
-/// drops, with a centered instructional label.
 unsafe fn new_drop_view() -> Id {
     let view_class = drop_view_class();
     let view = msg_send_id_rect(
@@ -429,8 +395,7 @@ unsafe fn new_drop_view() -> Id {
         },
     );
 
-    // Accept file URLs. `NSPasteboardTypeFileURL` is the UTI string
-    // "public.file-url", so we can register it without linking the symbol.
+    // The value of `NSPasteboardTypeFileURL`.
     let types = msg_send_id_id(
         class(c"NSArray"),
         sel(c"arrayWithObject:"),
@@ -438,7 +403,7 @@ unsafe fn new_drop_view() -> Id {
     );
     msg_send_void_id(view, sel(c"registerForDraggedTypes:"), types);
 
-    let label = make_drop_label(c"Drop a file here to send it to the connected machine");
+    let label = make_drop_label(c"Drop files here to send them to all connected computers");
     msg_send_void_id(view, sel(c"addSubview:"), label);
     view
 }
@@ -454,7 +419,6 @@ unsafe fn make_drop_label(text: &CStr) -> Id {
     msg_send_void_bool(label, sel(c"setBezeled:"), 0);
     msg_send_void_bool(label, sel(c"setDrawsBackground:"), 0);
     msg_send_void_isize(label, sel(c"setAlignment:"), NS_TEXT_ALIGNMENT_CENTER);
-    // A wrapping label centered in the popover content.
     msg_send_void_rect(
         label,
         sel(c"setFrame:"),
@@ -477,8 +441,8 @@ fn drop_view_class() -> Class {
         let class = objc_allocateClassPair(superclass, class_name.as_ptr(), 0);
         assert!(!class.is_null(), "failed to allocate drop view class");
 
-        // NSDraggingDestination informal-protocol methods. `Q` == NSUInteger
-        // (NSDragOperation), `c` == BOOL.
+        // The methods of NSDraggingDestination. In the type strings, `Q` is the unsigned
+        // integer NSDragOperation and `c` is BOOL.
         class_addMethod(
             class,
             sel(c"draggingEntered:"),
@@ -522,7 +486,6 @@ extern "C" fn perform_drag(_this: Id, _cmd: Sel, sender: Id) -> Bool {
         return 0;
     }
     deliver_dropped_files(paths);
-    // Close the popover now that the drop has been handled.
     STATUS_ITEM.with(|item| {
         if let Some(popover) = item.borrow().as_ref().map(|i| i.popover) {
             unsafe { msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut()) };
@@ -531,8 +494,6 @@ extern "C" fn perform_drag(_this: Id, _cmd: Sel, sender: Id) -> Bool {
     1
 }
 
-/// Read file paths from the drag pasteboard via `readObjectsForClasses:`
-/// (`[NSURL]`), keeping only file URLs.
 unsafe fn read_dropped_paths(sender: Id) -> Vec<String> {
     let mut out = Vec::new();
     if sender.is_null() {
@@ -578,28 +539,17 @@ fn deliver_dropped_files(paths: Vec<String>) {
             .as_ref()
             .and_then(|item| item.window.upgrade())
         else {
-            log::warn!(
-                "tray drop with no live window; dropping {} path(s)",
-                paths.len()
-            );
+            log::warn!("ignoring dropped files, the window is gone");
             return;
         };
         let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        log::debug!(
-            "tray drop: sending {} file(s) to connected peers",
-            paths.len()
-        );
-        window.send_files_from_tray(paths);
+        window.send_files_to_all(paths);
     });
 }
 
-// Register the status-item delegate as the handler for the
-// kAEReopenApplication Apple Event ('aevt'/'rapp'). NSApplication
-// installs a default handler at -finishLaunching that just delegates to
-// applicationShouldHandleReopen:hasVisibleWindows: — which is a no-op
-// here because GApplication owns NSApp's delegate. Replacing it lets us
-// re-present the window when the user double-clicks the .app while
-// we're already running.
+/// Show the window when the user opens the app while it is running. AppKit would call
+/// `applicationShouldHandleReopen:` on the app's delegate, but that belongs to GTK, which
+/// ignores it. So this replaces AppKit's handler for the Apple Event itself.
 unsafe fn install_reopen_handler(delegate: Id) {
     const K_CORE_EVENT_CLASS: c_uint = 0x6165_7674; // 'aevt'
     const K_AE_REOPEN_APPLICATION: c_uint = 0x7261_7070; // 'rapp'
@@ -609,7 +559,9 @@ unsafe fn install_reopen_handler(delegate: Id) {
         sel(c"sharedAppleEventManager"),
     );
     if manager.is_null() {
-        log::warn!("NSAppleEventManager unavailable; re-launch will not re-open window");
+        log::warn!(
+            "NSAppleEventManager unavailable, opening the app again will not show the window"
+        );
         return;
     }
     msg_send_void_id_sel_u32_u32(

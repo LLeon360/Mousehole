@@ -32,14 +32,12 @@ mod error;
 
 pub type EmulationHandle = u64;
 
-/// Whether the host OS currently permits input emulation (event injection).
+/// Whether the OS currently allows this process to inject input.
 ///
-/// On macOS this re-checks the TCC permissions live (`AXIsProcessTrusted` +
-/// `CGPreflightPostEventAccess`); on other platforms there is no equivalent
-/// runtime gate so it always returns `true`. Used by the Ping/Pong heartbeat
-/// to report emulation availability, so a peer stops streaming input
-/// the moment we can no longer inject it instead of trapping the remote
-/// pointer (which previously required the release-bind to recover).
+/// This asks macOS for its current permissions. Other platforms have nothing to
+/// ask and return `true`. The answer is sent to peers in each Pong: a peer that
+/// kept sending input here would have its own pointer captured while nothing
+/// moves on this machine.
 pub fn emulation_available() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -214,7 +212,7 @@ impl InputEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        // Every handle is created before it receives input.
+        // A handle without an entry was never created, or is already destroyed.
         let forward = self
             .pressed
             .get_mut(&handle)

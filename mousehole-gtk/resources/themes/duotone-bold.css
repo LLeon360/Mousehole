@@ -1,25 +1,19 @@
-/*
- * Duotone Bold
- *
- * Strictly two-tone: deep navy (#1E1B2E) and bright violet (#7B4DFF).
- * No grays, no gradients — high-contrast, graphic, bold.
- * The header bar IS the accent color; the rest is deep navy.
- */
+/* Two colors: dark navy (#1E1B2E) and violet (#7B4DFF). */
 
-/* ── Accent ── */
+/* Accent */
 @define-color accent_color #B794FF;
 @define-color accent_bg_color #7B4DFF;
 @define-color accent_fg_color #ffffff;
 
-/* ── Window: pure dark navy ── */
+/* Window */
 @define-color window_bg_color #1E1B2E;
 @define-color window_fg_color #ffffff;
 
-/* ── Views ── */
+/* Views */
 @define-color view_bg_color #1E1B2E;
 @define-color view_fg_color #ffffff;
 
-/* ── Header bar: the accent slab ── */
+/* Header bar */
 @define-color headerbar_bg_color #7B4DFF;
 @define-color headerbar_fg_color #ffffff;
 @define-color headerbar_border_color #ffffff;
@@ -27,25 +21,25 @@
 @define-color headerbar_shade_color rgba(0, 0, 0, 0.3);
 @define-color headerbar_darker_shade_color rgba(0, 0, 0, 0.5);
 
-/* ── Cards ── */
+/* Cards */
 @define-color card_bg_color rgba(123, 77, 255, 0.10);
 @define-color card_fg_color #ffffff;
 @define-color card_shade_color rgba(0, 0, 0, 0.4);
 
-/* ── Dialogs / Popovers ── */
+/* Dialogs / Popovers */
 @define-color dialog_bg_color #2A2545;
 @define-color dialog_fg_color #ffffff;
 @define-color popover_bg_color #2A2545;
 @define-color popover_fg_color #ffffff;
 @define-color popover_shade_color rgba(0, 0, 0, 0.3);
 
-/* ── Sidebar ── */
+/* Sidebar */
 @define-color sidebar_bg_color #1E1B2E;
 @define-color sidebar_fg_color #ffffff;
 @define-color sidebar_backdrop_color #1E1B2E;
 @define-color sidebar_shade_color rgba(0, 0, 0, 0.25);
 
-/* ── Semantic ── */
+/* Semantic */
 @define-color success_color #57e389;
 @define-color success_bg_color #26a269;
 @define-color warning_color #ffc057;
@@ -53,11 +47,11 @@
 @define-color error_color #ff6b6b;
 @define-color error_bg_color #c01c28;
 
-/* ── Misc ── */
+/* Misc */
 @define-color shade_color rgba(0, 0, 0, 0.3);
 @define-color scrollbar_outline_color rgba(0, 0, 0, 0.6);
 
-/* Bold dividers between sections */
+/* Borders around lists */
 list.boxed-list {
     border: 1px solid rgba(123, 77, 255, 0.25);
 }

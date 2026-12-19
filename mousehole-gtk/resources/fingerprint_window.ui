@@ -8,7 +8,7 @@
     <property name="default-width">880</property>
     <property name="height-request">380</property>
     <property name="default-height">380</property>
-    <property name="title" translatable="yes">Add Certificate Fingerprint</property>
+    <property name="title" translatable="yes">Authorize a computer</property>
     <property name="content">
       <object class="AdwToolbarView">
         <child type="top">
@@ -24,17 +24,19 @@
                 <property name="spacing">18</property>
                 <child>
                   <object class="GtkLabel">
-                    <property name="label">The certificate fingerprint serves as a unique identifier for your device.</property>
+                    <property name="wrap">True</property>
+                    <property name="label" translatable="yes">The certificate fingerprint identifies a computer. Only authorize it if the fingerprint below is the one shown on its Settings page.</property>
                   </object>
                 </child>
                 <child>
                   <object class="GtkLabel">
-                    <property name="label">You can find it under the `General` section of the device you want to connect</property>
+                    <property name="wrap">True</property>
+                    <property name="label" translatable="yes">That computer has to authorize this one too.</property>
                   </object>
                 </child>
                 <child>
                   <object class="AdwPreferencesGroup">
-                    <property name="title">description</property>
+                    <property name="title" translatable="yes">Name</property>
                     <child>
                       <object class="AdwActionRow">
                         <property name="child">
@@ -55,7 +57,7 @@
                 </child>
                 <child>
                   <object class="AdwPreferencesGroup">
-                    <property name="title">sha256 fingerprint</property>
+                    <property name="title" translatable="yes">SHA-256 fingerprint</property>
                     <child>
                       <object class="AdwActionRow">
                         <property name="child">
@@ -79,9 +81,9 @@
                     <property name="orientation">vertical</property>
                     <property name="halign">center</property>
                     <child>
-                      <object class="GtkButton" id="confirm_button">
+                      <object class="GtkButton">
                         <signal name="clicked" handler="handle_confirm" swapped="true"/>
-                        <property name="label" translatable="yes">Confirm</property>
+                        <property name="label" translatable="yes">Authorize</property>
                         <property name="can-shrink">True</property>
                         <style>
                             <class name="pill"/>

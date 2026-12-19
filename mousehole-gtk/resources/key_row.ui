@@ -2,13 +2,14 @@
 <interface>
 	<template class="KeyRow" parent="AdwActionRow">
 		<child type="prefix">
-			<object class="GtkButton" id="delete_button">
+			<object class="GtkButton">
+				<signal name="clicked" handler="handle_delete" swapped="true"/>
 				<property name="valign">center</property>
 				<property name="halign">end</property>
-				<property name="tooltip-text" translatable="yes">revoke authorization</property>
-                <property name="icon-name">edit-delete-symbolic</property>
+				<property name="tooltip-text" translatable="yes">Remove authorization</property>
+				<property name="icon-name">edit-delete-symbolic</property>
 				<style>
-                    <class name="flat"/>
+					<class name="flat"/>
 				</style>
 			</object>
 		</child>

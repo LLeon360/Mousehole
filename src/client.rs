@@ -108,10 +108,7 @@ impl ClientManager {
             .map(|p| p as ClientHandle)
     }
 
-    /// Find a client by one of its ip addresses, regardless of whether it is
-    /// currently active. Used to map a data-plane peer (identified only by ip)
-    /// back to its configured client — e.g. to apply a reciprocal position
-    /// update, which can arrive while the client is inactive.
+    /// find a client by its ip address, whether it is active or not
     pub fn handle_for_ip(&self, ip: IpAddr) -> Option<ClientHandle> {
         self.clients
             .borrow()
@@ -177,9 +174,15 @@ impl ClientManager {
         self.update_ips(handle);
     }
 
-    /// update the dns-ips of the client
-    pub fn set_dns_ips(&self, handle: ClientHandle, dns_ips: Vec<IpAddr>) {
-        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+    /// update the dns-ips of the client, if `hostname` is still its name
+    ///
+    /// The client may have been renamed during the lookup, or removed and its handle given to
+    /// another client, which must not be connected to the addresses of the old one.
+    pub fn set_dns_ips(&self, handle: ClientHandle, hostname: &str, dns_ips: Vec<IpAddr>) {
+        if let Some((c, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            if c.hostname.as_deref() != Some(hostname) {
+                return;
+            }
             s.dns_ips = dns_ips
         }
         self.update_ips(handle);
@@ -193,6 +196,9 @@ impl ClientManager {
                 .cloned()
                 .chain(s.dns_ips.iter().cloned())
                 .collect::<HashSet<_>>();
+            if s.active_addr.is_some_and(|a| !s.ips.contains(&a.ip())) {
+                forget_connection(s);
+            }
         }
     }
 
@@ -207,7 +213,7 @@ impl ClientManager {
         // hostname changed
         if c.hostname != hostname {
             c.hostname = hostname;
-            s.active_addr = None;
+            forget_connection(s);
             s.dns_ips.clear();
             drop(clients);
             self.update_ips(handle);
@@ -305,16 +311,21 @@ impl ClientManager {
             .collect()
     }
 
+    /// whether `addr` is one of the addresses the client is configured to use
+    pub(crate) fn has_addr(&self, handle: ClientHandle, addr: SocketAddr) -> bool {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .is_some_and(|(c, s)| c.port == addr.port() && s.ips.contains(&addr.ip()))
+    }
+
     pub(crate) fn set_active_addr(&self, handle: ClientHandle, addr: Option<SocketAddr>) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             s.active_addr = addr;
         }
     }
 
-    /// Update the pong emulation-availability flag. Returns
-    /// `true` when the value actually changed, so the caller can broadcast the
-    /// new "controllable" state to the frontend only on a flip rather
-    /// than on every ~2 Hz pong.
+    /// set whether the client can emulate input, returns whether that changed
     pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) -> bool {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             let changed = s.alive != alive;
@@ -325,26 +336,18 @@ impl ClientManager {
         }
     }
 
-    /// Mark the client reachable at `ip` as (dis)connected on the reliable
-    /// data plane and return its handle, so the caller can broadcast the new
-    /// state to the frontend. Matches any registered client (active or
-    /// not) whose ip set contains `ip`; a data-plane peer is authenticated by
-    /// its pinned fingerprint, so the ip is only used to associate it with a
-    /// configured client row.
-    pub(crate) fn set_data_connected_by_ip(
-        &self,
-        ip: IpAddr,
-        connected: bool,
-    ) -> Option<ClientHandle> {
-        let mut clients = self.clients.borrow_mut();
-        let handle = clients
-            .iter()
-            .find(|(_, (_, s))| s.ips.contains(&ip))
-            .map(|(k, _)| k as ClientHandle)?;
-        if let Some((_, s)) = clients.get_mut(handle as usize) {
-            s.data_connected = connected;
+    /// Update which clients have a data-plane connection, given the addresses of all connected
+    /// peers. Returns the clients for which this changed.
+    pub(crate) fn update_data_connected(&self, peers: &HashSet<IpAddr>) -> Vec<ClientHandle> {
+        let mut changed = vec![];
+        for (k, (_, s)) in self.clients.borrow_mut().iter_mut() {
+            let connected = !s.ips.is_disjoint(peers);
+            if s.data_connected != connected {
+                s.data_connected = connected;
+                changed.push(k as ClientHandle);
+            }
         }
-        Some(handle)
+        changed
     }
 
     pub(crate) fn set_peer_commit(&self, handle: ClientHandle, commit: Option<[u8; 8]>) {
@@ -391,35 +394,83 @@ impl ClientManager {
     }
 }
 
+/// The client has another address now, so nothing that was reported through the connection to the
+/// old one applies any more.
+fn forget_connection(state: &mut ClientState) {
+    state.active_addr = None;
+    state.alive = false;
+    state.peer_commit = None;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `set_alive` must report whether the pong flag actually changed,
-    /// so the service broadcasts the "controllable" state only on a flip
-    /// rather than on every ~2 Hz pong.
-    #[test]
-    fn set_alive_reports_only_real_changes() {
-        let client_manager = ClientManager::default();
-        let handle = client_manager.add_client();
-
-        // default is false; setting false again is a no-op
-        assert!(!client_manager.set_alive(handle, false));
-        // false -> true is a change
-        assert!(client_manager.set_alive(handle, true));
-        assert!(client_manager.alive(handle));
-        // repeated true is a no-op (no broadcast)
-        assert!(!client_manager.set_alive(handle, true));
-        // true -> false is a change
-        assert!(client_manager.set_alive(handle, false));
-        assert!(!client_manager.alive(handle));
+    fn ip(last: u8) -> IpAddr {
+        [192, 168, 0, last].into()
     }
 
-    /// A handle that was never registered has no state to change, so
-    /// `set_alive` reports no change (and must not panic).
     #[test]
-    fn set_alive_on_unknown_handle_is_noop() {
-        let client_manager = ClientManager::default();
-        assert!(!client_manager.set_alive(42, true));
+    fn set_alive_reports_changes() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        assert!(!clients.set_alive(handle, false));
+        assert!(clients.set_alive(handle, true));
+        assert!(clients.alive(handle));
+        assert!(!clients.set_alive(handle, true));
+        assert!(clients.set_alive(handle, false));
+        assert!(!clients.alive(handle));
+
+        assert!(!clients.set_alive(handle + 1, true), "unknown client");
+    }
+
+    #[test]
+    fn late_lookup_result_does_not_reach_another_client() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        clients.set_hostname(handle, Some("old".into()));
+        clients.remove_client(handle);
+        assert_eq!(clients.add_client(), handle, "the handle is reused");
+
+        clients.set_dns_ips(handle, "old", vec![ip(1)]);
+        assert_eq!(clients.get_ips(handle), Some(HashSet::new()));
+
+        clients.set_hostname(handle, Some("new".into()));
+        clients.set_dns_ips(handle, "old", vec![ip(1)]);
+        clients.set_dns_ips(handle, "new", vec![ip(2)]);
+        assert_eq!(clients.get_ips(handle), Some(HashSet::from([ip(2)])));
+    }
+
+    #[test]
+    fn no_input_is_sent_to_an_address_that_was_removed() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        clients.set_fix_ips(handle, vec![ip(1), ip(2)]);
+        let addr = SocketAddr::new(ip(1), 4242);
+        clients.set_active_addr(handle, Some(addr));
+        clients.set_alive(handle, true);
+
+        clients.set_fix_ips(handle, vec![ip(1)]);
+        assert_eq!(clients.active_addr(handle), Some(addr));
+        clients.set_fix_ips(handle, vec![ip(2)]);
+        assert_eq!(clients.active_addr(handle), None);
+        assert!(!clients.alive(handle));
+    }
+
+    #[test]
+    fn data_connection_follows_addresses_and_peers() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let connected = |peers: &[IpAddr]| {
+            let peers = peers.iter().copied().collect();
+            let changed = clients.update_data_connected(&peers) == vec![handle];
+            (changed, clients.get_state(handle).unwrap().1.data_connected)
+        };
+        assert_eq!(connected(&[ip(1)]), (false, false));
+        // the peer was connected before the client got its address
+        clients.set_fix_ips(handle, vec![ip(1)]);
+        assert_eq!(connected(&[ip(1), ip(2)]), (true, true));
+        assert_eq!(connected(&[ip(1)]), (false, true));
+        assert_eq!(connected(&[]), (true, false));
     }
 }

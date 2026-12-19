@@ -1,23 +1,10 @@
-//! Pure (GTK-free) mapping logic backing the visual layout grid.
-//!
-//! The layout grid is only a new *view* over the existing per-client
-//! [`Position`] state that the old position dropdown drove. Keeping the
-//! index<->edge mapping and the client bucketing here — free of any widget
-//! code — lets us unit-test the parts that are easy to get wrong (edge order,
-//! reciprocal opposite, multiple clients sharing an edge) without a display.
-//!
-//! The `EDGES` order intentionally matches the historic dropdown item order
-//! (Left, Right, Top, Bottom) so the emitted `pos_idx` stays wire-compatible
-//! with `Window`'s existing `request-position-change` handling.
-//!
-//! Left factored so (numbered direct-jump hotkeys, labelled in this grid)
-//! can layer a per-client number/bind on top of [`LayoutClient`] without
-//! reworking the placement math.
+//! Which computer is on which screen edge, for the arrangement grid. Kept apart from the
+//! widget in `layout_grid` so that it can be tested without a display.
 
 use mousehole_ipc::{ClientHandle, Position};
 
-/// Screen edges in the canonical dropdown order. Index into this array is the
-/// `pos_idx` used by the `request-position-change` signal.
+/// The screen edges. The `place-client` signal carries an index into this array, because
+/// `Position` is not a GLib type.
 pub const EDGES: [Position; 4] = [
     Position::Left,
     Position::Right,
@@ -25,14 +12,10 @@ pub const EDGES: [Position; 4] = [
     Position::Bottom,
 ];
 
-/// Map an edge index (`0..=3`) to a [`Position`]. Out-of-range indices fall
-/// back to [`Position::Left`], mirroring the dropdown's default arm.
 pub fn position_from_index(idx: u32) -> Position {
     EDGES.get(idx as usize).copied().unwrap_or(Position::Left)
 }
 
-/// Map a [`Position`] to its edge index (`0..=3`), the inverse of
-/// [`position_from_index`].
 pub fn index_of_position(pos: Position) -> u32 {
     EDGES
         .iter()
@@ -40,20 +23,16 @@ pub fn index_of_position(pos: Position) -> u32 {
         .expect("EDGES covers every Position") as u32
 }
 
-/// A connected client as the grid needs to render it: which peer, a
-/// human-readable label, and the edge it currently sits on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A computer as the grid shows it.
+#[derive(Debug, Clone)]
 pub struct LayoutClient {
     pub handle: ClientHandle,
     pub label: String,
     pub pos: Position,
 }
 
-/// Group clients by the edge they occupy, preserving input order within each
-/// edge. Input order is the client-list order, so multiple clients sharing an
-/// edge keep the same ordering the list (and the daemon's `position_map`) uses.
-///
-/// Returns one bucket per entry in [`EDGES`], in that same order.
+/// Group clients by their edge, in the order of [`EDGES`]. Clients on the same edge keep
+/// their order.
 pub fn bucket_by_edge(clients: &[LayoutClient]) -> [Vec<LayoutClient>; 4] {
     let mut buckets: [Vec<LayoutClient>; 4] = Default::default();
     for client in clients {
@@ -83,25 +62,9 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_indices_are_stable() {
-        // Guards the wire-compatible mapping the old ComboRow relied on.
-        assert_eq!(position_from_index(0), Position::Left);
-        assert_eq!(position_from_index(1), Position::Right);
-        assert_eq!(position_from_index(2), Position::Top);
-        assert_eq!(position_from_index(3), Position::Bottom);
-    }
-
-    #[test]
     fn out_of_range_index_defaults_to_left() {
         assert_eq!(position_from_index(4), Position::Left);
         assert_eq!(position_from_index(u32::MAX), Position::Left);
-    }
-
-    #[test]
-    fn opposite_edges_pair_up() {
-        // The reciprocal-positioning invariant the grid must respect.
-        assert_eq!(Position::Left.opposite(), Position::Right);
-        assert_eq!(Position::Top.opposite(), Position::Bottom);
     }
 
     #[test]

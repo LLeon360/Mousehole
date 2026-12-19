@@ -15,7 +15,7 @@
 let
   cargoToml = fromTOML (builtins.readFile ../Cargo.toml);
   pname = cargoToml.package.name;
-  version = cargoToml.package.version;
+  version = cargoToml.workspace.package.version;
 in
 rustPlatform.buildRustPackage {
   inherit pname;
@@ -51,11 +51,9 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "Mousehole is a mouse and keyboard sharing software";
-    longDescription = ''
-      Mousehole is a mouse and keyboard sharing software similar to universal-control on Apple devices. It allows for using multiple pcs with a single set of mouse and keyboard. This is also known as a Software KVM switch.
-      The primary target is Wayland on Linux but Windows and MacOS and Linux on Xorg have partial support as well (see below for more details).
-    '';
+    description = cargoToml.package.description;
+    homepage = cargoToml.workspace.package.repository;
+    license = licenses.gpl3Plus;
     mainProgram = pname;
     platforms = platforms.all;
   };

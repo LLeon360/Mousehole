@@ -16,7 +16,6 @@ use tokio::{
 };
 use webrtc_dtls::{
     config::{ClientAuthType::RequireAnyClientCert, Config, ExtendedMasterSecretType},
-    conn::DTLSConn,
     crypto::Certificate,
     listener::listen,
 };
@@ -79,19 +78,11 @@ impl PeerListener {
             let connection_attempts = connection_attempts.clone();
             Some(Arc::new(
                 move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    assert!(certs.len() == 1);
-                    let fingerprints = certs
-                        .iter()
-                        .map(|c| crypto::generate_fingerprint(c))
-                        .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
+                    let cert = certs.first().ok_or(webrtc_dtls::Error::ErrNoCertificates)?;
+                    let fingerprint = crypto::generate_fingerprint(cert);
+                    if authorized.read().expect("lock").contains_key(&fingerprint) {
                         Ok(())
                     } else {
-                        let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
                         connection_attempts
                             .lock()
                             .expect("lock")
@@ -130,12 +121,11 @@ impl PeerListener {
                                 log::info!("dtls client connected, ip: {addr}");
                                 let mut conns = conns_clone.lock().await;
                                 conns.push((addr, conn.clone()));
-                                let dtls_conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
-                                let certs = dtls_conn.connection_state().await.peer_certificates;
-                                let cert = certs.first().expect("cert");
-                                let fingerprint = crypto::generate_fingerprint(cert);
-                                listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
-                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
+                                let fingerprint = crypto::peer_fingerprint(&conn).await.expect("client certificate is required");
+                                listen_tx.send(ListenEvent::Accept { addr, fingerprint: fingerprint.clone() }).expect("channel closed");
+                                let authorized_keys = authorized_keys.clone();
+                                let is_authorized = move || authorized_keys.read().expect("lock").contains_key(&fingerprint);
+                                spawn_local(read_loop(conns_clone.clone(), addr, conn, is_authorized, listen_tx.clone()));
                             },
                             Err(e) => {
                                 if let Error::Std(ref e) = e {
@@ -215,22 +205,9 @@ impl PeerListener {
     }
 
     pub(crate) async fn get_certificate_fingerprint(&self, addr: SocketAddr) -> Option<String> {
-        if let Some(conn) = self
-            .conns
-            .lock()
-            .await
-            .iter()
-            .find(|(a, _)| *a == addr)
-            .map(|(_, c)| c.clone())
-        {
-            let conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
-            let certs = conn.connection_state().await.peer_certificates;
-            let cert = certs.first()?;
-            let fingerprint = crypto::generate_fingerprint(cert);
-            Some(fingerprint)
-        } else {
-            None
-        }
+        let conns = self.conns.lock().await;
+        let (_, conn) = conns.iter().find(|(a, _)| *a == addr)?;
+        crypto::peer_fingerprint(conn).await
     }
 }
 
@@ -249,25 +226,26 @@ async fn read_loop(
     conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
     addr: SocketAddr,
     conn: ArcConn,
+    is_authorized: impl Fn() -> bool,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
     let mut b = [0u8; MAX_EVENT_SIZE];
 
     while conn.recv(&mut b).await.is_ok() {
+        if !is_authorized() {
+            log::info!("{addr} is no longer authorized, closing its connection");
+            let _ = conn.close().await;
+            break;
+        }
         match b.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg { event, addr })
-                .expect("channel closed"),
+            Ok(event) => {
+                if dtls_tx.send(ListenEvent::Msg { event, addr }).is_err() {
+                    break; // the listener was terminated
+                }
+            }
             Err(e) => {
-                // Skip the malformed/unknown datagram and keep
-                // listening. Each DTLS recv returns one full
-                // datagram, so a parse error here can't desync a
-                // stream; the next call gets a fresh, framed
-                // message. This makes the protocol forward-
-                // compatible: a peer running a newer Mousehole
-                // version can introduce additional event types
-                // and old peers will simply ignore them rather
-                // than dropping the connection.
+                // an event type added in a newer version; every datagram holds one
+                // whole event, so the next one can be read as usual
                 log::debug!("ignoring undecodable event from {addr}: {e}");
             }
         }

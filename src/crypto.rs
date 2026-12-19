@@ -1,3 +1,8 @@
+//! The certificate of this computer, and the check of the certificates of others.
+//!
+//! All certificates are self-signed. A peer is trusted if the user has authorized the SHA-256
+//! fingerprint of its certificate, for input (DTLS) as well as for clipboard and files (TLS).
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
@@ -17,7 +22,8 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use webrtc_dtls::crypto::Certificate;
+use webrtc_dtls::{conn::DTLSConn, crypto::Certificate};
+use webrtc_util::Conn;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -45,12 +51,15 @@ pub fn certificate_fingerprint(cert: &Certificate) -> String {
     generate_fingerprint(certificate)
 }
 
-/// Peer authenticator for the reliable data-plane (TLS) channel.
-///
-/// This mirrors the input-plane (DTLS) trust model: instead of a CA chain we
-/// pin the peer's self-signed certificate by its SHA-256 fingerprint against
-/// the shared `authorized_keys` map. Handshake signatures are still verified
-/// (via the `ring` provider) so a peer must actually possess the private key.
+/// Fingerprint of the certificate of the other side of a DTLS connection.
+pub(crate) async fn peer_fingerprint(conn: &Arc<dyn Conn + Send + Sync>) -> Option<String> {
+    let conn: &DTLSConn = conn.as_any().downcast_ref()?;
+    let certs = conn.connection_state().await.peer_certificates;
+    certs.first().map(|cert| generate_fingerprint(cert))
+}
+
+/// Accepts a TLS peer if its certificate is authorized. The signature is checked too, since
+/// anyone could present a copy of the certificate without having its private key.
 #[derive(Debug)]
 pub struct FingerprintVerifier {
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -67,9 +76,6 @@ impl FingerprintVerifier {
 
     fn check_authorized(&self, end_entity: &CertificateDer<'_>) -> Result<(), rustls::Error> {
         let fingerprint = generate_fingerprint(end_entity.as_ref());
-        // recover from a poisoned lock instead of panicking inside the rustls
-        // verifier (driven by an accept/dial task): a panic elsewhere must not
-        // take down peer authentication.
         if self
             .authorized_keys
             .read()
@@ -159,8 +165,7 @@ impl ClientCertVerifier for FingerprintVerifier {
     }
 }
 
-/// Extract the DER certificate chain and PKCS#8 private key from a DTLS
-/// [`Certificate`] for reuse with `rustls` (same cert => same fingerprint).
+/// The certificate used for DTLS, in the form `rustls` needs.
 fn cert_chain_and_key(
     cert: &Certificate,
 ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
@@ -171,8 +176,7 @@ fn cert_chain_and_key(
     (chain, key)
 }
 
-/// Build a `rustls` server config for the reliable data-plane channel, pinning
-/// client certificates against `authorized_keys`.
+/// The TLS settings for accepting data-plane connections.
 pub fn rustls_server_config(
     cert: &Certificate,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -184,15 +188,15 @@ pub fn rustls_server_config(
             .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)?;
-    // advertise data-plane heartbeat capability; older peers omit it and
-    // negotiation yields no protocol, disabling the heartbeat toward them.
     config.alpn_protocols = vec![mousehole_share::channel::DATA_PLANE_ALPN.to_vec()];
+    // A resumed session skips the certificate check, which would let a computer
+    // reconnect after its authorization was withdrawn.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
-/// Build a `rustls` client config for the reliable data-plane channel, pinning
-/// the server certificate against `authorized_keys` and presenting our own
-/// certificate for mutual authentication.
+/// The TLS settings for making data-plane connections.
 pub fn rustls_client_config(
     cert: &Certificate,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -205,8 +209,9 @@ pub fn rustls_client_config(
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(chain, key)?;
-    // advertise data-plane heartbeat capability; see server config.
     config.alpn_protocols = vec![mousehole_share::channel::DATA_PLANE_ALPN.to_vec()];
+    // see rustls_server_config
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
 
@@ -234,20 +239,15 @@ pub(crate) fn generate_key_and_cert(path: &Path) -> Result<Certificate, Error> {
     let parent = path.parent().expect("is a path");
     fs::create_dir_all(parent)?;
     let f = File::create(path)?;
-    // Tighten permissions to the current user *before* writing any key
-    // material, so the secret is never momentarily exposed at a broad ACL.
-    // Fail closed: on error, remove the file rather than leave a private key
-    // that other local users might read.
+    // before the key is written, so that other users can never read it
     if let Err(e) = restrict_key_file_permissions(path) {
         drop(f);
         let _ = fs::remove_file(path);
         return Err(e.into());
     }
     let mut writer = BufWriter::new(f);
-    // Flush explicitly: BufWriter's Drop swallows flush errors, which would let
-    // us return Ok while leaving a truncated key that later fails to load. On
-    // any write/flush failure, remove the partial file so the next startup
-    // regenerates rather than choking on an unparsable key.
+    // An incomplete file would keep the daemon from starting. Dropping a `BufWriter` ignores
+    // errors, so it has to be flushed here.
     if let Err(e) = writer
         .write_all(serialized.as_bytes())
         .and_then(|()| writer.flush())
@@ -291,8 +291,7 @@ mod windows_permissions {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    /// Replace the file's DACL with a single ACE granting the current user full
-    /// access, marking it protected so inherited (broader) ACEs are dropped.
+    /// Give the current user full access, and remove all inherited access of others.
     pub(super) fn restrict_to_current_user(path: &Path) -> io::Result<()> {
         // SAFETY: every pointer handed to the Win32 calls is either a valid
         // stack local or a heap buffer we own for the duration of the call, and
@@ -304,7 +303,7 @@ mod windows_permissions {
                 return Err(io::Error::last_os_error());
             }
 
-            // First call sizes the buffer; the second fills it.
+            // the first call returns the size of the buffer
             let mut needed: u32 = 0;
             GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
             let mut buf = vec![0u8; needed as usize];
@@ -320,10 +319,8 @@ mod windows_permissions {
                 return Err(io::Error::last_os_error());
             }
 
-            // `buf` is a `Vec<u8>` (align 1) but `TOKEN_USER` needs pointer
-            // alignment, so copy it out with `read_unaligned` rather than
-            // materializing a misaligned `&TOKEN_USER` (which would be UB). The
-            // copied `Sid` still points into `buf`, which outlives the ACL call.
+            // `buf` may not be aligned for a `TOKEN_USER`, so it cannot be used as a reference to
+            // one. The copied `Sid` still points into `buf`.
             let token_user = ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
             let sid = token_user.User.Sid;
 
@@ -371,61 +368,43 @@ mod tests {
     use mousehole_share::channel;
     use mousehole_share::protocol::{DataMsg, read_frame, write_frame};
     use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::net::TcpListener;
 
     fn test_cert() -> Certificate {
         Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert")
     }
 
-    /// A freshly generated private-key file must be owner-only on Unix so other
-    /// local users cannot read the key backing fingerprint-based mutual auth
-    ///. The Windows ACL equivalent needs real-hardware verification.
+    fn keys_with(cert: &Certificate) -> Arc<RwLock<HashMap<String, String>>> {
+        let key = (certificate_fingerprint(cert), "test".to_string());
+        Arc::new(RwLock::new(HashMap::from([key])))
+    }
+
+    async fn listen() -> (TcpListener, SocketAddr) {
+        let listener = channel::bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    }
+
     #[cfg(unix)]
     #[test]
     fn generated_key_file_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("mousehole-key-test-{nonce}"));
+        let dir = std::env::temp_dir().join(format!("mousehole-key-{}", std::process::id()));
         let path = dir.join("key.pem");
 
         generate_key_and_cert(&path).expect("generate key and cert");
-
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o400,
-            "private key must be owner read-only (r--------)"
-        );
-        assert_eq!(mode & 0o077, 0, "no group/other access to the private key");
-
-        // key must still be loadable by its owner despite the tight mode.
-        load_certificate(&path).expect("owner can still read the key");
+        assert_eq!(mode, 0o400);
+        load_certificate(&path).expect("the owner can read the key");
 
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// The data-plane reliable channel must complete a mutual-TLS handshake
-    /// (pinned by fingerprint) and round-trip messages in both directions.
     #[tokio::test]
-    async fn data_plane_authorized_roundtrip() {
-        let cert = test_cert();
-        let fingerprint = certificate_fingerprint(&cert);
-        let authorized = Arc::new(RwLock::new(HashMap::from([(
-            fingerprint.clone(),
-            "test".to_string(),
-        )])));
-
-        let server_config = rustls_server_config(&cert, authorized.clone()).unwrap();
-        let client_config = rustls_client_config(&cert, authorized.clone()).unwrap();
-
-        let listener = channel::bind(0).await.unwrap();
-        let addr = SocketAddr::new(
-            Ipv4Addr::LOCALHOST.into(),
-            listener.local_addr().unwrap().port(),
-        );
+    async fn authorized_peers_exchange_messages() {
+        let (server_cert, client_cert) = (test_cert(), test_cert());
+        let server_config = rustls_server_config(&server_cert, keys_with(&client_cert)).unwrap();
+        let client_config = rustls_client_config(&client_cert, keys_with(&server_cert)).unwrap();
+        let (listener, addr) = listen().await;
 
         let server = async {
             let mut conn = channel::accept(&listener, server_config).await.unwrap();
@@ -444,95 +423,85 @@ mod tests {
             (conn.fingerprint, reply)
         };
 
-        let ((server_peer_fp, got), (client_peer_fp, reply)) = tokio::join!(server, client);
-
-        // each side sees the other's (here identical) fingerprint
-        assert_eq!(server_peer_fp, fingerprint);
-        assert_eq!(client_peer_fp, fingerprint);
+        let ((client_fp, got), (server_fp, reply)) = tokio::join!(server, client);
+        assert_eq!(client_fp, certificate_fingerprint(&client_cert));
+        assert_eq!(server_fp, certificate_fingerprint(&server_cert));
         assert!(matches!(got, DataMsg::ClipboardText(t) if t == "ping"));
         assert!(matches!(reply, DataMsg::ClipboardText(t) if t == "pong"));
     }
 
-    /// Two current builds negotiate the data-plane heartbeat ALPN, while a peer
-    /// that advertises no ALPN (an older build) is not marked heartbeat-capable
-    /// on either side — so `Ping` is never sent to a peer that couldn't decode
-    /// it.
+    /// Peers that do not offer the ALPN protocol cannot decode a heartbeat, so they must not
+    /// be sent any. They can still connect.
     #[tokio::test]
-    async fn heartbeat_alpn_is_negotiated_and_backward_compatible() {
+    async fn heartbeat_is_used_only_if_both_sides_support_it() {
         let cert = test_cert();
-        let fingerprint = certificate_fingerprint(&cert);
-        let authorized = Arc::new(RwLock::new(HashMap::from([(
-            fingerprint,
-            "test".to_string(),
-        )])));
-        let server_config = rustls_server_config(&cert, authorized.clone()).unwrap();
-        let client_config = rustls_client_config(&cert, authorized.clone()).unwrap();
-        // simulate an older client that predates the heartbeat: no ALPN offered.
-        let mut legacy = (*client_config).clone();
-        legacy.alpn_protocols.clear();
-        let legacy_client_config = Arc::new(legacy);
+        let server_config = rustls_server_config(&cert, keys_with(&cert)).unwrap();
+        let client_config = rustls_client_config(&cert, keys_with(&cert)).unwrap();
+        let mut without_alpn = (*client_config).clone();
+        without_alpn.alpn_protocols.clear();
+        let (listener, addr) = listen().await;
 
-        // both current -> heartbeat negotiated on both ends
-        {
-            let listener = channel::bind(0).await.unwrap();
-            let addr = SocketAddr::new(
-                Ipv4Addr::LOCALHOST.into(),
-                listener.local_addr().unwrap().port(),
+        for (client_config, heartbeat) in [(client_config, true), (Arc::new(without_alpn), false)] {
+            let (server, client) = tokio::join!(
+                channel::accept(&listener, server_config.clone()),
+                channel::dial(addr, client_config)
             );
-            let server = async {
-                channel::accept(&listener, server_config.clone())
-                    .await
-                    .unwrap()
-            };
-            let client = async { channel::dial(addr, client_config.clone()).await.unwrap() };
-            let (s, c) = tokio::join!(server, client);
-            assert!(s.heartbeat, "server should see heartbeat-capable peer");
-            assert!(c.heartbeat, "client should see heartbeat-capable peer");
-        }
-
-        // legacy client (no ALPN) -> neither side enables the heartbeat, and the
-        // handshake still succeeds (must not fail closed).
-        {
-            let listener = channel::bind(0).await.unwrap();
-            let addr = SocketAddr::new(
-                Ipv4Addr::LOCALHOST.into(),
-                listener.local_addr().unwrap().port(),
-            );
-            let server = async {
-                channel::accept(&listener, server_config.clone())
-                    .await
-                    .unwrap()
-            };
-            let client = async {
-                channel::dial(addr, legacy_client_config.clone())
-                    .await
-                    .unwrap()
-            };
-            let (s, c) = tokio::join!(server, client);
-            assert!(!s.heartbeat, "server must not probe a legacy peer");
-            assert!(!c.heartbeat, "legacy client must not be marked capable");
+            assert_eq!(server.unwrap().heartbeat, heartbeat);
+            assert_eq!(client.unwrap().heartbeat, heartbeat);
         }
     }
 
-    /// A peer whose fingerprint is not authorized must be rejected at handshake.
+    /// A resumed TLS session skips the certificate check, so it would let in a
+    /// computer whose authorization was withdrawn since its last connection.
+    #[tokio::test]
+    async fn withdrawn_peer_cannot_reconnect() {
+        let (server_cert, client_cert) = (test_cert(), test_cert());
+        let server_keys = keys_with(&client_cert);
+        let client_keys = keys_with(&server_cert);
+        let server_config = rustls_server_config(&server_cert, server_keys.clone()).unwrap();
+        let client_config = rustls_client_config(&client_cert, client_keys.clone()).unwrap();
+        let (listener, addr) = listen().await;
+
+        // Exchange a message each way, so that the client has read any session ticket.
+        let exchange = || async {
+            let server = async {
+                let mut conn = channel::accept(&listener, server_config.clone())
+                    .await
+                    .ok()?;
+                write_frame(&mut conn.write, &DataMsg::Ping).await.ok()?;
+                read_frame(&mut conn.read).await.ok()
+            };
+            let client = async {
+                let mut conn = channel::dial(addr, client_config.clone()).await.ok()?;
+                write_frame(&mut conn.write, &DataMsg::Ping).await.ok()?;
+                read_frame(&mut conn.read).await.ok()
+            };
+            let (server, client) = tokio::join!(server, client);
+            (server.is_some(), client.is_some())
+        };
+
+        assert_eq!(exchange().await, (true, true));
+        server_keys.write().unwrap().clear();
+        assert_eq!(exchange().await, (false, false));
+        server_keys
+            .write()
+            .unwrap()
+            .extend(keys_with(&client_cert).read().unwrap().clone());
+        assert_eq!(exchange().await, (true, true));
+        client_keys.write().unwrap().clear();
+        assert_eq!(exchange().await, (false, false));
+    }
+
     #[tokio::test]
     async fn data_plane_rejects_unauthorized() {
         let cert = test_cert();
-        let empty = Arc::new(RwLock::new(HashMap::new()));
-        let server_config = rustls_server_config(&cert, empty.clone()).unwrap();
-        let client_config = rustls_client_config(&cert, empty.clone()).unwrap();
-
-        let listener = channel::bind(0).await.unwrap();
-        let addr = SocketAddr::new(
-            Ipv4Addr::LOCALHOST.into(),
-            listener.local_addr().unwrap().port(),
+        let server_config = rustls_server_config(&cert, Default::default()).unwrap();
+        let client_config = rustls_client_config(&cert, Default::default()).unwrap();
+        let (listener, addr) = listen().await;
+        let (_, dialed) = tokio::join!(
+            channel::accept(&listener, server_config),
+            channel::dial(addr, client_config)
         );
-
-        let server = async {
-            let _ = channel::accept(&listener, server_config).await;
-        };
-        let client = async { channel::dial(addr, client_config).await };
-        let (_, dial_result) = tokio::join!(server, client);
-        assert!(dial_result.is_err());
+        assert!(dialed.is_err());
     }
 }

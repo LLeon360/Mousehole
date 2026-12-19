@@ -1,45 +1,72 @@
-# example configuration
+# Example configuration.
+#
+# Linux, macOS: ~/.config/mousehole/config.toml (or $XDG_CONFIG_HOME/mousehole/config.toml)
+# Windows:      %LOCALAPPDATA%\mousehole\config.toml
+#
+# Mousehole rewrites this file when a setting is changed in the window or with
+# `mousehole cli`. Comments are lost then.
+#
+# Every option can be left out. The values below are the defaults, except for
+# the fingerprint and the clients, which are examples.
 
-# configure release bind (the emergency chord that always returns control home)
-release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
-
-# optional dedicated "snap-back" shortcut that returns control to this machine
-# while it is on a remote client. Distinct from release_bind so it can be a
-# simpler, easier-to-hit combo; unset means disabled.
-# return_bind = [ "KeyLeftCtrl", "KeyLeftAlt", "KeyHome" ]
-
-# optional port (defaults to 4242)
+# UDP and TCP port that Mousehole listens on
 port = 4242
 
-# list of authorized tls certificate fingerprints that
-# are accepted for incoming traffic and required of
-# devices input is sent to
+# Keys that return control to this machine when held together. The names are
+# those of the enum `Linux` in input-event/src/scancode.rs.
+release_bind = ["KeyLeftCtrl", "KeyLeftShift", "KeyLeftMeta", "KeyLeftAlt"]
+
+# A second, easier shortcut that does the same. Not set by default.
+# return_bind = ["KeyLeftCtrl", "KeyLeftAlt", "KeyHome"]
+
+# What to do with files that an authorized machine sends:
+#   "auto"    save them right away
+#   "prompt"  ask in the window, or wait for `mousehole cli accept-files`
+# Read once, when Mousehole starts.
+accept_files = "auto"
+
+# Send every clipboard change to the other machines. If false, the clipboard is
+# only sent by `mousehole cli sync-clipboard`.
+clipboard_auto_sync = true
+
+# Show a notification when control moves to another machine
+show_control_indicator = true
+
+# How input is captured and replayed. Chosen automatically if not set.
+#   capture:   "input-capture-portal", "layer-shell", "x11", "windows", "macos", "dummy"
+#   emulation: "wlroots", "libei", "xdp", "x11", "windows", "macos", "dummy"
+# capture_backend = "layer-shell"
+# emulation_backend = "wlroots"
+
+# Certificate and private key that identify this machine. Created if missing.
+# The default is mousehole.pem in the folder named at the top.
+# cert_path = "/path/to/mousehole.pem"
+
+# Certificate fingerprints of the machines that may control this one and that
+# this one may send input to, each with a name of your choice. This one is an
+# example: replace it with the fingerprint shown on the other machine.
 [authorized_fingerprints]
 "bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
 
-# define a client on the right side with host name "iridium"
+# One [[clients]] section for each machine to control
 [[clients]]
-# position (left | right | top | bottom)
+# screen edge that leads to this machine: "left" (default), "right", "top" or "bottom"
 position = "right"
-# hostname
+# host name; can be left out if `ips` is given
 hostname = "iridium"
-# activate this client immediately when mousehole is started
-activate_on_startup = true
-# optional list of (known) ip addresses
+# known addresses, tried in addition to those the host name resolves to
 ips = ["192.168.178.156"]
+# connect as soon as Mousehole starts (default: false)
+activate_on_startup = true
 
-# define a client on the left side with IP address 192.168.178.189
 [[clients]]
 position = "left"
-# The hostname is optional: When no hostname is specified,
-# at least one ip address needs to be specified.
 hostname = "thorium"
-# ips for ethernet and wifi
+# for example one address for ethernet and one for Wi-Fi
 ips = ["192.168.178.189", "192.168.178.172"]
-# optional port
+# port that Mousehole uses on that machine (default: 4242)
 port = 4242
-# optional shell command run via `sh -c` when the cursor enters this client
+# shell command, run with `sh -c`, when the pointer enters this machine
 enter_hook = "notify-send 'entered thorium'"
-# optional shell command run via `sh -c` when capture for this client is
-# released (release_bind chord, peer Leave, or `cli deactivate`)
+# shell command, run with `sh -c`, when control returns from this machine
 leave_hook = "notify-send 'left thorium'"

@@ -1,5 +1,5 @@
 {
-  description = "Nix Flake for mousehole";
+  description = "Share one keyboard and mouse, the clipboard and files between computers on a local network";
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     rust-overlay = {

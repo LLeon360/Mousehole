@@ -1,3 +1,5 @@
+//! The command line and the configuration file.
+
 use crate::capture_test::TestCaptureArgs;
 use crate::crypto;
 use crate::emulation_test::TestEmulationArgs;
@@ -29,10 +31,8 @@ use shadow_rs::shadow;
 
 shadow!(build);
 
-/// Local build's 8-byte ASCII short commit hash, suitable for use
-/// in [`mousehole_proto::ProtoEvent::Hello`]. Pads with `'?'` if
-/// shadow_rs returns an unexpected length so the field is always
-/// well-formed on the wire.
+/// The short commit hash of this build in the form sent to peers, see
+/// [`mousehole_proto::ProtoEvent::Hello`]. Filled up with `?` if it is shorter.
 pub fn local_commit() -> [u8; 8] {
     let bytes = build::SHORT_COMMIT.as_bytes();
     let mut out = [b'?'; 8];
@@ -50,27 +50,21 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
-    /// dedicated "snap-back" shortcut that returns control to this machine
-    /// while the pointer/keyboard is on a remote client. Distinct
-    /// from `release_bind` (the emergency/panic chord) so it can be a simpler,
-    /// easier-to-hit convenience combo. Empty/unset means disabled (opt-in);
-    /// `release_bind` still works regardless.
+    /// A second shortcut that returns control to this machine, which can be easier to press
+    /// than `release_bind`. Off if empty or unset.
     return_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
     accept_files: Option<AcceptFiles>,
     clipboard_auto_sync: Option<bool>,
-    /// show a control-location indicator (toast + status) on the machine you
-    /// are physically at when the pointer/keyboard crosses to another machine.
-    /// Defaults to `true` (a safety/discoverability win); set `false` to opt out.
+    /// show a message on this machine while another one is being controlled, on by default
     show_control_indicator: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
 struct TomlClient {
     hostname: Option<String>,
-    host_name: Option<String>,
     ips: Option<Vec<IpAddr>>,
     port: Option<u16>,
     position: Option<Position>,
@@ -124,21 +118,20 @@ pub enum Command {
     TestEmulation(TestEmulationArgs),
     /// test input capture
     TestCapture(TestCaptureArgs),
-    /// Mousehole commandline interface
+    /// Control Mousehole from the command line
     Cli(CliArgs),
     /// run in daemon mode
     Daemon,
 }
 
-/// How to treat inbound file batches from an authorized peer.
+/// What to do with files received from an authorized peer.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 pub enum AcceptFiles {
-    /// accept and place received files automatically (current behaviour)
+    /// save received files right away
     #[default]
     #[serde(rename = "auto")]
     Auto,
-    /// hold a received batch until the user explicitly accepts it; declining
-    /// removes it without ever exposing the files
+    /// ask before saving received files
     #[serde(rename = "prompt")]
     Prompt,
 }
@@ -316,7 +309,6 @@ impl From<TomlClient> for ConfigClient {
 impl From<ConfigClient> for TomlClient {
     fn from(client: ConfigClient) -> Self {
         let hostname = client.hostname;
-        let host_name = None;
         let mut ips = client.ips.into_iter().collect::<Vec<_>>();
         ips.sort();
         let ips = Some(ips);
@@ -331,7 +323,6 @@ impl From<ConfigClient> for TomlClient {
         let leave_hook = client.leave_hook;
         Self {
             hostname,
-            host_name,
             ips,
             port,
             position,
@@ -416,12 +407,8 @@ impl Config {
             .expect("config directory")
             .to_path_buf();
 
-        // Ensure the config directory exists and write a default config file
-        // if none is present. Runs on every Config::new(), regardless of which
-        // entry path (GUI main, spawned daemon, CLI, test commands) we're on,
-        // so a fresh Mac never hits "No such file or directory" on config.toml
-        // and notify::Watcher (which requires the dir to exist on macOS
-        // FSEvents and some Linux backends) has a concrete path to watch.
+        // On some platforms only an existing folder can be watched for changes. The default file
+        // gives the user something to edit.
         fs::create_dir_all(&config_dir)?;
         if !config_path.exists() {
             let default_toml = toml::to_string_pretty(&ConfigToml::default())
@@ -476,20 +463,29 @@ impl Config {
         Ok(())
     }
 
-    pub async fn changed(&mut self) -> Result<(), notify::Error> {
+    /// Wait until the configuration file has new contents, which are then in use.
+    pub async fn changed(&mut self) {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
-            let event = event.expect("filesystem event");
-            if event.paths.contains(&self.config_path)
-                && matches!(
+            let event = match self.watch_rx.recv().await.expect("channel closed") {
+                Ok(event) => event,
+                Err(e) => {
+                    log::warn!("failed to watch {:?}: {e}", self.config_dir);
+                    continue;
+                }
+            };
+            if !event.paths.contains(&self.config_path)
+                || !matches!(
                     event.kind,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Data(_))
-                        | EventKind::Remove(_)
+                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_))
                 )
-                && self.read_from_disk()?
             {
-                return Ok(());
+                continue;
+            }
+            match self.read_from_disk() {
+                Ok(true) => return,
+                Ok(false) => {}
+                // some editors remove the file and create it again when saving
+                Err(e) => log::warn!("{:?}: {e}", self.config_path),
             }
         }
     }
@@ -550,7 +546,7 @@ impl Config {
             .collect()
     }
 
-    /// how to handle inbound file batches (auto-accept vs. prompt)
+    /// what to do with received files
     pub fn accept_files(&self) -> AcceptFiles {
         self.args
             .accept_files
@@ -566,9 +562,7 @@ impl Config {
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
     }
 
-    /// dedicated snap-back bind for returning control to the host.
-    /// Empty when unset, meaning the convenience shortcut is disabled and only
-    /// the emergency `release_bind` returns control.
+    /// second bind for returning control to the host, empty if there is none
     pub fn return_bind(&self) -> Vec<scancode::Linux> {
         self.config_toml
             .as_ref()
@@ -576,7 +570,7 @@ impl Config {
             .unwrap_or_default()
     }
 
-    /// whether local clipboard changes are auto-synced to peers (default `true`)
+    /// whether local clipboard changes are sent to peers automatically
     pub fn clipboard_auto_sync(&self) -> bool {
         self.config_toml
             .as_ref()
@@ -584,19 +578,12 @@ impl Config {
             .unwrap_or(true)
     }
 
-    /// set whether local clipboard changes are auto-synced to peers
+    /// set whether local clipboard changes are sent to peers automatically
     pub fn set_clipboard_auto_sync(&mut self, auto: bool) {
-        if self.config_toml.is_none() {
-            self.config_toml = Some(Default::default());
-        }
-        self.config_toml
-            .as_mut()
-            .expect("config")
-            .clipboard_auto_sync = Some(auto);
+        self.toml_mut().clipboard_auto_sync = Some(auto);
     }
 
-    /// whether to surface a control-location indicator when control crosses to
-    /// another machine (defaults to `true`)
+    /// whether to show a message while another machine is being controlled
     pub fn show_control_indicator(&self) -> bool {
         self.config_toml
             .as_ref()
@@ -606,33 +593,24 @@ impl Config {
 
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
-        if self.config_toml.is_none() {
-            self.config_toml = Some(Default::default());
-        }
-        self.config_toml.as_mut().expect("config").clients =
-            Some(clients.into_iter().map(|c| c.into()).collect::<Vec<_>>());
+        self.toml_mut().clients = Some(clients.into_iter().map(|c| c.into()).collect::<Vec<_>>());
     }
 
     /// set authorized keys
     pub fn set_authorized_keys(&mut self, fingerprints: HashMap<String, String>) {
-        if self.config_toml.is_none() {
-            self.config_toml = Some(Default::default());
-        }
-        self.config_toml
-            .as_mut()
-            .expect("config")
-            .authorized_fingerprints = Some(fingerprints);
+        self.toml_mut().authorized_fingerprints = Some(fingerprints);
     }
 
     /// set the listen port
     pub fn set_port(&mut self, port: u16) {
-        if self.config_toml.is_none() {
-            self.config_toml = Some(Default::default());
-        }
-        self.config_toml.as_mut().expect("config").port = Some(port);
+        self.toml_mut().port = Some(port);
     }
 
-    pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
+    fn toml_mut(&mut self) -> &mut ConfigToml {
+        self.config_toml.get_or_insert_default()
+    }
+
+    fn read_from_disk(&mut self) -> Result<bool, io::Error> {
         log::info!("reading config from {:?}", self.config_path);
 
         let current_config = fs::read_to_string(&self.config_path)?;
@@ -697,12 +675,70 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::poll;
+    use std::pin::pin;
 
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mousehole-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Files written by older versions contain settings that do not exist any more.
+    #[test]
+    fn unknown_settings_are_ignored() {
+        let config: ConfigToml = toml::from_str(
+            r#"
+            port = 4343
+            old_setting = true
+            [[clients]]
+            hostname = "thorium"
+            host_name = "thorium"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.port, Some(4343));
+        assert_eq!(
+            config.clients.unwrap()[0].hostname.as_deref(),
+            Some("thorium")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_new_contents_are_reported() {
+        let dir = scratch_dir("changed");
+        let config_path = dir.join(CONFIG_FILE_NAME);
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        let mut config = Config {
+            args: Args::parse_from(["mousehole"]),
+            cert_path: dir.join(CERT_FILE_NAME),
+            config_path: config_path.clone(),
+            config_dir: dir.clone(),
+            config_toml: None,
+            watcher: notify::recommended_watcher(|_| {}).unwrap(),
+            watch_rx,
+        };
+        let created = notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(config_path.clone());
+
+        // none of these may panic or count as a change
+        tx.try_send(Err(notify::Error::generic("test"))).unwrap();
+        tx.try_send(Ok(created.clone())).unwrap(); // the file does not exist
+        assert!(poll!(pin!(config.changed())).is_pending());
+
+        fs::write(&config_path, "port = [").unwrap();
+        tx.try_send(Ok(created.clone())).unwrap();
+        assert!(poll!(pin!(config.changed())).is_pending());
+
+        fs::write(&config_path, "port = 4343").unwrap();
+        tx.try_send(Ok(created.clone())).unwrap();
+        assert!(poll!(pin!(config.changed())).is_ready());
+        assert_eq!(config.port(), 4343);
+
+        tx.try_send(Ok(created)).unwrap();
+        assert!(poll!(pin!(config.changed())).is_pending());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

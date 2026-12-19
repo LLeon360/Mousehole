@@ -1,3 +1,5 @@
+//! Looks up the addresses of clients by their name.
+
 use std::{collections::HashMap, io, net::IpAddr};
 
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -111,17 +113,10 @@ impl DnsTask {
     }
 }
 
-/// Resolve `hostname` via the operating system's full name-resolution
-/// stack (`getaddrinfo` on Unix, GetAddrInfoEx on Windows). This walks
-/// `/etc/nsswitch.conf` on Linux — picking up mDNS via Avahi, /etc/hosts,
-/// and DNS — and uses Bonjour for `.local` names on macOS. Pure-DNS
-/// resolvers like hickory miss all of those, which is why a Bonjour
-/// hostname (e.g. `JKMBP-M4-Max.local`) wouldn't resolve before.
-///
-/// Port `0` is a placeholder — `lookup_host` requires `host:port` but we
-/// only care about the IPs at this stage; the actual port is appended at
-/// connection time.
+/// Look up `hostname` the way the operating system does, which includes the hosts file and
+/// `.local` names. A DNS library would only ask a DNS server.
 async fn resolve_hostname(hostname: &str) -> io::Result<Vec<IpAddr>> {
+    // the port is required but has no effect on the addresses
     let addrs = lookup_host((hostname, 0)).await?;
     Ok(addrs.map(|sa| sa.ip()).collect())
 }

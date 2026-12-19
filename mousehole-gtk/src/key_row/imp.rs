@@ -1,20 +1,13 @@
-use std::cell::RefCell;
-
 use adw::subclass::prelude::*;
 use adw::{ActionRow, prelude::*};
-use glib::{Binding, subclass::InitializingObject};
-use gtk::glib::clone;
+use glib::subclass::InitializingObject;
 use gtk::glib::subclass::Signal;
 use gtk::{Button, CompositeTemplate, glib};
 use std::sync::OnceLock;
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/key_row.ui")]
-pub struct KeyRow {
-    #[template_child]
-    pub delete_button: TemplateChild<gtk::Button>,
-    pub bindings: RefCell<Vec<Binding>>,
-}
+pub struct KeyRow {}
 
 #[glib::object_subclass]
 impl ObjectSubclass for KeyRow {
@@ -36,17 +29,6 @@ impl ObjectSubclass for KeyRow {
 }
 
 impl ObjectImpl for KeyRow {
-    fn constructed(&self) {
-        self.parent_constructed();
-        self.delete_button.connect_clicked(clone!(
-            #[weak(rename_to = row)]
-            self,
-            move |button| {
-                row.handle_delete(button);
-            }
-        ));
-    }
-
     fn signals() -> &'static [glib::subclass::Signal] {
         static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
         SIGNALS.get_or_init(|| vec![Signal::builder("request-delete").build()])
@@ -62,7 +44,6 @@ impl KeyRow {
 }
 
 impl WidgetImpl for KeyRow {}
-impl BoxImpl for KeyRow {}
 impl ListBoxRowImpl for KeyRow {}
 impl PreferencesRowImpl for KeyRow {}
 impl ActionRowImpl for KeyRow {}

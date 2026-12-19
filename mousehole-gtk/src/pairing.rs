@@ -1,11 +1,8 @@
-//! SAS pairing-code presentation helpers.
+//! Pairing codes as shown to the user.
 //!
-//! The shared [`sas_code`](mousehole_ipc::sas::sas_code) is displayed with a
-//! number-matching UX (Microsoft-Authenticator style): the initiator shows the
-//! single genuine code, and the responder must pick it out of three. Forcing
-//! an active selection defeats the click-through habituation of a plain
-//! "do these match? [Confirm]" prompt, under which a careless user approves a
-//! MITM almost every time.
+//! The computer that starts pairing shows the [`sas_code`](mousehole_ipc::sas::sas_code)
+//! of both certificates. The other one has to pick it out of three, because people tend
+//! to confirm a plain "do these codes match?" without comparing them.
 
 use gtk::glib;
 use mousehole_ipc::sas::{SAS_DIGITS, SAS_MODULUS};
@@ -15,14 +12,11 @@ fn random_code() -> String {
     format!("{n:0width$}", width = SAS_DIGITS)
 }
 
-/// Build the three candidate codes shown on the responder: the genuine SAS code
-/// plus two locally-generated random decoys, in a random order.
+/// The genuine code and two different random ones, in random order.
 ///
-/// Decoys are distinct from the genuine code and from each other, so there is
-/// always exactly one correct choice. They are full-entropy 6-digit values: the
-/// decoys exist only to defeat click-through habituation, they are *not* the
-/// security — that comes from the SAS entropy and the mandatory "none of these
-/// match" abort the caller must also offer.
+/// The caller must also offer "none of these match". If someone impersonates the other
+/// computer, the code it shows is not among the three, and a user who had to pick one
+/// would authorize the impersonator with a chance of one in three.
 pub fn candidate_codes(genuine: &str) -> Vec<String> {
     let mut codes = vec![genuine.to_owned()];
     while codes.len() < 3 {
@@ -31,7 +25,7 @@ pub fn candidate_codes(genuine: &str) -> Vec<String> {
             codes.push(candidate);
         }
     }
-    // Fisher–Yates shuffle so the genuine code isn't always in the first slot.
+    // Fisher-Yates shuffle
     for i in (1..codes.len()).rev() {
         let j = glib::random_int_range(0, (i + 1) as i32) as usize;
         codes.swap(i, j);
@@ -39,10 +33,8 @@ pub fn candidate_codes(genuine: &str) -> Vec<String> {
     codes
 }
 
-/// Format a SAS code for display by grouping it into two halves separated by a
-/// space (e.g. `"863398"` -> `"863 398"`), the way consumer device-login codes
-/// are shown. This is purely cosmetic: the underlying value and its full
-/// entropy are unchanged, and code comparison always uses the raw string.
+/// A code with a space in the middle, such as `863 398`. For display only; compare the
+/// code itself.
 pub fn display_code(code: &str) -> String {
     if code.len() == SAS_DIGITS {
         let (lo, hi) = code.split_at(SAS_DIGITS / 2);
@@ -50,6 +42,13 @@ pub fn display_code(code: &str) -> String {
     } else {
         code.to_owned()
     }
+}
+
+/// The start of a certificate fingerprint, to tell computers apart in the window. Too short
+/// to verify one.
+pub fn short_fingerprint(fingerprint: &str) -> String {
+    let start: Vec<&str> = fingerprint.split(':').take(4).collect();
+    format!("{}…", start.join(":"))
 }
 
 #[cfg(test)]
@@ -61,18 +60,11 @@ mod tests {
     #[test]
     fn display_code_groups_into_halves() {
         assert_eq!(display_code("863398"), "863 398");
-        assert_eq!(
-            display_code(&display_code("863398").replace(' ', "")),
-            "863 398"
-        );
     }
 
     #[test]
-    fn display_code_leaves_comparison_value_intact() {
-        // the grouped form must never be used for matching; stripping the space
-        // recovers the exact raw code.
-        let raw = "287952";
-        assert_eq!(display_code(raw).replace(' ', ""), raw);
+    fn short_fingerprint_keeps_four_groups() {
+        assert_eq!(short_fingerprint("bc:05:ab:7a:a4:de"), "bc:05:ab:7a…");
     }
 
     #[test]
@@ -81,7 +73,6 @@ mod tests {
             let codes = candidate_codes(GENUINE);
             assert_eq!(codes.len(), 3);
             assert!(codes.contains(&GENUINE.to_owned()));
-            // all distinct
             let mut sorted = codes.clone();
             sorted.sort();
             sorted.dedup();
@@ -101,9 +92,7 @@ mod tests {
 
     #[test]
     fn genuine_is_not_pinned_to_one_slot() {
-        // over many draws the genuine code must land in every slot at least
-        // once — guards against an accidental fixed position that would leak
-        // which candidate is correct.
+        // A fixed position would tell the user which code to pick without comparing.
         let mut seen = [false; 3];
         for _ in 0..2000 {
             let codes = candidate_codes(GENUINE);

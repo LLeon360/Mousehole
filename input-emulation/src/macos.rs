@@ -65,7 +65,7 @@ fn drag_event_type(button: u32) -> CGEventType {
 
 /// Whether "Natural Scrolling" (`com.apple.swipescrolldirection`) is on. Real HID devices get
 /// this applied before their CGEvent exists; synthetic events bypass it, so we replicate it here
-/// to match what a real mouse would do on this Mac. See lan-mouse#481.
+/// to match what a real mouse would do on this Mac. See feschber/lan-mouse#481.
 fn natural_scroll_enabled(key: &CFString) -> bool {
     let mut key_exists_and_valid = 0;
     let value = unsafe {
@@ -129,10 +129,7 @@ impl MacOSEmulation {
                     }
                 }
             }
-            // Always release the key with the correct CGKeyCode, regardless of
-            // whether the repeat loop ran. This matches @feschber's review
-            // request: "still release the key repeat task but with the correct
-            // code."
+            // Always release the key, regardless of whether the repeat loop ran.
             //
             // Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
             // update_modifiers expects a Linux evdev scancode, and the two
@@ -149,7 +146,10 @@ impl MacOSEmulation {
 
     async fn cancel_repeat_task(&mut self) {
         if let Some(task) = self.repeat_task.take() {
-            self.notify_repeat_task.notify_waiters();
+            // `notify_one` is remembered if the task has not been polled yet.
+            // `notify_waiters` would be lost then, and the key would repeat
+            // forever while this waits for the task to end.
+            self.notify_repeat_task.notify_one();
             let _ = task.await;
         }
     }
@@ -171,18 +171,10 @@ fn request_macos_emulation_permissions() -> Result<(), MacOSEmulationCreationErr
     Ok(())
 }
 
-/// Live check of whether this process can actually post input events.
+/// Whether macOS currently lets this process post input events.
 ///
-/// `MacOSEmulation::new` verifies this once at construction, but TCC
-/// permission can change at runtime (revoked, or — as after a bundle-id
-/// rebrand — granted to a different app identity than the one now running).
-/// Re-checking lets the Ping/Pong heartbeat report availability so a
-/// peer never keeps streaming input into a process that silently drops it.
-///
-/// NOTE: type-checked for `aarch64-apple-darwin` but not yet runtime-verified
-/// on Apple hardware — these two preflights are exactly what construction
-/// already trusts, so if posting can still fail while they return `true`, the
-/// diagnostic logging in `mousehole::emulation` will surface it.
+/// The user can revoke the permission after `MacOSEmulation::new` has checked
+/// it, and macOS then drops posted events without reporting an error.
 pub(crate) fn can_post_events() -> bool {
     request_accessibility_permission() && request_input_control_permission()
 }
@@ -246,7 +238,7 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
 /// The event MUST carry the modifier's real virtual keycode. A bare
 /// `CGEvent::new()` defaults to keycode 0 (`kVK_ANSI_A`), so every modifier
 /// change arrived in apps as a phantom "A" key event — holding Ctrl registered
-/// as Ctrl+A and shortcut recorders captured "A" (issue #450).
+/// as Ctrl+A and shortcut recorders captured "A" (feschber/lan-mouse#450).
 ///
 /// Carrying the real keycode also matters for consumers that track *physical*
 /// modifier transitions through AppKit's `flagsChanged(with:)` rather than the
@@ -283,9 +275,10 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
 /// Ordinary apps mask incoming events to the device-independent word
 /// (`deviceIndependentFlagsMask`) and ignore these bits, so emitting them is
 /// hardware-faithful and safe for every app — no VM/bundle-id detection is
-/// required. See issue #450 and https://developer.apple.com/forums/thread/766014
+/// required. See feschber/lan-mouse#450 and
+/// https://developer.apple.com/forums/thread/766014
 fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
-    // Device-dependent left/right modifier bits (IOLLEvent.h). mousehole collapses
+    // Device-dependent left/right modifier bits (IOLLEvent.h). Mousehole collapses
     // left and right modifiers into a single mask, so we emit the left-hand device
     // bit; AltGr (Mod5 / ISO_Level3_Shift) is physically the right Alt, so it maps
     // to the right Option bit.
@@ -369,8 +362,8 @@ fn clamp_point_to_bounds(
 ) -> (CGFloat, CGFloat) {
     let hi_x = max_x - 1.;
     let hi_y = max_y - 1.;
-    // When a display disconnects or switches inputs mid-session, CoreGraphics can briefly
-    // report 0x0 bounds (min = 0.0, max = 0.0 -> max - 1.0 = -1.0), which panics f64::clamp.
+    // CoreGraphics can briefly report 0x0 bounds when a display disconnects or switches
+    // inputs. The upper limit is then below the lower one, which makes f64::clamp panic.
     if !min_x.is_finite()
         || !hi_x.is_finite()
         || !min_y.is_finite()
@@ -650,7 +643,8 @@ impl Emulation for MacOSEmulation {
                         // enter the key-repeat machinery: there is only one repeat
                         // slot, so pressing a second modifier would cancel the first
                         // modifier's repeat task and post a keyUp while it is still
-                        // physically held, tearing chords apart (issue #450, #357).
+                        // physically held, tearing chords apart
+                        // (feschber/lan-mouse#450, feschber/lan-mouse#357).
                         modifier_key_event(
                             self.event_source.clone(),
                             code,
@@ -674,8 +668,7 @@ impl Emulation for MacOSEmulation {
                     // above already posts a FlagsChanged event (with the real
                     // keycode) for each modifier Key event the client sends
                     // alongside this state update. Posting one here as well would
-                    // duplicate it — and with the old bare CGEvent it injected a
-                    // phantom keycode-0 ("A") key on every modifier change (#450).
+                    // duplicate it.
                     set_modifiers(&self.modifier_state, depressed, latched, locked, group);
                 }
             },
@@ -760,7 +753,7 @@ fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
     // Mod1 is Alt. Mod5 is ISO_Level3_Shift (AltGr), which is how the Alt key is
     // reported on many xkb keymaps (including COSMIC's default) in the wholesale
     // Modifiers state events. Map both to Option so Alt/Option chords are not
-    // silently dropped (issue #450).
+    // silently dropped (feschber/lan-mouse#450).
     if depressed.contains(XMods::Mod1Mask) || depressed.contains(XMods::Mod5Mask) {
         flags |= CGEventFlags::CGEventFlagAlternate;
     }
@@ -804,12 +797,10 @@ mod tests {
 
     #[test]
     fn clamp_point_handles_empty_or_invalid_bounds_without_panic() {
-        // CoreGraphics can report 0x0 bounds transiently when an external display disconnects.
         assert_eq!(
             clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, 0.0, 0.0),
             (50.0, 60.0)
         );
-        // Non-finite bounds should also fall back to the current cursor coordinates.
         assert_eq!(
             clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, CGFloat::NAN, 1080.0),
             (50.0, 60.0)

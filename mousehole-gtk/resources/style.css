@@ -11,14 +11,11 @@
     color: @warning_color;
 }
 
-/* ─── Sidebar navigation ──────────────────────────────────────────────────── */
-
 .brand-title {
     font-weight: 800;
 }
 
-/* Localized accent bloom under the brand header, matching the content
-   header's bottom border so the two headers read as one band. */
+/* The bottom border continues the one of the header next to it. */
 headerbar.brand-header {
     background-image: radial-gradient(
         ellipse at 35% 100%,
@@ -28,8 +25,6 @@ headerbar.brand-header {
     border-bottom: 1px solid rgba(240, 230, 255, 0.12);
 }
 
-/* Sidebar/content divider — an explicit 1px line we control, so AdwLeaflet
-   does not draw its own thicker shade on top. */
 separator.sidebar-divider {
     background: none;
     background-color: rgba(240, 230, 255, 0.06);
@@ -41,8 +36,6 @@ separator.sidebar-divider {
     border-radius: 8px;
 }
 
-/* Visual layout grid: local machine centred, peers on the edge they
-   cross to. Edge boxes read as drop zones; chips are the draggable peers. */
 .layout-edge {
     min-width: 84px;
     min-height: 48px;
@@ -51,8 +44,6 @@ separator.sidebar-divider {
     border-radius: 8px;
 }
 
-/* Keyboard commit target: the edge boxes are focusable so a chip can be armed
-   and dropped without a pointer. Make that focus obvious. */
 .layout-edge:focus-visible {
     border-style: solid;
     border-color: @accent_color;

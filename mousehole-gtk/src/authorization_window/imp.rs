@@ -14,10 +14,6 @@ use gtk::{
 pub struct AuthorizationWindow {
     #[template_child]
     pub fingerprint: TemplateChild<Label>,
-    #[template_child]
-    pub cancel_button: TemplateChild<Button>,
-    #[template_child]
-    pub confirm_button: TemplateChild<Button>,
 }
 
 #[glib::object_subclass]
@@ -72,5 +68,4 @@ impl ObjectImpl for AuthorizationWindow {
 
 impl WidgetImpl for AuthorizationWindow {}
 impl WindowImpl for AuthorizationWindow {}
-impl ApplicationWindowImpl for AuthorizationWindow {}
 impl AdwWindowImpl for AuthorizationWindow {}

@@ -1,27 +1,20 @@
 #!/usr/bin/env bash
 #
-# End-to-end clipboard data-plane test on a single Linux host.
+# End-to-end test of clipboard sharing on one Linux machine.
 #
-# Spins up two isolated mousehole daemons, each bound to its own X display
-# (and therefore its own X11 clipboard), runtime dir, config dir, certificate
-# and port. The daemons authorize each other's certificate fingerprint and one
-# activates the other, which brings up the reliable TLS data-plane channel.
-# The script then exercises clipboard synchronization end-to-end:
+# Starts two Mousehole daemons, each with its own X display (and so its own
+# clipboard), home folder, certificate and port. They authorize each other, one
+# connects to the other, and the script checks that
 #
-#   1. text  A -> B
-#   2. text  B -> A
-#   3. image A -> B (pixel-identical round-trip)
-#   4. no echo / ping-pong after a sync
-#   5. auto-reconnect: kill B, restart it, sync resumes
+#   1. text is copied from A to B
+#   2. text is copied from B to A
+#   3. the copied value is not sent back and forth afterwards
+#   4. an image is copied from A to B without changing a pixel
+#   5. copying works again after B was stopped and restarted
 #
-# This validates the whole new code path (mutual-TLS handshake with
-# fingerprint pinning, length-prefixed framing, arboard get/set, content-hash
-# echo suppression, auto-redial) without needing two physical machines.
-#
-# Requirements: Xvfb, xclip, openssl, python3 (Pillow) for the image test.
-# Run from the repository root after `cargo build --workspace`.
-#
-# Usage: scripts/clipboard-e2e.sh
+# Requirements: Xvfb, xclip, openssl, and python3 with Pillow.
+# Usage, from the repository root after `cargo build --workspace`:
+#   scripts/clipboard-e2e.sh
 
 set -euo pipefail
 
@@ -31,19 +24,21 @@ for tool in Xvfb xclip openssl python3; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool"; exit 1; }
 done
 
+# would point both daemons at the configuration of the user running the test
+unset XDG_CONFIG_HOME
+
 DA=/tmp/mh-e2e-A RA=/tmp/mh-e2e-runA DISP_A=:31 PORT_A=4242
 DB=/tmp/mh-e2e-B RB=/tmp/mh-e2e-runB DISP_B=:32 PORT_B=4243
+LOG_A=/tmp/mh-e2e-A.log LOG_B=/tmp/mh-e2e-B.log
 PIDS=()
 
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  pkill -f "Xvfb $DISP_A" 2>/dev/null || true
-  pkill -f "Xvfb $DISP_B" 2>/dev/null || true
-  rm -rf "$DA" "$DB" "$RA" "$RB"
+  rm -rf "$DA" "$DB" "$RA" "$RB" /tmp/mh-e2e-src.png /tmp/mh-e2e-dst.png
 }
 trap cleanup EXIT
 
-rm -rf "$DA" "$DB" "$RA" "$RB"
+rm -rf "$DA" "$DB" "$RA" "$RB" "$LOG_A" "$LOG_B"
 mkdir -p "$DA" "$DB" "$RA" "$RB"
 chmod 700 "$RA" "$RB"
 
@@ -52,17 +47,19 @@ Xvfb "$DISP_A" -screen 0 1024x768x24 >/dev/null 2>&1 & PIDS+=($!)
 Xvfb "$DISP_B" -screen 0 1024x768x24 >/dev/null 2>&1 & PIDS+=($!)
 sleep 2
 
-start_daemon() { # $1 home $2 runtime $3 display $4 port $5 logfile
+# Runs in this shell rather than in $(...), so that `cleanup` sees the new PID.
+start_daemon() { # $1 home $2 runtime dir $3 display $4 port $5 log file
   DISPLAY="$3" HOME="$1" XDG_RUNTIME_DIR="$2" \
     "$BIN" --port "$4" --cert-path "$1/cert.pem" \
-    --capture-backend dummy --emulation-backend dummy daemon >"$5" 2>&1 &
-  PIDS+=($!)
-  echo "$!"
+    --capture-backend dummy --emulation-backend dummy daemon >>"$5" 2>&1 &
+  DAEMON_PID=$!
+  PIDS+=("$DAEMON_PID")
 }
 
 echo "== starting daemon A and B =="
-PID_A=$(start_daemon "$DA" "$RA" "$DISP_A" "$PORT_A" /tmp/mh-e2e-A.log)
-PID_B=$(start_daemon "$DB" "$RB" "$DISP_B" "$PORT_B" /tmp/mh-e2e-B.log)
+start_daemon "$DA" "$RA" "$DISP_A" "$PORT_A" "$LOG_A"
+start_daemon "$DB" "$RB" "$DISP_B" "$PORT_B" "$LOG_B"
+PID_B=$DAEMON_PID
 sleep 3
 
 fp() { openssl x509 -in "$1" -outform DER 2>/dev/null | sha256sum | awk '{print $1}' | sed 's/../&:/g; s/:$//'; }
@@ -82,7 +79,7 @@ sleep 3
 
 setclip() { printf '%s' "$2" | DISPLAY="$1" xclip -selection clipboard; }
 getclip() { DISPLAY="$1" xclip -selection clipboard -o 2>/dev/null; }
-fail() { echo "FAIL: $1"; exit 1; }
+fail() { echo "FAIL: $1 (logs: $LOG_A $LOG_B)"; exit 1; }
 
 echo "== test 1: text A -> B =="
 M="text-A2B-$(date +%s%N)"; setclip "$DISP_A" "$M"; sleep 2
@@ -92,9 +89,9 @@ echo "== test 2: text B -> A =="
 M="text-B2A-$(date +%s%N)"; setclip "$DISP_B" "$M"; sleep 2
 [ "$(getclip "$DISP_A")" = "$M" ] && echo "PASS" || fail "B->A text"
 
-echo "== test 3: no ping-pong (value stable) =="
+echo "== test 3: the value is not sent back and forth =="
 sleep 2
-[ "$(getclip "$DISP_A")" = "$M" ] && [ "$(getclip "$DISP_B")" = "$M" ] && echo "PASS" || fail "value changed (echo loop)"
+[ "$(getclip "$DISP_A")" = "$M" ] && [ "$(getclip "$DISP_B")" = "$M" ] && echo "PASS" || fail "value changed"
 
 echo "== test 4: image A -> B (pixel-identical) =="
 python3 - <<'PY'
@@ -121,10 +118,7 @@ PY
 echo "== test 5: auto-reconnect (kill B, restart, sync resumes) =="
 kill "$PID_B" 2>/dev/null || true
 sleep 2
-DISPLAY="$DISP_B" HOME="$DB" XDG_RUNTIME_DIR="$RB" \
-  "$BIN" --port "$PORT_B" --cert-path "$DB/cert.pem" \
-  --capture-backend dummy --emulation-backend dummy daemon >>/tmp/mh-e2e-B.log 2>&1 &
-PIDS+=($!)
+start_daemon "$DB" "$RB" "$DISP_B" "$PORT_B" "$LOG_B"
 sleep 6
 M="text-reconnect-$(date +%s%N)"; setclip "$DISP_A" "$M"; sleep 2.5
 [ "$(getclip "$DISP_B")" = "$M" ] && echo "PASS" || fail "no resync after reconnect"

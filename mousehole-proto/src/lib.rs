@@ -1,3 +1,10 @@
+//! The messages of the input connection, which carries keyboard and mouse between two computers.
+//!
+//! Each message is one datagram: the number of its [`EventType`] followed by its fields in
+//! big-endian order. The two computers may run different versions, so existing numbers and
+//! layouts must not change. A receiver ignores numbers it does not know, so new messages can be
+//! added at the end.
+
 use input_event::{Event as InputEvent, KeyboardEvent, PointerEvent};
 use num_enum::{IntoPrimitive, TryFromPrimitive, TryFromPrimitiveError};
 use paste::paste;
@@ -19,7 +26,7 @@ pub enum ProtocolError {
     #[error("invalid event id: `{0}`")]
     InvalidEventId(#[from] TryFromPrimitiveError<EventType>),
     /// position type does not exist
-    #[error("invalid event id: `{0}`")]
+    #[error("invalid position: `{0}`")]
     InvalidPosition(#[from] TryFromPrimitiveError<Position>),
 }
 
@@ -48,13 +55,14 @@ impl Display for Position {
 /// main mousehole protocol event type
 #[derive(Clone, Copy, Debug)]
 pub enum ProtoEvent {
-    /// notify a client that the cursor entered its region at the given position
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
+    /// notify a client that the cursor entered its region at the given position.
+    /// Answered with [`ProtoEvent::Ack`]; input is only sent after that.
     Enter(Position),
-    /// notify a client that the cursor left its region
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
+    /// notify a client that the cursor left its region, answered with [`ProtoEvent::Ack`].
+    /// The serial is not used and always 0.
     Leave(u32),
-    /// acknowledge of an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event
+    /// acknowledge an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event.
+    /// The serial is not used and always 0.
     Ack(u32),
     /// Input event
     Input(InputEvent),
@@ -63,14 +71,8 @@ pub enum ProtoEvent {
     Ping,
     /// Response to [`ProtoEvent::Ping`], true if emulation is enabled / available
     Pong(bool),
-    /// Build identification for the sending peer. Sent by the
-    /// connect side once after the connection authenticates, and
-    /// echoed back by the listen side in reply, so each end can
-    /// display the peer's build hash and warn (soft) on mismatch.
-    /// `commit` is the 8-byte ASCII short commit hash from
-    /// `shadow_rs`'s `SHORT_COMMIT`. Old peers that don't
-    /// recognize the event type silently skip it per the
-    /// forward-compat handling in the receive loop.
+    /// The short commit hash of the sender's build in ASCII, used to warn about different
+    /// versions. The connecting side sends it once and the listening side answers with its own.
     Hello { commit: [u8; 8] },
 }
 
@@ -97,6 +99,7 @@ impl Display for ProtoEvent {
     }
 }
 
+/// The first byte of a message. Add new ones only at the end.
 #[derive(TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum EventType {
@@ -312,20 +315,60 @@ encode_impl!(f64);
 mod tests {
     use super::*;
 
-    fn encoded_len(event: ProtoEvent) -> usize {
-        let (_buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        len
-    }
-
-    /// The liveness heartbeat must stay tiny: a `Ping` is a single
-    /// event-type byte and a `Pong` is two bytes (type + the
-    /// emulation-available flag). These sizes underpin the documented
-    /// "<1% of traffic" budget for the keepalive; guard against an
-    /// accidental payload bloat.
+    /// Computers running different versions must understand each other, so neither the number
+    /// of a message nor its length may change.
     #[test]
-    fn heartbeat_is_tiny() {
-        assert_eq!(encoded_len(ProtoEvent::Ping), 1);
-        assert_eq!(encoded_len(ProtoEvent::Pong(true)), 2);
-        assert_eq!(encoded_len(ProtoEvent::Pong(false)), 2);
+    fn messages_keep_their_number_and_length() {
+        let pointer = |event| ProtoEvent::Input(InputEvent::Pointer(event));
+        let keyboard = |event| ProtoEvent::Input(InputEvent::Keyboard(event));
+        let messages = [
+            pointer(PointerEvent::Motion {
+                time: 1,
+                dx: -1.5,
+                dy: 2.25,
+            }),
+            pointer(PointerEvent::Button {
+                time: 1,
+                button: 0x110,
+                state: 1,
+            }),
+            pointer(PointerEvent::Axis {
+                time: 1,
+                axis: 1,
+                value: -3.5,
+            }),
+            pointer(PointerEvent::AxisDiscrete120 {
+                axis: 1,
+                value: -120,
+            }),
+            keyboard(KeyboardEvent::Key {
+                time: 1,
+                key: 30,
+                state: 1,
+            }),
+            keyboard(KeyboardEvent::Modifiers {
+                depressed: 1,
+                latched: 2,
+                locked: 3,
+                group: 4,
+            }),
+            ProtoEvent::Ping,
+            ProtoEvent::Pong(true),
+            ProtoEvent::Enter(Position::Bottom),
+            ProtoEvent::Leave(5),
+            ProtoEvent::Ack(6),
+            ProtoEvent::Hello {
+                commit: *b"c3b5d20f",
+            },
+        ];
+        let lengths = [21, 13, 14, 6, 10, 17, 1, 2, 2, 5, 5, 9];
+        assert_eq!(messages.len(), lengths.len());
+        for (number, (message, length)) in messages.into_iter().zip(lengths).enumerate() {
+            let (buf, encoded_length): ([u8; MAX_EVENT_SIZE], usize) = message.into();
+            assert_eq!(usize::from(buf[0]), number, "{message:?}");
+            assert_eq!(encoded_length, length, "{message:?}");
+            let decoded = ProtoEvent::try_from(buf).unwrap();
+            assert_eq!(format!("{decoded:?}"), format!("{message:?}"));
+        }
     }
 }

@@ -26,7 +26,7 @@ const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
 pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
-    /// sub-pixel remainder of relative motion not yet injected
+    /// fraction of a pixel of relative motion that is not yet injected
     motion_remainder: (f64, f64),
 }
 
@@ -45,9 +45,9 @@ impl Emulation for WindowsEmulation {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    // SendInput takes whole pixels; casting used to truncate
-                    // every event, losing fractional motion from senders that
-                    // report it (macOS, libinput). Carry the remainder instead.
+                    // SendInput takes whole pixels, but macOS and libinput
+                    // senders report fractions. Carrying the remainder keeps
+                    // slow motion from being rounded away.
                     let (rx, ry) = &mut self.motion_remainder;
                     *rx += dx;
                     *ry += dy;
@@ -194,7 +194,7 @@ fn mouse_button(button: u32, state: u32) {
 }
 
 fn scroll(axis: u8, value: i32) {
-    // WHEEL is positive up but HWHEEL positive right, like mousehole's horizontal axis
+    // WHEEL is positive up but HWHEEL positive right, like the horizontal axis of `PointerEvent`
     let (event_type, value) = match axis {
         0 => (MOUSEEVENTF_WHEEL, value.saturating_neg()),
         1 => (MOUSEEVENTF_HWHEEL, value),

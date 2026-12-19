@@ -1,3 +1,7 @@
+//! The Mousehole window. It talks to the daemon over the socket in [`mousehole_ipc`]: the
+//! daemon sends [`FrontendEvent`](mousehole_ipc::FrontendEvent)s, which `window::events`
+//! handles, and the window sends back [`FrontendRequest`](mousehole_ipc::FrontendRequest)s.
+
 mod authorization_window;
 mod client_object;
 mod client_row;
@@ -8,6 +12,8 @@ mod key_row;
 mod layout;
 mod layout_grid;
 #[cfg(target_os = "macos")]
+mod macos_bundle;
+#[cfg(target_os = "macos")]
 mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
@@ -17,38 +23,26 @@ mod theme;
 mod tray;
 mod window;
 
-use std::{env, process, str, sync::OnceLock};
-
-use gtk::CssProvider;
-use window::Window;
-
-/// Local build's commit hash, set once by [`run`] before the GTK
-/// main loop starts. Read by per-row UI to compare against each
-/// peer's [`mousehole_ipc::ClientState::peer_commit`] for the
-/// soft-warn version-mismatch indicator.
-pub(crate) static LOCAL_COMMIT: OnceLock<[u8; 8]> = OnceLock::new();
-
-/// Convenience: returns the local commit as an 8-char ASCII string,
-/// or a placeholder if unset (which would indicate a programmer
-/// error since [`run`] always sets it).
-pub(crate) fn local_commit_str() -> String {
-    LOCAL_COMMIT
-        .get()
-        .and_then(|c| std::str::from_utf8(c).ok())
-        .unwrap_or("????????")
-        .to_string()
-}
-
-use mousehole_ipc::{DeviceLostReason, FrontendEvent};
+use std::{env, process, sync::OnceLock};
 
 use adw::Application;
-use gtk::{IconTheme, gdk::Display, glib::clone, prelude::*};
-use gtk::{gio, glib, prelude::ApplicationExt};
-
-use self::client_object::ClientObject;
-use self::key_object::KeyObject;
-
+use gtk::{CssProvider, IconTheme, gdk::Display, gio, glib, glib::clone, prelude::*};
+use mousehole_ipc::{FrontendEventReader, FrontendRequestWriter};
 use thiserror::Error;
+
+use client_object::ClientObject;
+use key_object::KeyObject;
+use window::Window;
+
+/// The commit this program was built from, set by [`run`].
+static LOCAL_COMMIT: OnceLock<[u8; 8]> = OnceLock::new();
+
+fn local_commit_str() -> String {
+    LOCAL_COMMIT
+        .get()
+        .and_then(|commit| client_object::peer_commit_to_string(Some(*commit)))
+        .unwrap_or_else(|| "????????".to_string())
+}
 
 #[derive(Error, Debug)]
 pub enum GtkError {
@@ -56,6 +50,7 @@ pub enum GtkError {
     NonZeroExitCode(i32),
 }
 
+/// Show the window, and return when the user quits.
 pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     log::debug!("running gtk frontend");
     LOCAL_COMMIT
@@ -82,8 +77,8 @@ pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
 fn gtk_main() -> glib::ExitCode {
     #[cfg(target_os = "macos")]
     {
-        configure_macos_bundle_environment();
-        install_macos_gtk_log_filter();
+        macos_bundle::configure_environment();
+        macos_bundle::install_log_filter();
     }
 
     gio::resources_register_include!("mousehole.gresource").expect("Failed to register resources.");
@@ -95,71 +90,14 @@ fn gtk_main() -> glib::ExitCode {
     app.connect_startup(|app| {
         load_css();
         load_icons();
-        setup_actions(app);
+        setup_quit_action(app);
+        setup_theme_action(app);
         setup_menu(app);
     });
     app.connect_activate(build_ui);
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
-}
-
-#[cfg(target_os = "macos")]
-fn install_macos_gtk_log_filter() {
-    glib::log_set_writer_func(|level, fields| {
-        if level == glib::LogLevel::Warning && is_gtk_theme_parser_warning(fields) {
-            return glib::LogWriterOutput::Handled;
-        }
-
-        glib::log_writer_default(level, fields)
-    });
-}
-
-#[cfg(target_os = "macos")]
-fn is_gtk_theme_parser_warning(fields: &[glib::LogField<'_>]) -> bool {
-    let mut domain = None;
-    let mut message = None;
-
-    for field in fields {
-        match field.key() {
-            "GLIB_DOMAIN" => domain = field.value_str(),
-            "MESSAGE" => message = field.value_str(),
-            _ => {}
-        }
-    }
-
-    domain == Some("Gtk")
-        && message.is_some_and(|message| message.starts_with("Theme parser warning: gtk.css:"))
-}
-
-#[cfg(target_os = "macos")]
-fn configure_macos_bundle_environment() {
-    let Ok(exe) = env::current_exe() else {
-        return;
-    };
-    let Some(contents) = exe
-        .parent()
-        .and_then(|dir| dir.parent())
-        .map(std::path::Path::to_owned)
-    else {
-        return;
-    };
-
-    let share = contents.join("Resources").join("share");
-    if !share.exists() {
-        return;
-    }
-
-    let schemas = share.join("glib-2.0").join("schemas");
-    if schemas.exists() {
-        env::set_var("GSETTINGS_SCHEMA_DIR", schemas);
-    }
-
-    env::set_var("XDG_DATA_DIRS", &share);
-    env::set_var(
-        "GTK_DATA_PREFIX",
-        contents.join("Resources").to_string_lossy().as_ref(),
-    );
 }
 
 fn load_css() {
@@ -178,34 +116,28 @@ fn load_icons() {
     icon_theme.add_resource_path("/dev/leonliu/Mousehole/icons");
 }
 
-// Add application actions
-fn setup_actions(app: &adw::Application) {
-    // Quit action
-    // This is important on macOS, where users expect a File->Quit action with a Cmd+Q shortcut.
-    let quit_action = gio::SimpleAction::new("quit", None);
-    quit_action.connect_activate({
-        let app = app.clone();
-        move |_, _| {
-            app.quit();
-        }
-    });
-    app.add_action(&quit_action);
+fn setup_quit_action(app: &adw::Application) {
+    let action = gio::SimpleAction::new("quit", None);
+    action.connect_activate(clone!(
+        #[weak]
+        app,
+        move |_, _| app.quit()
+    ));
+    app.add_action(&action);
+}
 
-    // Light / dark / system theme override. Load the persisted
-    // preference, apply it immediately, and expose a stateful string action
-    // that the "Theme" menu binds to as a radio group.
+/// Apply the saved theme, and add the action behind the "Theme" menu.
+fn setup_theme_action(app: &adw::Application) {
     let initial = theme::load();
     initial.apply();
-    let theme_action = gio::SimpleAction::new_stateful(
+    let action = gio::SimpleAction::new_stateful(
         "theme",
         Some(glib::VariantTy::STRING),
         &initial.as_str().to_variant(),
     );
-    // A stateful action whose parameter type equals its state type is a
-    // "radio" action: GLib's `g_action_activate` routes menu clicks straight
-    // to `change-state` and never emits `activate`, so the handler must live
-    // on `connect_change_state` — with `connect_activate` the menu is inert.
-    theme_action.connect_change_state(|action, param| {
+    // Not `connect_activate`: GLib does not emit `activate` for an action whose parameter
+    // has the same type as its state, it asks for a state change right away.
+    action.connect_change_state(|action, param| {
         let Some(token) = param.and_then(glib::Variant::str) else {
             return;
         };
@@ -213,12 +145,10 @@ fn setup_actions(app: &adw::Application) {
             action.set_state(&token.to_variant());
         }
     });
-    app.add_action(&theme_action);
+    app.add_action(&action);
 }
 
-// Set up a global menu
-//
-// Currently this is used only on macOS
+/// Set the menu bar, which only macOS shows.
 fn setup_menu(app: &adw::Application) {
     let menu = gio::Menu::new();
 
@@ -230,42 +160,64 @@ fn setup_menu(app: &adw::Application) {
 }
 
 fn build_ui(app: &Application) {
-    // If a window already exists (re-activation), just present it
+    // Starting Mousehole again only activates the instance that already runs.
     if let Some(window) = app.windows().first() {
         window.present();
         return;
     }
 
+    let (events, requests) = connect_to_daemon();
+    let window = Window::new(app, requests);
+    #[cfg(target_os = "linux")]
+    tray::setup(app, &window);
+    #[cfg(target_os = "macos")]
+    setup_macos(app, &window);
+
+    forward_events(events, &window);
+    window.detect_firewall_status();
+
+    // Lets a login item start Mousehole with only its menu bar icon.
+    #[cfg(target_os = "macos")]
+    if env::var_os("MOUSEHOLE_HIDDEN").is_some() {
+        return;
+    }
+    window.present();
+}
+
+/// Connect to the daemon, starting it if it does not run. Exits if neither works.
+fn connect_to_daemon() -> (FrontendEventReader, FrontendRequestWriter) {
     log::debug!("connecting to mousehole-socket");
-    let (mut frontend_rx, frontend_tx) = match mousehole_ipc::try_connect() {
-        Ok(conn) => conn,
-        Err(e) => {
-            log::warn!("could not connect to daemon ({e}), spawning a new one");
-            if let Err(spawn_err) = process::Command::new(
-                env::current_exe().expect("could not determine executable path"),
-            )
+    let conn = mousehole_ipc::try_connect().or_else(|e| {
+        log::warn!("could not connect to daemon ({e}), spawning a new one");
+        let exe = env::current_exe().expect("could not determine executable path");
+        if let Err(e) = process::Command::new(exe)
             .args(env::args().skip(1))
             .arg("daemon")
             .spawn()
-            {
-                log::error!("failed to spawn daemon: {spawn_err}");
-                process::exit(1);
-            }
-            match mousehole_ipc::connect() {
-                Ok(conn) => conn,
-                Err(e) => {
-                    log::error!("{e}");
-                    process::exit(1);
-                }
-            }
+        {
+            log::error!("failed to spawn daemon: {e}");
+            process::exit(1);
         }
-    };
-    log::debug!("connected to mousehole-socket");
+        mousehole_ipc::connect()
+    });
+    match conn {
+        Ok(conn) => {
+            log::debug!("connected to mousehole-socket");
+            conn
+        }
+        Err(e) => {
+            log::error!("{e}");
+            process::exit(1);
+        }
+    }
+}
 
+/// Pass the daemon's events to the window. Exits when the connection to the daemon ends.
+fn forward_events(mut events: FrontendEventReader, window: &Window) {
     let (sender, receiver) = async_channel::bounded(10);
 
     gio::spawn_blocking(move || {
-        while let Some(e) = frontend_rx.next_event() {
+        while let Some(e) = events.next_event() {
             match e {
                 Ok(e) => sender.send_blocking(e).unwrap(),
                 Err(e) => {
@@ -276,177 +228,42 @@ fn build_ui(app: &Application) {
         }
     });
 
-    let window = Window::new(app, frontend_tx);
-    #[cfg(target_os = "linux")]
-    tray::setup(app, &window);
-    #[cfg(target_os = "macos")]
-    {
-        window.connect_close_request(|window| {
-            window.set_visible(false);
-            glib::Propagation::Stop
-        });
-        macos_status_item::setup(app, &window);
-        // First-launch TCC prompts. No-op when already granted.
-        macos_privacy::fire_initial_prompts();
-        // Watch the Accessibility grant continuously for the lifetime
-        // of the process. On a grant, swap the warning row into its
-        // "relaunch required" state (the daemon subprocess already
-        // bailed and can't recover without a restart). On a REVOKE,
-        // quit immediately — an active CGEventTap at
-        // HeadInsertEventTap can wedge system input if the process
-        // lingers after losing AX, and forcing the process to exit is
-        // the only bulletproof way to guarantee the kernel tears the
-        // tap down.
-        let window_weak = window.downgrade();
-        let app_weak = app.downgrade();
-        macos_privacy::watch_accessibility_state(move |change| match change {
-            macos_privacy::AccessibilityChange::Granted => {
-                if let Some(window) = window_weak.upgrade() {
-                    window.present();
-                    window.refresh_capture_emulation_status();
-                }
-            }
-            macos_privacy::AccessibilityChange::Revoked => {
-                log::warn!("Accessibility revoked — quitting to avoid wedging system input");
-                if let Some(app) = app_weak.upgrade() {
-                    app.quit();
-                }
-            }
-        });
-    }
-
     glib::spawn_future_local(clone!(
         #[weak]
         window,
         async move {
             loop {
-                let notify = receiver.recv().await.unwrap_or_else(|_| process::exit(1));
-                match notify {
-                    FrontendEvent::Created(handle, client, state) => {
-                        window.new_client(handle, client, state)
-                    }
-                    FrontendEvent::Deleted(client) => window.delete_client(client),
-                    FrontendEvent::State(handle, config, state) => {
-                        window.update_client_config(handle, config);
-                        window.update_client_state(handle, state);
-                    }
-                    FrontendEvent::NoSuchClient(_) => {}
-                    FrontendEvent::Error(e) => window.show_toast(e.as_str()),
-                    FrontendEvent::Enumerate(clients) => window.update_client_list(clients),
-                    FrontendEvent::PortChanged(port, msg) => window.update_port(port, msg),
-                    FrontendEvent::CaptureStatus(s) => window.set_capture(s.into()),
-                    FrontendEvent::EmulationStatus(s) => window.set_emulation(s.into()),
-                    FrontendEvent::AuthorizedUpdated(keys) => window.set_authorized_keys(keys),
-                    FrontendEvent::PublicKeyFingerprint(fp) => window.set_pk_fp(&fp),
-                    FrontendEvent::ConnectionAttempt { fingerprint } => {
-                        window.request_authorization(&fingerprint);
-                    }
-                    FrontendEvent::DeviceConnected {
-                        fingerprint: _,
-                        addr,
-                    } => {
-                        window.show_toast(format!("device connected: {addr}").as_str());
-                    }
-                    FrontendEvent::DeviceEntered {
-                        fingerprint: _,
-                        addr,
-                        pos,
-                    } => {
-                        window.show_toast(format!("device entered: {addr} ({pos})").as_str());
-                    }
-                    FrontendEvent::IncomingDisconnected(addr) => {
-                        window.show_toast(format!("{addr} disconnected").as_str());
-                    }
-                    FrontendEvent::IncomingFiles(paths) => {
-                        window.show_toast(format!("received {} file(s)", paths.len()).as_str());
-                        window.add_received_files(paths);
-                    }
-                    FrontendEvent::IncomingFilesPending {
-                        fingerprint,
-                        batch,
-                        files,
-                        total_bytes,
-                    } => {
-                        window.prompt_incoming_files(fingerprint, batch, files, total_bytes);
-                    }
-                    FrontendEvent::FilesSent { count } => {
-                        window.show_toast(format!("sent {count} file(s)").as_str());
-                    }
-                    FrontendEvent::FilesSendFailed(reason) => {
-                        window.show_toast(format!("send failed: {reason}").as_str());
-                    }
-                    FrontendEvent::SwitchingEnabled(enabled) => {
-                        window.set_switching_enabled(enabled);
-                    }
-                    FrontendEvent::DiscoveredPeer {
-                        name,
-                        fingerprint,
-                        addrs,
-                        port,
-                    } => {
-                        window.add_discovered_peer(name, fingerprint, addrs, port);
-                    }
-                    FrontendEvent::DiscoveredPeerLost { fingerprint } => {
-                        window.remove_discovered_peer(&fingerprint);
-                    }
-                    FrontendEvent::ActiveDeviceLost { client, reason } => {
-                        let msg = match reason {
-                            DeviceLostReason::EmulationUnavailable => format!(
-                                "Control returned — {client} isn't accepting input \
-                                 (check Accessibility / Input Monitoring permissions)"
-                            ),
-                            DeviceLostReason::Disconnected => {
-                                format!("Control returned — lost connection to {client}")
-                            }
-                            DeviceLostReason::Unreachable => {
-                                format!("Control returned — couldn't reach {client}")
-                            }
-                        };
-                        window.show_toast(&msg);
-                        window.notify_desktop("active-device-lost", "Mousehole", &msg);
-                    }
-                    // Pong is the CLI's delivery-probe echo; other
-                    // frontends just ignore it.
-                    FrontendEvent::Pong(_) => {}
-                    FrontendEvent::ShelfUpdated(items) => window.update_shelf(items),
-                    FrontendEvent::ControlStatus {
-                        active_client,
-                        release_bind,
-                    } => window.set_control_status(active_client, release_bind),
-                    // Passive listing for the headless CLI responder; the
-                    // GTK frontend prompts from `IncomingFilesPending` instead,
-                    // so it ignores this snapshot to avoid duplicate prompts.
-                    FrontendEvent::FileOffers(_) => {}
-                    FrontendEvent::FileOfferExpired {
-                        fingerprint,
-                        batch,
-                        reason,
-                    } => {
-                        window.dismiss_file_offer(fingerprint, batch, reason);
-                    }
-                }
+                let event = receiver.recv().await.unwrap_or_else(|_| process::exit(1));
+                window.handle_event(event);
             }
         }
     ));
+}
 
-    // Startup firewall detection: reveal a prominent one-click "allow
-    // through the firewall" banner in Connections when the inbound allow rule
-    // is missing or shadowed by a Block. Runs asynchronously and is a no-op on
-    // platforms without runtime detection (Linux/macOS today).
-    window.detect_firewall_status();
+#[cfg(target_os = "macos")]
+fn setup_macos(app: &Application, window: &Window) {
+    // Mousehole keeps running behind its menu bar icon when the window is closed.
+    window.connect_close_request(|window| {
+        window.set_visible(false);
+        glib::Propagation::Stop
+    });
+    macos_status_item::setup(app, window);
 
-    #[cfg(not(target_os = "macos"))]
-    window.present();
-
-    // On macOS, default to presenting the main window on every launch
-    // so the user gets a visible confirmation that the app is running
-    // — including the post-grant relaunch and normal Dock/Finder/`open`
-    // launches. Opt out by setting `MOUSEHOLE_HIDDEN=1` in the
-    // environment (useful for a LaunchAgent / login-item configuration
-    // where the user wants the app to come up quietly into the menu
-    // bar only, with no window on boot).
-    #[cfg(target_os = "macos")]
-    if env::var_os("MOUSEHOLE_HIDDEN").is_none() {
-        window.present();
-    }
+    macos_privacy::request_permissions();
+    macos_privacy::watch_accessibility(clone!(
+        #[weak]
+        app,
+        #[weak]
+        window,
+        move |change| match change {
+            macos_privacy::AccessibilityChange::Granted => {
+                window.present();
+                window.update_input_status();
+            }
+            macos_privacy::AccessibilityChange::Revoked => {
+                log::warn!("Accessibility revoked, quitting so that input is not blocked");
+                app.quit();
+            }
+        }
+    ));
 }

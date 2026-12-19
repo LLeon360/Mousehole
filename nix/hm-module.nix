@@ -10,13 +10,13 @@ with lib; let
   tomlFormat = pkgs.formats.toml {};
 in {
   options.programs.mousehole = with types; {
-    enable = mkEnableOption "Whether or not to enable mousehole.";
+    enable = mkEnableOption "Mousehole";
     package = mkOption {
       type = with types; nullOr package;
       default = defaultPackage;
       defaultText = literalExpression "inputs.mousehole.packages.${pkgs.stdenv.hostPlatform.system}.default";
       description = ''
-        The mousehole package to use.
+        The Mousehole package to use.
 
         By default, this option will use the `packages.default` as exposed by this flake.
       '';
@@ -24,12 +24,12 @@ in {
     systemd = mkOption {
       type = types.bool;
       default = pkgs.stdenv.hostPlatform.isLinux;
-      description = "Whether to enable to systemd service for mousehole on linux.";
+      description = "Whether to enable the systemd service for Mousehole on Linux.";
     };
     launchd = mkOption {
       type = types.bool;
       default = pkgs.stdenv.hostPlatform.isDarwin;
-      description = "Whether to enable to launchd service for mousehole on macOS.";
+      description = "Whether to enable the launchd service for Mousehole on macOS.";
     };
     settings = lib.mkOption {
       inherit (tomlFormat) type;
@@ -38,8 +38,8 @@ in {
       description = ''
         Optional configuration written to {file}`$XDG_CONFIG_HOME/mousehole/config.toml`.
 
-        See <https://github.com/LLeon360/Mousehole/> for
-        available options and documentation.
+        See <https://github.com/LLeon360/Mousehole/blob/main/config.toml>
+        for the available options.
       '';
     };
   };

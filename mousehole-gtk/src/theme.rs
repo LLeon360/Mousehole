@@ -1,28 +1,15 @@
-//! Frontend-only theme override.
-//!
-//! libadwaita already follows the system light/dark preference by default;
-//! this lets the user force a scheme from the app menu **and** select one of
-//! the bundled color themes (Neon Tunnel, Duotone Bold, Gradient Luxe).
-//!
-//! The choice is a pure GUI preference (it never reaches the daemon), so it
-//! is persisted in a small `gtk-theme` file next to the daemon config rather
-//! than round-tripped through IPC.
+//! The theme chosen in the main menu: the light or dark style of libadwaita, or one of the
+//! color themes in `resources/themes`. Only the window uses it, so it is kept in a file of
+//! its own (`gtk-theme` in the config directory) instead of the daemon's config.
 
 use std::{cell::RefCell, fs, path::PathBuf};
 
 use adw::{ColorScheme, StyleManager};
 use gtk::{CssProvider, gdk::Display};
 
-/// User-selectable theme preference. Serialized as its [`as_str`] token.
-///
-/// The first three variants control the system light/dark mode. The color
-/// theme variants force dark mode and additionally load a bundled CSS
-/// stylesheet that redefines libadwaita's named colors.
-///
-/// [`as_str`]: ThemePref::as_str
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ThemePref {
-    /// Follow the system light/dark setting (libadwaita default).
+    /// Light or dark, as the desktop is set.
     #[default]
     System,
     Light,
@@ -33,16 +20,13 @@ pub(crate) enum ThemePref {
 }
 
 thread_local! {
-    /// Lazily-initialised CSS provider for color themes. Registered once with
-    /// the default display at `PRIORITY_USER` (above `PRIORITY_APPLICATION`
-    /// where `style.css` lives) and then reloaded in-place when the theme
-    /// changes. When no color theme is active, it holds empty CSS.
+    /// Holds the CSS of the color theme, or nothing. Its priority is above that of
+    /// `style.css`.
     static COLOR_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
 }
 
 impl ThemePref {
-    /// Stable token used both for persistence and for the menu action's
-    /// string state.
+    /// The name used in the file and in the menu in `window.ui`.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             ThemePref::System => "system",
@@ -71,14 +55,12 @@ impl ThemePref {
             ThemePref::System => ColorScheme::Default,
             ThemePref::Light => ColorScheme::ForceLight,
             ThemePref::Dark => ColorScheme::ForceDark,
-            // All bundled color themes are dark.
             ThemePref::NeonTunnel | ThemePref::DuotoneBold | ThemePref::GradientLuxe => {
                 ColorScheme::ForceDark
             }
         }
     }
 
-    /// Gresource path for the bundled color theme CSS, if any.
     fn css_resource(self) -> Option<&'static str> {
         match self {
             ThemePref::NeonTunnel => Some("dev/leonliu/Mousehole/themes/neon-tunnel.css"),
@@ -88,8 +70,6 @@ impl ThemePref {
         }
     }
 
-    /// Apply this preference to the running application's libadwaita
-    /// [`StyleManager`] and load/clear the color theme CSS.
     pub(crate) fn apply(self) {
         StyleManager::default().set_color_scheme(self.color_scheme());
 
@@ -119,8 +99,6 @@ fn theme_file() -> Option<PathBuf> {
         .map(|dir| dir.join("gtk-theme"))
 }
 
-/// Load the persisted preference, defaulting to [`ThemePref::System`] when no
-/// (valid) file exists.
 pub(crate) fn load() -> ThemePref {
     theme_file()
         .and_then(|path| fs::read_to_string(path).ok())
@@ -128,9 +106,7 @@ pub(crate) fn load() -> ThemePref {
         .unwrap_or_default()
 }
 
-/// Apply and persist the preference named by `token`, returning it on
-/// success. Unknown tokens are rejected (returning `None`) so a bad menu
-/// target or stale file can't leave the UI in an undefined state.
+/// Apply and save the theme with this name. Returns `None` if there is none.
 pub(crate) fn select(token: &str) -> Option<ThemePref> {
     let pref = ThemePref::from_token(token)?;
     pref.apply();
@@ -138,9 +114,7 @@ pub(crate) fn select(token: &str) -> Option<ThemePref> {
     Some(pref)
 }
 
-/// Persist the preference. Best-effort: a write failure is logged but not
-/// fatal — the override still applies for the current session.
-pub(crate) fn save(pref: ThemePref) {
+fn save(pref: ThemePref) {
     let Some(path) = theme_file() else {
         return;
     };
@@ -181,8 +155,7 @@ mod tests {
 
     #[test]
     fn whitespace_is_tolerated() {
-        // `save` writes the bare token, but a hand-edited file may have a
-        // trailing newline.
+        // Editors add a newline at the end of the file.
         assert_eq!(ThemePref::from_token("dark\n"), Some(ThemePref::Dark));
         assert_eq!(
             ThemePref::from_token("neon-tunnel\n"),

@@ -3,7 +3,7 @@
 <!-- configure manually: /etc/firewalld/services/mousehole.xml -->
 <service>
   <short>Mousehole</short>
-  <description>mouse and keyboard sharing via LAN</description>
+  <description>Keyboard, mouse (UDP), clipboard and file (TCP) sharing on the local network</description>
   <port port="4242" protocol="udp"/>
   <port port="4242" protocol="tcp"/>
 </service>

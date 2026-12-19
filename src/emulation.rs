@@ -1,3 +1,5 @@
+//! Replays the input that other computers send to this one.
+
 use crate::config::local_commit;
 use crate::listen::{ListenEvent, ListenerCreationError, PeerListener};
 use futures::StreamExt;
@@ -53,13 +55,8 @@ pub(crate) enum EmulationEvent {
     EmulationEnabled,
     /// capture should be released
     ReleaseNotify,
-    /// peer sent us a Hello with its build commit hash. Used to
-    /// populate `client_manager.peer_commit` from the listen side
-    /// too — without this, peer-version visibility silently fails
-    /// whenever the outgoing connection in the *other* direction is
-    /// broken (one-way setups, asymmetric NAT, peer's DTLS listener
-    /// down). The connect-side path stays as the primary source;
-    /// this is the defensive fallback.
+    /// A peer told us which build it runs. [`crate::connect`] learns the same from the
+    /// connection in the other direction, which does not always exist.
     PeerHello {
         addr: SocketAddr,
         commit: [u8; 8],
@@ -159,17 +156,6 @@ impl ListenTask {
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.can_emulate())).await,
-                            // Peer's version handshake. Echo our own
-                            // commit back so the peer's connect-side
-                            // receive_loop populates its `peer_commit`,
-                            // AND publish a PeerHello upward so our
-                            // service can populate ours from the listen
-                            // side too — the connect side is the primary
-                            // path, but if the outbound direction is
-                            // broken (one-way setup, NAT, peer's DTLS
-                            // listener down) the version display would
-                            // otherwise silently say "unknown" while
-                            // the peer is in fact happily talking to us.
                             ProtoEvent::Hello { commit } => {
                                 self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
@@ -266,18 +252,10 @@ impl EmulationProxy {
         }
     }
 
-    /// "can we emulate right now?" used to answer Ping with a truthful
-    /// Pong. `emulation_active` is latched when the backend is constructed and
-    /// only flips on enable/disable; that is not enough on macOS, where the
-    /// process can still silently fail to post events if TCC permission is
-    /// missing or revoked at runtime (e.g. granted to a stale bundle id after
-    /// a rebrand). We AND the latched flag with a live OS capability probe so a
-    /// peer asking "are you alive?" is told the truth and releases capture
-    /// instead of trapping the remote pointer streaming input into a void.
+    /// Whether input from a peer would have an effect, which is what it asks with a ping.
     ///
-    /// Cheap: two non-blocking syscalls on macOS, a constant `true` elsewhere,
-    /// evaluated only when replying to a Ping (~2 Hz) and off the input hot
-    /// path. Logs only on change to avoid heartbeat-rate spam.
+    /// An enabled backend is not enough: macOS discards all input without an error if the
+    /// permission is missing. The peer would keep its pointer here with nothing happening.
     fn can_emulate(&self) -> bool {
         let active = self.emulation_active.get();
         let os_available = input_emulation::emulation_available();
@@ -285,16 +263,11 @@ impl EmulationProxy {
         if self.last_capability.replace(Some(capable)) != Some(capable) {
             if active && !os_available {
                 log::warn!(
-                    "emulation is enabled but the OS reports input injection is \
-                     unavailable (likely missing Accessibility / Input Monitoring \
-                     permission) — replying Pong(false) so peers release capture \
-                     instead of trapping input"
+                    "the operating system does not allow input to be emulated (on macOS, \
+                     check the Accessibility permission); telling peers not to send any"
                 );
             } else {
-                log::debug!(
-                    "pong capability changed: emulation_active={active} \
-                     os_available={os_available} -> reporting {capable}"
-                );
+                log::debug!("able to emulate input: {capable}");
             }
         }
         capable

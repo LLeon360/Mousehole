@@ -116,13 +116,20 @@ impl InputCaptureState {
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
         let active_ids =
             CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
+        // Start from zero so that the area shrinks when a display is removed.
+        let mut total = Bounds::default();
         active_ids.iter().for_each(|d| {
             let bounds = CGDisplay::new(*d).bounds();
-            self.bounds.xmin = self.bounds.xmin.min(bounds.origin.x);
-            self.bounds.xmax = self.bounds.xmax.max(bounds.origin.x + bounds.size.width);
-            self.bounds.ymin = self.bounds.ymin.min(bounds.origin.y);
-            self.bounds.ymax = self.bounds.ymax.max(bounds.origin.y + bounds.size.height);
+            total.xmin = total.xmin.min(bounds.origin.x);
+            total.xmax = total.xmax.max(bounds.origin.x + bounds.size.width);
+            total.ymin = total.ymin.min(bounds.origin.y);
+            total.ymax = total.ymax.max(bounds.origin.y + bounds.size.height);
         });
+        // With no usable display (all asleep), an empty area would put every
+        // position past a barrier, so keep the last one.
+        if total.xmin < total.xmax && total.ymin < total.ymax {
+            self.bounds = total;
+        }
 
         log::debug!("Updated displays bounds: {0:?}", self.bounds);
         Ok(())

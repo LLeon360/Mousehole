@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 
+use adw::prelude::*;
 use adw::subclass::prelude::*;
-use adw::{ActionRow, prelude::*};
-use glib::{Binding, subclass::InitializingObject};
+use glib::subclass::InitializingObject;
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
-use gtk::{Button, CompositeTemplate, DropTarget, Entry, Switch, gdk, glib};
+use gtk::{Button, CompositeTemplate, DropTarget, Entry, gdk, glib};
 use mousehole_ipc::Position;
 use std::sync::OnceLock;
 
@@ -23,20 +23,10 @@ pub struct ClientRow {
     #[template_child]
     pub port: TemplateChild<gtk::Entry>,
     #[template_child]
-    pub delete_row: TemplateChild<ActionRow>,
-    #[template_child]
-    pub delete_button: TemplateChild<gtk::Button>,
-    #[template_child]
-    pub send_files_row: TemplateChild<ActionRow>,
-    #[template_child]
-    pub send_files_button: TemplateChild<gtk::Button>,
-    #[template_child]
-    pub send_clipboard_files_button: TemplateChild<gtk::Button>,
-    #[template_child]
     pub dns_loading_indicator: TemplateChild<gtk::Spinner>,
     #[template_child]
     pub controllable_indicator: TemplateChild<gtk::Image>,
-    pub bindings: RefCell<Vec<Binding>>,
+    // Blocked while the row shows a value from the daemon, so that it is not sent back.
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,
     set_state_handler: RefCell<Option<SignalHandlerId>>,
@@ -65,13 +55,6 @@ impl ObjectSubclass for ClientRow {
 impl ObjectImpl for ClientRow {
     fn constructed(&self) {
         self.parent_constructed();
-        self.delete_button.connect_clicked(clone!(
-            #[weak(rename_to = row)]
-            self,
-            move |button| {
-                row.handle_client_delete(button);
-            }
-        ));
         let handler = self.hostname.connect_changed(clone!(
             #[weak(rename_to = row)]
             self,
@@ -93,16 +76,14 @@ impl ObjectImpl for ClientRow {
             self,
             #[upgrade_or]
             glib::Propagation::Proceed,
-            move |switch, state| {
-                row.handle_activate_switch(state, switch);
+            move |_, state| {
+                row.obj().emit_by_name::<()>("request-activate", &[&state]);
                 glib::Propagation::Proceed
             }
         ));
         self.set_state_handler.replace(Some(handler));
 
-        // Drop files anywhere on the row to send them to this client. The
-        // window resolves the row -> client handle and issues a directed
-        // `SendFilesTo`, so a drop targets only this peer.
+        // Files dropped anywhere on the row are sent to this computer.
         let drop_target = DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         drop_target.connect_drop(clone!(
             #[weak(rename_to = row)]
@@ -158,12 +139,6 @@ impl ObjectImpl for ClientRow {
 #[gtk::template_callbacks]
 impl ClientRow {
     #[template_callback]
-    fn handle_activate_switch(&self, state: bool, _switch: &Switch) -> bool {
-        self.obj().emit_by_name::<()>("request-activate", &[&state]);
-        true // dont run default handler
-    }
-
-    #[template_callback]
     fn handle_request_dns(&self, _: &Button) {
         self.obj().emit_by_name::<()>("request-dns", &[]);
     }
@@ -196,16 +171,16 @@ impl ClientRow {
             .emit_by_name::<()>("request-hostname-change", &[&hostname_entry.text()]);
     }
 
+    pub(super) fn client(&self) -> ClientObject {
+        self.client_object.borrow().clone().expect("client object")
+    }
+
     pub(super) fn set_hostname(&self, hostname: Option<String>) {
         let position = self.hostname.position();
         let handler = self.hostname_change_handler.borrow();
         let handler = handler.as_ref().expect("signal handler");
         self.hostname.block_signal(handler);
-        self.client_object
-            .borrow_mut()
-            .as_mut()
-            .expect("client object")
-            .set_property("hostname", hostname);
+        self.client().set_property("hostname", hostname);
         self.hostname.unblock_signal(handler);
         self.hostname.set_position(position);
     }
@@ -215,73 +190,48 @@ impl ClientRow {
         let handler = self.port_change_handler.borrow();
         let handler = handler.as_ref().expect("signal handler");
         self.port.block_signal(handler);
-        self.client_object
-            .borrow_mut()
-            .as_mut()
-            .expect("client object")
-            .set_port(port as u32);
+        self.client().set_port(port as u32);
         self.port.unblock_signal(handler);
         self.port.set_position(position);
     }
 
-    /// Mirror the authoritative position into the backing [`ClientObject`] so
-    /// the arrangement grid and `control_target_name` fallback stay in
-    /// sync. The row no longer shows an editable position control — placement
-    /// now lives entirely in the visual layout grid.
-    pub(super) fn set_pos(&self, pos: Position) {
-        self.client_object
-            .borrow_mut()
-            .as_mut()
-            .expect("client object")
-            .set_position(pos.to_string());
+    pub(super) fn set_position(&self, pos: Position) {
+        self.client().set_position(pos.to_string());
     }
 
     pub(super) fn set_active(&self, active: bool) {
         let handler = self.set_state_handler.borrow();
         let handler = handler.as_ref().expect("signal handler");
         self.enable_switch.block_signal(handler);
-        self.client_object
-            .borrow_mut()
-            .as_mut()
-            .expect("client object")
-            .set_active(active);
+        self.client().set_active(active);
         self.enable_switch.unblock_signal(handler);
     }
 
     pub(super) fn set_connection_state(&self, connected: bool) {
-        if connected {
-            self.dns_button.set_css_classes(&["success"])
-        } else {
-            self.dns_button.set_css_classes(&["warning"])
-        }
+        let class = if connected { "success" } else { "warning" };
+        self.dns_button.set_css_classes(&[class]);
     }
 
-    /// The "controllable" indicator, distinct from the "connected" dot
-    /// above: it reflects the pong `alive` flag — whether the peer can
-    /// actually accept input right now (Accessibility granted, not asleep,
-    /// backend not `dummy`). Green when controllable; dimmed otherwise, with a
-    /// tooltip that explains the "connected but not pilotable" case so the user
-    /// isn't surprised by a refused cross.
     pub(super) fn set_controllable_state(&self, controllable: bool) {
+        let (class, tooltip) = if controllable {
+            ("success", "This computer accepts keyboard and mouse input")
+        } else {
+            (
+                "dim-label",
+                "Not ready to be controlled. If it is not connected yet, moving the mouse to \
+                 it connects. If it is connected, it can't accept input right now: it may be \
+                 asleep, or Mousehole may lack the permission to control it.",
+            )
+        };
         let indicator = &self.controllable_indicator;
         indicator.remove_css_class("success");
         indicator.remove_css_class("dim-label");
-        if controllable {
-            indicator.add_css_class("success");
-            indicator.set_tooltip_text(Some("Controllable — this machine can accept input"));
-        } else {
-            indicator.add_css_class("dim-label");
-            indicator.set_tooltip_text(Some(
-                "Not controllable — reachable for clipboard/files, but can't be piloted right \
-                 now (asleep, input permission revoked, or no emulation backend). Crossing to it \
-                 is blocked until it can accept input.",
-            ));
-        }
+        indicator.add_css_class(class);
+        indicator.set_tooltip_text(Some(tooltip));
     }
 }
 
 impl WidgetImpl for ClientRow {}
-impl BoxImpl for ClientRow {}
 impl ListBoxRowImpl for ClientRow {}
 impl PreferencesRowImpl for ClientRow {}
 impl ExpanderRowImpl for ClientRow {}

@@ -1,3 +1,5 @@
+//! Outgoing connections: from this computer to the clients it controls.
+
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto;
@@ -10,7 +12,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     sync::{Arc, OnceLock, RwLock},
     time::Duration,
@@ -28,6 +30,10 @@ use webrtc_dtls::{
 };
 use webrtc_util::Conn;
 
+type ArcConn = Arc<dyn Conn + Send + Sync>;
+/// descriptions of the authorized certificates, by fingerprint
+pub(crate) type AuthorizedKeys = Arc<RwLock<HashMap<String, String>>>;
+
 #[derive(Debug, Error)]
 pub(crate) enum ConnectionError {
     #[error(transparent)]
@@ -36,17 +42,31 @@ pub(crate) enum ConnectionError {
     Dtls(#[from] webrtc_dtls::Error),
     #[error(transparent)]
     Webrtc(#[from] webrtc_util::Error),
-    #[error("not connected")]
-    NotConnected,
+    #[error("not connected yet")]
+    Connecting,
+    #[error("connection lost")]
+    Lost,
+    #[error("no address answered")]
+    Unreachable,
     #[error("emulation is disabled on the target device")]
     TargetEmulationDisabled,
-    #[error("Connection timed out")]
+    #[error("connection timed out")]
     Timeout,
-    #[error("peer certificate `{0}` is not authorized")]
-    Unauthorized(String),
+    #[error("the certificate `{fingerprint}` of {addr} is not authorized")]
+    Unauthorized {
+        addr: SocketAddr,
+        fingerprint: String,
+    },
 }
 
-const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Why a connection to a client could not be established.
+#[derive(Debug)]
+pub(crate) struct ConnectFailure {
+    pub(crate) handle: ClientHandle,
+    pub(crate) error: ConnectionError,
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Accept the peer only if its certificate fingerprint has been authorized,
 /// recording the fingerprint of a rejected certificate in `rejected`.
@@ -74,15 +94,11 @@ fn verify_peer(
 async fn connect(
     addr: SocketAddr,
     cert: Certificate,
-    authorized_keys: Option<Arc<RwLock<HashMap<String, String>>>>,
-) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, ConnectionError)> {
+    authorized_keys: Option<AuthorizedKeys>,
+) -> Result<ArcConn, ConnectionError> {
     log::info!("connecting to {addr} ...");
-    let conn = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| (addr, e.into()))?,
-    );
-    conn.connect(addr).await.map_err(|e| (addr, e.into()))?;
+    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    socket.connect(addr).await?;
     // certificates are self-signed, so instead of verifying a chain we only
     // talk to peers whose fingerprint the user has authorized
     let rejected = Arc::new(OnceLock::new());
@@ -100,27 +116,23 @@ async fn connect(
         extended_master_secret: ExtendedMasterSecretType::Require,
         ..Default::default()
     };
-    let timeout = tokio::time::sleep(DEFAULT_CONNECTION_TIMEOUT);
-    tokio::select! {
-        _ = timeout => Err((addr, ConnectionError::Timeout)),
-        result = DTLSConn::new(conn, config, true, None) => match result {
-            Ok(dtls_conn) => Ok((Arc::new(dtls_conn), addr)),
-            Err(e) => match rejected.get() {
-                Some(fp) => Err((addr, ConnectionError::Unauthorized(fp.clone()))),
-                None => Err((addr, e.into())),
-            },
-        }
+    match tokio::time::timeout(CONNECT_TIMEOUT, DTLSConn::new(socket, config, true, None)).await {
+        Ok(Ok(conn)) => Ok(Arc::new(conn)),
+        Ok(Err(e)) => match rejected.get() {
+            Some(fingerprint) => Err(ConnectionError::Unauthorized {
+                addr,
+                fingerprint: fingerprint.clone(),
+            }),
+            None => Err(e.into()),
+        },
+        Err(_) => Err(ConnectionError::Timeout),
     }
 }
 
-/// Fire a one-shot input-plane dial at each of `addrs:port` to trigger the
-/// remote listener's `ConnectionAttempt`, surfacing *our* certificate
-/// fingerprint to the peer during SAS pairing. We are not yet authorized
-/// on the peer, so each dial is expected to fail at the peer's certificate
-/// check — that is fine: the peer captured our fingerprint from the handshake
-/// and can now display the matching pairing code. Runs detached; results are
-/// logged and discarded, and nothing is authorized as a side effect.
-pub(crate) fn spawn_pairing_probe(cert: Certificate, addrs: Vec<std::net::IpAddr>, port: u16) {
+/// Dial a computer we want to pair with, so that it sees our certificate and can
+/// show its side of the pairing code. Nothing is authorized, and the connection
+/// is expected to be refused by the other side.
+pub(crate) fn spawn_pairing_probe(cert: Certificate, addrs: Vec<IpAddr>, port: u16) {
     for ip in addrs {
         let addr = SocketAddr::new(ip, port);
         let cert = cert.clone();
@@ -129,52 +141,61 @@ pub(crate) fn spawn_pairing_probe(cert: Certificate, addrs: Vec<std::net::IpAddr
             // the handshake before it has seen ours, which is the point of the
             // probe. No input is sent and the connection is dropped right away.
             match connect(addr, cert, None).await {
-                Ok(_) => log::info!("pairing probe to {addr} connected (peer already trusts us)"),
-                Err((a, e)) => log::debug!("pairing probe to {a} finished ({e})"),
+                Ok(_) => log::info!("pairing probe: {addr} has already authorized us"),
+                Err(e) => log::debug!("pairing probe: {addr}: {e}"),
             }
         });
     }
 }
 
+/// Connect to whichever address answers first with an authorized certificate.
 async fn connect_any(
     addrs: &[SocketAddr],
     cert: Certificate,
-    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-    rejected_tx: Sender<String>,
-) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), ConnectionError> {
-    let mut joinset = JoinSet::new();
+    authorized_keys: AuthorizedKeys,
+) -> Result<(ArcConn, SocketAddr), ConnectionError> {
+    let mut attempts = JoinSet::new();
     for &addr in addrs {
-        joinset.spawn_local(connect(addr, cert.clone(), Some(authorized_keys.clone())));
+        let (cert, authorized_keys) = (cert.clone(), authorized_keys.clone());
+        attempts
+            .spawn_local(async move { (addr, connect(addr, cert, Some(authorized_keys)).await) });
     }
-    loop {
-        match joinset.join_next().await {
-            None => return Err(ConnectionError::NotConnected),
-            Some(r) => match r.expect("join error") {
-                Ok(conn) => return Ok(conn),
-                Err((a, e)) => {
-                    log::warn!("failed to connect to {a}: `{e}`");
-                    if let ConnectionError::Unauthorized(fingerprint) = e {
-                        rejected_tx.send(fingerprint).expect("channel closed");
-                    }
+    let mut failure = ConnectionError::Unreachable;
+    while let Some(attempt) = attempts.join_next().await {
+        match attempt.expect("join error") {
+            (addr, Ok(conn)) => return Ok((conn, addr)),
+            (addr, Err(e)) => {
+                log::warn!("failed to connect to {addr}: {e}");
+                // tells the user more than that the other addresses did not answer
+                if matches!(e, ConnectionError::Unauthorized { .. }) {
+                    failure = e;
                 }
-            },
-        };
+            }
+        }
     }
+    Err(failure)
 }
 
+/// The connections to all clients. A client is connected to when the first event
+/// is sent to it.
 pub(crate) struct ClientConnections {
+    shared: Shared,
+    event_rx: Receiver<(ClientHandle, ProtoEvent)>,
+}
+
+/// State shared with the tasks that establish and serve the connections.
+#[derive(Clone)]
+struct Shared {
     cert: Certificate,
     client_manager: ClientManager,
-    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
-    connecting: Rc<Mutex<HashSet<ClientHandle>>>,
-    recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
-    recv_tx: Sender<(ClientHandle, ProtoEvent)>,
-    rejected_tx: Sender<String>,
+    authorized_keys: AuthorizedKeys,
+    conns: Rc<Mutex<HashMap<SocketAddr, ArcConn>>>,
+    connecting: Rc<RefCell<HashSet<ClientHandle>>>,
+    /// addresses that answered since the last round of pings
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-    /// Notifies the service loop that a client's pong `alive`
-    /// (emulation availability) flipped, so it can broadcast the new
-    /// "controllable" state to the frontend.
+    event_tx: Sender<(ClientHandle, ProtoEvent)>,
+    failure_tx: Sender<ConnectFailure>,
+    /// receives a client whenever its `alive` flag changes
     alive_tx: Sender<ClientHandle>,
 }
 
@@ -182,185 +203,184 @@ impl ClientConnections {
     pub(crate) fn new(
         cert: Certificate,
         client_manager: ClientManager,
-        authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-        rejected_tx: Sender<String>,
+        authorized_keys: AuthorizedKeys,
+        failure_tx: Sender<ConnectFailure>,
         alive_tx: Sender<ClientHandle>,
     ) -> Self {
-        let (recv_tx, recv_rx) = channel();
-        Self {
+        let (event_tx, event_rx) = channel();
+        let shared = Shared {
             cert,
             client_manager,
             authorized_keys,
-            rejected_tx,
             conns: Default::default(),
             connecting: Default::default(),
-            recv_rx,
-            recv_tx,
             ping_response: Default::default(),
+            event_tx,
+            failure_tx,
             alive_tx,
-        }
+        };
+        Self { shared, event_rx }
     }
 
     pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
-        self.recv_rx.recv().await.expect("channel closed")
+        self.event_rx.recv().await.expect("channel closed")
     }
 
-    /// True when we have received at least one `Pong` from `handle` and its
-    /// most recent one reported that input emulation is **unavailable**
-    /// (`Pong(false)` — see the pong liveness). Used to refuse
-    /// crossing onto a client we already know can't be controlled,
-    /// rather than grabbing the pointer for one event before the first `send`
-    /// bounces via `TargetEmulationDisabled`.
-    ///
-    /// A client that has never answered a `Pong` (no `active_addr` yet) is
-    /// **not** considered unusable here: the input-plane connection is
-    /// established lazily on the first cross, so that first cross must be
-    /// allowed through to trigger the connect and learn liveness.
-    ///
-    /// Note the narrow window right after `connect_to_handle` sets
-    /// `active_addr` but before the first `Pong` arrives: `alive` is still its
-    /// default `false`, so this returns `true` for up to ~one ping cycle.
-    /// That's harmless — `send()` gates on `alive` too and would bounce the
-    /// event anyway; going through this path is in fact cleaner (it releases
-    /// via `release_capture`). It only affects a *reconnect*, since the very
-    /// first cross has no `active_addr` yet.
+    /// Whether the client is connected and has told us that it cannot emulate
+    /// input. False for a client we are not connected to: crossing to it is what
+    /// establishes the connection, so it must not be refused.
     pub(crate) fn known_unusable(&self, handle: ClientHandle) -> bool {
-        self.client_manager.active_addr(handle).is_some() && !self.client_manager.alive(handle)
+        let clients = &self.shared.client_manager;
+        clients.active_addr(handle).is_some() && !clients.alive(handle)
     }
 
+    /// Send an event to a client. If there is no connection yet, the event is
+    /// dropped, connecting starts in the background and [`ConnectionError::Connecting`]
+    /// is returned.
     pub(crate) async fn send(
         &self,
         event: ProtoEvent,
         handle: ClientHandle,
     ) -> Result<(), ConnectionError> {
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        let buf = &buf[..len];
-        if let Some(addr) = self.client_manager.active_addr(handle) {
-            let conn = {
-                let conns = self.conns.lock().await;
-                conns.get(&addr).cloned()
-            };
+        let shared = &self.shared;
+        if let Some(addr) = shared.client_manager.active_addr(handle) {
+            let conn = shared.conns.lock().await.get(&addr).cloned();
             if let Some(conn) = conn {
-                if !self.client_manager.alive(handle) {
+                if !shared.client_manager.alive(handle) {
                     return Err(ConnectionError::TargetEmulationDisabled);
                 }
-                match conn.send(buf).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("client {handle} failed to send: {e}");
-                        disconnect(
-                            &self.client_manager,
-                            handle,
-                            addr,
-                            &self.conns,
-                            &self.alive_tx,
-                        )
-                        .await;
-                        // The write failed and the connection was just torn
-                        // down; report it so the caller can release the grab
-                        // on this frame instead of falsely treating the event
-                        // as delivered.
-                        return Err(ConnectionError::NotConnected);
-                    }
+                let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+                if let Err(e) = conn.send(&buf[..len]).await {
+                    log::warn!("client {handle} failed to send: {e}");
+                    shared.disconnect(handle, addr, &conn).await;
+                    return Err(ConnectionError::Lost);
                 }
                 log::trace!("{event} >->->->->- {addr}");
                 return Ok(());
             }
         }
 
-        // check if we are already trying to connect
-        let mut connecting = self.connecting.lock().await;
-        if !connecting.contains(&handle) {
-            connecting.insert(handle);
-            // connect in the background
-            spawn_local(connect_to_handle(
-                self.client_manager.clone(),
-                self.cert.clone(),
-                self.authorized_keys.clone(),
-                handle,
-                self.conns.clone(),
-                self.connecting.clone(),
-                self.recv_tx.clone(),
-                self.rejected_tx.clone(),
-                self.ping_response.clone(),
-                self.alive_tx.clone(),
-            ));
+        if shared.connecting.borrow_mut().insert(handle) {
+            let shared = shared.clone();
+            spawn_local(async move {
+                let result = shared.connect_to_client(handle).await;
+                shared.connecting.borrow_mut().remove(&handle);
+                if let Err(error) = result {
+                    log::warn!("client {handle}: {error}");
+                    let _ = shared.failure_tx.send(ConnectFailure { handle, error });
+                }
+            });
         }
-        Err(ConnectionError::NotConnected)
+        Err(ConnectionError::Connecting)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn connect_to_handle(
-    client_manager: ClientManager,
-    cert: Certificate,
-    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
-    handle: ClientHandle,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
-    connecting: Rc<Mutex<HashSet<ClientHandle>>>,
-    tx: Sender<(ClientHandle, ProtoEvent)>,
-    rejected_tx: Sender<String>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-    alive_tx: Sender<ClientHandle>,
-) -> Result<(), ConnectionError> {
-    log::info!("client {handle} connecting ...");
-    // sending did not work, figure out active conn.
-    if let Some(addrs) = client_manager.get_ips(handle) {
-        let port = client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
-        let addrs = addrs
-            .into_iter()
-            .map(|a| SocketAddr::new(a, port))
-            .collect::<Vec<_>>();
-        log::info!("client ({handle}) connecting ... (ips: {addrs:?})");
-        let res = connect_any(&addrs, cert, authorized_keys, rejected_tx).await;
-        let (conn, addr) = match res {
-            Ok(c) => c,
-            Err(e) => {
-                connecting.lock().await.remove(&handle);
-                return Err(e);
-            }
-        };
-        log::info!("client ({handle}) connected @ {addr}");
-        client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert(addr, conn.clone());
-        connecting.lock().await.remove(&handle);
-
-        // Best-effort version handshake. Send our commit hash once
-        // immediately after the DTLS handshake; the listen side
-        // mirrors a Hello back so the receive loop can populate
-        // `peer_commit`. Old peers will silently skip this event
-        // per the forward-compat handler in [`receive_loop`].
-        let (buf, len) = ProtoEvent::Hello {
-            commit: local_commit(),
+impl Shared {
+    async fn connect_to_client(&self, handle: ClientHandle) -> Result<(), ConnectionError> {
+        let ips = self.client_manager.get_ips(handle).unwrap_or_default();
+        let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
+        let addrs: Vec<_> = ips.into_iter().map(|ip| (ip, port).into()).collect();
+        log::info!("client {handle} connecting ... (addresses: {addrs:?})");
+        let (conn, addr) =
+            connect_any(&addrs, self.cert.clone(), self.authorized_keys.clone()).await?;
+        if !self.client_manager.has_addr(handle, addr) {
+            log::info!("{addr} no longer belongs to client {handle}");
+            let _ = conn.close().await;
+            return Ok(());
         }
-        .into();
+        log::info!("client {handle} connected @ {addr}");
+        self.client_manager.set_active_addr(handle, Some(addr));
+        self.conns.lock().await.insert(addr, conn.clone());
+
+        // tell the peer which build we run; peers that do not know this event skip it
+        let hello = ProtoEvent::Hello {
+            commit: local_commit(),
+        };
+        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = hello.into();
         if let Err(e) = conn.send(&buf[..len]).await {
             log::debug!("hello send to {addr} failed: {e}");
         }
 
-        // poll connection for active
-        spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
-
-        // receiver
-        spawn_local(receive_loop(
-            client_manager,
-            handle,
-            addr,
-            conn,
-            conns,
-            tx,
-            ping_response.clone(),
-            alive_tx,
-        ));
-        return Ok(());
+        spawn_local(ping_pong(addr, conn.clone(), self.ping_response.clone()));
+        spawn_local(self.clone().receive_loop(handle, addr, conn));
+        Ok(())
     }
-    connecting.lock().await.remove(&handle);
-    Err(ConnectionError::NotConnected)
+
+    async fn receive_loop(self, handle: ClientHandle, addr: SocketAddr, conn: ArcConn) {
+        let fingerprint = crypto::peer_fingerprint(&conn).await.unwrap_or_default();
+        let mut buf = [0u8; MAX_EVENT_SIZE];
+        while conn.recv(&mut buf).await.is_ok() {
+            match buf.try_into() {
+                Ok(event) => {
+                    log::trace!("{addr} <==<==<== {event}");
+                    match event {
+                        ProtoEvent::Pong(_) if !self.client_manager.has_addr(handle, addr) => {
+                            log::info!("{addr} no longer belongs to client {handle}");
+                            break;
+                        }
+                        ProtoEvent::Pong(_) if !self.is_authorized(&fingerprint) => {
+                            log::info!("{addr} is no longer authorized");
+                            break;
+                        }
+                        ProtoEvent::Pong(alive) => {
+                            self.client_manager.set_active_addr(handle, Some(addr));
+                            self.set_alive(handle, alive);
+                            self.ping_response.borrow_mut().insert(addr);
+                        }
+                        ProtoEvent::Hello { commit } => {
+                            self.client_manager.set_peer_commit(handle, Some(commit));
+                        }
+                        event => {
+                            if self.event_tx.send((handle, event)).is_err() {
+                                break; // the daemon is shutting down
+                            }
+                        }
+                    }
+                }
+                // an event type added in a newer version; every datagram holds one
+                // whole event, so the next one can be read as usual
+                Err(e) => log::debug!("ignoring undecodable event from {addr}: {e}"),
+            }
+        }
+        self.disconnect(handle, addr, &conn).await;
+    }
+
+    /// Close a connection and forget it. If it stayed open, its pings would keep the peer from
+    /// releasing keys that were held down when sending failed.
+    async fn disconnect(&self, handle: ClientHandle, addr: SocketAddr, conn: &ArcConn) {
+        let _ = conn.close().await;
+        log::warn!("client {handle} @ {addr} connection closed");
+        let mut conns = self.conns.lock().await;
+        if conns.get(&addr).is_some_and(|c| !Arc::ptr_eq(c, conn)) {
+            return; // there is a newer connection to the same address
+        }
+        conns.remove(&addr);
+        log::info!("active connections: {:?}", conns.keys());
+        if self.client_manager.active_addr(handle) != Some(addr) {
+            return; // the client uses another connection by now
+        }
+        self.client_manager.set_active_addr(handle, None);
+        self.client_manager.set_peer_commit(handle, None);
+        self.set_alive(handle, false);
+    }
+
+    fn is_authorized(&self, fingerprint: &str) -> bool {
+        self.authorized_keys
+            .read()
+            .expect("lock")
+            .contains_key(fingerprint)
+    }
+
+    fn set_alive(&self, handle: ClientHandle, alive: bool) {
+        if self.client_manager.set_alive(handle, alive) {
+            let _ = self.alive_tx.send(handle);
+        }
+    }
 }
 
 async fn ping_pong(
     addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
+    conn: ArcConn,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
     loop {
@@ -386,80 +406,15 @@ async fn ping_pong(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn receive_loop(
-    client_manager: ClientManager,
-    handle: ClientHandle,
-    addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
-    conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
-    tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-    alive_tx: Sender<ClientHandle>,
-) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        match buf.try_into() {
-            Ok(event) => {
-                log::trace!("{addr} <==<==<== {event}");
-                match event {
-                    ProtoEvent::Pong(b) => {
-                        client_manager.set_active_addr(handle, Some(addr));
-                        // broadcast the "controllable" state to the frontend
-                        // only when the pong flag actually flips.
-                        if client_manager.set_alive(handle, b) {
-                            let _ = alive_tx.send(handle);
-                        }
-                        ping_response.borrow_mut().insert(addr);
-                    }
-                    ProtoEvent::Hello { commit } => {
-                        client_manager.set_peer_commit(handle, Some(commit));
-                    }
-                    event => tx.send((handle, event)).expect("channel closed"),
-                }
-            }
-            // Skip undecodable datagrams without dropping the
-            // connection. Each DTLS recv is one framed message, so
-            // skipping is safe and keeps us forward-compatible with
-            // peers that send event types we don't yet know about.
-            Err(e) => log::debug!("ignoring undecodable event from {addr}: {e}"),
-        }
-    }
-    log::warn!("recv error");
-    disconnect(&client_manager, handle, addr, &conns, &alive_tx).await;
-}
-
-async fn disconnect(
-    client_manager: &ClientManager,
-    handle: ClientHandle,
-    addr: SocketAddr,
-    conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
-    alive_tx: &Sender<ClientHandle>,
-) {
-    log::warn!("client ({handle}) @ {addr} connection closed");
-    conns.lock().await.remove(&addr);
-    client_manager.set_active_addr(handle, None);
-    client_manager.set_peer_commit(handle, None);
-    // the input plane is down, so the pong `alive` flag is stale:
-    // clear it and broadcast so the "controllable" indicator turns off
-    // together with the connection.
-    if client_manager.set_alive(handle, false) {
-        let _ = alive_tx.send(handle);
-    }
-    let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
-    log::info!("active connections: {active:?}");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listen::{ListenEvent, PeerListener};
+    use crate::{
+        listen::ListenEvent,
+        testing::{Pair, listener},
+    };
     use futures::StreamExt;
 
-    /// The edge-cross gate must refuse only clients we have *confirmed*
-    /// cannot emulate (a `Pong(false)`), never a client that simply hasn't been
-    /// pinged yet — otherwise the lazy first cross could never establish the
-    /// connection that produces the first `Pong`.
     #[test]
     fn known_unusable_only_for_confirmed_dead_clients() {
         let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
@@ -521,33 +476,19 @@ mod tests {
         assert!(verify_peer(&[], &authorized, &rejected).is_err());
     }
 
-    /// A listener on a free local port that authorizes nobody, with its address
-    /// and certificate fingerprint.
-    async fn listener_without_authorized_keys() -> (PeerListener, SocketAddr, String) {
-        let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
-        let fingerprint = crypto::certificate_fingerprint(&cert);
-        let port = std::net::UdpSocket::bind("127.0.0.1:0")
-            .and_then(|s| s.local_addr())
-            .expect("free port")
-            .port();
-        let listener = PeerListener::new(port, cert, Default::default())
-            .await
-            .expect("listener");
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        (listener, addr, fingerprint)
-    }
-
     #[tokio::test]
     async fn refuses_a_peer_that_is_not_authorized() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (_listener, addr, fingerprint) = listener_without_authorized_keys().await;
+                let (_listener, addr, fingerprint) = listener(Default::default()).await;
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
                 match connect(addr, cert, Some(Default::default())).await {
-                    Err((_, ConnectionError::Unauthorized(fp))) => {
+                    Err(ConnectionError::Unauthorized {
+                        fingerprint: fp, ..
+                    }) => {
                         assert_eq!(fp, fingerprint)
                     }
-                    Err((_, e)) => panic!("unexpected error: {e}"),
+                    Err(e) => panic!("unexpected error: {e}"),
                     Ok(_) => panic!("connected to an unauthorized peer"),
                 }
             })
@@ -560,7 +501,7 @@ mod tests {
     async fn pairing_probe_shows_our_certificate_to_the_peer() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (mut listener, addr, _) = listener_without_authorized_keys().await;
+                let (mut listener, addr, _) = listener(Default::default()).await;
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
                 let fingerprint = crypto::certificate_fingerprint(&cert);
                 spawn_pairing_probe(cert, vec![addr.ip()], addr.port());
@@ -573,6 +514,117 @@ mod tests {
                     }
                     _ => panic!("expected a rejected connection attempt"),
                 }
+            })
+            .await;
+    }
+
+    /// Handles are reused. A new client must not inherit the connection of a removed
+    /// one, or input meant for one computer would go to another.
+    #[tokio::test]
+    async fn connection_of_a_removed_client_is_not_reused() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut pair = Pair::connect().await;
+                let handle = pair.handle;
+                pair.clients.remove_client(handle);
+                assert_eq!(pair.clients.add_client(), handle);
+                pair.serve_until(|p| p.conns.shared.conns.try_lock().is_ok_and(|c| c.is_empty()))
+                    .await;
+                assert_eq!(pair.clients.active_addr(handle), None);
+                assert!(!pair.clients.alive(handle));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn withdrawing_authorization_ends_the_connection() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut pair = Pair::connect().await;
+                let handle = pair.handle;
+                pair.listener_keys.write().unwrap().clear();
+                pair.serve_until(|p| !p.clients.alive(handle)).await;
+                assert!(pair.conns.shared.connect_to_client(handle).await.is_err());
+
+                let mut pair = Pair::connect().await;
+                let handle = pair.handle;
+                pair.conns.shared.authorized_keys.write().unwrap().clear();
+                pair.serve_until(|p| !p.clients.alive(handle)).await;
+                assert!(matches!(
+                    pair.conns.shared.connect_to_client(handle).await,
+                    Err(ConnectionError::Unauthorized { .. })
+                ));
+            })
+            .await;
+    }
+
+    /// The same as above, but the client is removed before the connection is established.
+    #[tokio::test]
+    async fn connection_for_a_removed_client_is_dropped() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pair = Pair::connect().await;
+                let handle = pair.handle;
+                let (result, new_handle) =
+                    tokio::join!(pair.conns.shared.connect_to_client(handle), async {
+                        pair.clients.remove_client(handle);
+                        pair.clients.add_client()
+                    });
+                assert!(result.is_ok());
+                assert_eq!(new_handle, handle);
+                assert_eq!(pair.clients.active_addr(handle), None);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn closing_an_old_connection_keeps_the_new_one() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let pair = Pair::connect().await;
+                let (handle, shared) = (pair.handle, &pair.conns.shared);
+                let addr = pair.clients.active_addr(handle).expect("connected");
+                let old = shared.conns.lock().await[&addr].clone();
+                shared.connect_to_client(handle).await.expect("reconnect");
+
+                shared.disconnect(handle, addr, &old).await;
+                assert_eq!(pair.clients.active_addr(handle), Some(addr));
+                let new = shared.conns.lock().await[&addr].clone();
+                assert!(!Arc::ptr_eq(&old, &new));
+
+                shared.disconnect(handle, addr, &new).await;
+                assert_eq!(pair.clients.active_addr(handle), None);
+                assert!(shared.conns.lock().await.is_empty());
+            })
+            .await;
+    }
+
+    /// The release build aborts on a panic, which would leave keys held down.
+    #[tokio::test]
+    async fn events_arriving_during_shutdown_are_ignored() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut pair = Pair::connect().await;
+                let ClientConnections { shared, event_rx } = pair.conns;
+                drop(event_rx);
+                let answer_pings = async {
+                    while let Some(event) = pair.listener.next().await {
+                        if let ListenEvent::Msg { addr, .. } = event {
+                            pair.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                        }
+                    }
+                };
+                let closed = async {
+                    while pair.clients.active_addr(pair.handle).is_some() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = closed => {}
+                    _ = answer_pings => panic!("the listener stopped"),
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("not closed"),
+                }
+                assert!(shared.conns.lock().await.is_empty());
             })
             .await;
     }

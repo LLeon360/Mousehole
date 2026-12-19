@@ -8,7 +8,7 @@
     <property name="default-width">180</property>
     <property name="height-request">180</property>
     <property name="default-height">180</property>
-    <property name="title" translatable="yes">Unauthorized Device</property>
+    <property name="title" translatable="yes">Computer not authorized</property>
     <property name="content">
       <object class="GtkBox">
         <property name="orientation">vertical</property>
@@ -30,14 +30,14 @@
             <property name="margin-bottom">30</property>
             <child>
               <object class="GtkLabel">
-                <property name="label">An unauthorized device is trying to connect. Verify the fingerprint below matches what the other machine shows in its General section, then click Authorize to allow it.</property>
+                <property name="label" translatable="yes">A computer that is not authorized is trying to connect. Check that the fingerprint below is the one shown on its Settings page, then choose Authorize to allow it.</property>
                 <property name="width-request">100</property>
                 <property name="wrap">word-wrap</property>
               </object>
             </child>
             <child>
               <object class="AdwPreferencesGroup">
-                <property name="title">sha256 fingerprint</property>
+                <property name="title" translatable="yes">SHA-256 fingerprint</property>
                 <child>
                   <object class="AdwActionRow">
                     <property name="child">
@@ -74,7 +74,7 @@
             <property name="vexpand">True</property>
             <property name="valign">end</property>
             <child>
-              <object class="GtkButton" id="cancel_button">
+              <object class="GtkButton">
                 <signal name="clicked" handler="handle_cancel" swapped="true"/>
                 <property name="label" translatable="yes">Cancel</property>
                 <property name="can-shrink">True</property>
@@ -83,7 +83,7 @@
               </object>
             </child>
             <child>
-              <object class="GtkButton" id="confirm_button">
+              <object class="GtkButton">
                 <signal name="clicked" handler="handle_confirm" swapped="true"/>
                 <property name="label" translatable="yes">Authorize</property>
                 <property name="can-shrink">True</property>

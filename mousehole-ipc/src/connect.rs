@@ -1,121 +1,102 @@
-use crate::{ConnectionError, FrontendEvent, FrontendRequest, IpcError};
+//! Blocking connection to the daemon, used by the window.
+
+use crate::{ConnectionError, FrontendEvent, FrontendRequest, IpcError, messages::encode_line};
 use std::{
-    cmp::min,
-    io::{self, BufReader, LineWriter, Lines, prelude::*},
+    io::{self, BufReader, Lines, prelude::*},
     thread,
     time::Duration,
 };
 
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
-
 #[cfg(windows)]
-use std::net::TcpStream;
+use std::net::TcpStream as IpcStream;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as IpcStream;
 
 pub struct FrontendEventReader {
-    #[cfg(unix)]
-    lines: Lines<BufReader<UnixStream>>,
-    #[cfg(windows)]
-    lines: Lines<BufReader<TcpStream>>,
+    lines: Lines<BufReader<IpcStream>>,
 }
 
 pub struct FrontendRequestWriter {
-    #[cfg(unix)]
-    line_writer: LineWriter<UnixStream>,
-    #[cfg(windows)]
-    line_writer: LineWriter<TcpStream>,
+    stream: IpcStream,
 }
 
 impl FrontendEventReader {
+    /// Blocks until the next event. `None` means the daemon closed the connection.
     pub fn next_event(&mut self) -> Option<Result<FrontendEvent, IpcError>> {
-        match self.lines.next()? {
-            Err(e) => Some(Err(e.into())),
-            Ok(l) => Some(serde_json::from_str(l.as_str()).map_err(|e| e.into())),
-        }
+        let line = self.lines.next()?;
+        Some(
+            line.map_err(IpcError::from)
+                .and_then(|line| Ok(serde_json::from_str(&line)?)),
+        )
     }
 }
 
 impl FrontendRequestWriter {
     pub fn request(&mut self, request: FrontendRequest) -> Result<(), io::Error> {
-        let mut json = serde_json::to_string(&request).unwrap();
-        log::debug!("requesting: {json}");
-        json.push('\n');
-        self.line_writer.write_all(json.as_bytes())?;
-        Ok(())
+        let line = encode_line(&request);
+        log::debug!("requesting: {}", line.trim_end());
+        self.stream.write_all(line.as_bytes())
     }
 }
 
 /// Try to connect to the service once without retrying.
 pub fn try_connect() -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    #[cfg(unix)]
-    let rx = {
-        let socket_path = crate::default_socket_path()?;
-        UnixStream::connect(&socket_path)?
-    };
-    #[cfg(windows)]
-    let rx = TcpStream::connect(crate::paths::IPC_ADDR)?;
-    make_connection(rx)
+    split(open()?)
 }
 
+/// Connect to the service, waiting until it is running.
 pub fn connect() -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    let rx = wait_for_service()?;
-    make_connection(rx)
+    split(wait_for_service()?)
+}
+
+/// Whether a daemon is already running, found out by connecting to its socket.
+pub fn is_service_running() -> bool {
+    open().is_ok()
 }
 
 #[cfg(unix)]
-fn make_connection(
-    rx: UnixStream,
-) -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    let tx = rx.try_clone()?;
-    let buf_reader = BufReader::new(rx);
-    let lines = buf_reader.lines();
-    let line_writer = LineWriter::new(tx);
-    let reader = FrontendEventReader { lines };
-    let writer = FrontendRequestWriter { line_writer };
-    Ok((reader, writer))
+fn open() -> Result<IpcStream, ConnectionError> {
+    Ok(IpcStream::connect(crate::default_socket_path()?)?)
 }
 
 #[cfg(windows)]
-fn make_connection(
-    rx: TcpStream,
+fn open() -> Result<IpcStream, ConnectionError> {
+    Ok(IpcStream::connect(crate::paths::IPC_ADDR)?)
+}
+
+fn split(
+    stream: IpcStream,
 ) -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    let tx = rx.try_clone()?;
-    let buf_reader = BufReader::new(rx);
-    let lines = buf_reader.lines();
-    let line_writer = LineWriter::new(tx);
-    let reader = FrontendEventReader { lines };
-    let writer = FrontendRequestWriter { line_writer };
-    Ok((reader, writer))
+    let lines = BufReader::new(stream.try_clone()?).lines();
+    Ok((
+        FrontendEventReader { lines },
+        FrontendRequestWriter { stream },
+    ))
 }
 
-/// wait for the mousehole socket to come online
-#[cfg(unix)]
-fn wait_for_service() -> Result<UnixStream, ConnectionError> {
-    let socket_path = crate::default_socket_path()?;
-    let mut duration = Duration::from_millis(10);
+fn wait_for_service() -> Result<IpcStream, ConnectionError> {
+    let mut back_off = BackOff::default();
     loop {
-        if let Ok(stream) = UnixStream::connect(&socket_path) {
-            break Ok(stream);
+        match open() {
+            // the daemon has not created its socket yet
+            Err(ConnectionError::Io(_)) => thread::sleep(back_off.next_delay()),
+            result => return result,
         }
-        // a signaling mechanism or inotify could be used to
-        // improve this
-        thread::sleep(exponential_back_off(&mut duration));
     }
 }
 
-#[cfg(windows)]
-fn wait_for_service() -> Result<TcpStream, ConnectionError> {
-    let mut duration = Duration::from_millis(10);
-    loop {
-        if let Ok(stream) = TcpStream::connect(crate::paths::IPC_ADDR) {
-            break Ok(stream);
-        }
-        thread::sleep(exponential_back_off(&mut duration));
+/// Delays between connection attempts, doubling from 20 ms up to one second.
+pub(crate) struct BackOff(Duration);
+
+impl Default for BackOff {
+    fn default() -> Self {
+        Self(Duration::from_millis(10))
     }
 }
 
-fn exponential_back_off(duration: &mut Duration) -> Duration {
-    let new = duration.saturating_mul(2);
-    *duration = min(new, Duration::from_secs(1));
-    *duration
+impl BackOff {
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        self.0 = self.0.saturating_mul(2).min(Duration::from_secs(1));
+        self.0
+    }
 }
