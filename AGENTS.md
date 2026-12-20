@@ -14,6 +14,9 @@ everything is fine.
 
 ## What to read
 
+- If you were only asked to install or build Mousehole, follow
+  [Building from source](README.md#building-from-source) and change no code. The permissions that macOS
+  asks for have to be given by the user.
 - Before you change code, read the section of [DOC.md](DOC.md) about that part. It has the reasons
   behind the design. Several of them are not visible in the code, and a change that looks like a
   simplification can break them.

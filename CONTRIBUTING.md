@@ -18,14 +18,36 @@ cargo run
 
 The environment variable `MOUSEHOLE_LOG_LEVEL` sets how much is logged, for example to `debug`.
 
-GTK is the most difficult library to install on Windows. If you do not work on the window, you can
-leave it out. `mousehole` then runs the daemon, and you control it with `mousehole cli`:
+On Windows, run these commands in the MSYS2 MINGW64 shell. Mousehole can also be built with the Visual
+Studio Build Tools and the libraries from [gvsbuild](https://github.com/wingtk/gvsbuild/releases),
+which have to be in `PATH`. The release workflow does that.
+
+If you do not work on the window, you can leave out GTK. `mousehole` then runs the daemon, and you control it with `mousehole cli`:
 
 ```sh
 cargo build --no-default-features --features layer_shell_capture,libei_capture,wlroots_emulation,libei_emulation,rdp_emulation,x11_emulation
 ```
 
 The features other than `gtk` select Linux backends and do nothing on Windows and macOS.
+
+### The Accessibility permission on macOS
+
+macOS ties this permission to the signature of the app. `cargo bundle` signs without a certificate, so
+macOS identifies the app by the hash of the exact build, and each new build loses the permission
+without a message. The entry under Privacy & Security → Accessibility stays switched on, but it belongs
+to the old build. The new one shows "Input capture is off", and other computers show that it does not
+accept input. Switching the entry off and on does not help. Remove it with the minus button, add the
+new `Mousehole.app`, and restart Mousehole.
+
+`scripts/macos-dev.sh` avoids this, because it signs every build with the same local certificate.
+
+To build only the bundle:
+
+```sh
+scripts/makeicns.sh            # creates the icon
+cargo bundle --release         # creates target/release/bundle/osx/Mousehole.app
+scripts/copy-macos-dylib.sh "target/release/bundle/osx/Mousehole.app/Contents/MacOS/mousehole"
+```
 
 ## Checks
 

@@ -18,7 +18,8 @@ is encrypted. There is no account and no server.
 - **Keyboard and mouse:** cross to another computer at any edge of the screen.
 - **Shortcuts:** every computer has a number. Press Ctrl+Alt and the number, for example Ctrl+Alt+1, to
   go to it without moving the mouse there. **Game mode** (Ctrl+Alt+0) keeps your mouse on this
-  computer, keeps other computers from controlling it, and leaves the other shortcuts to the game. You can change them or turn them off in the settings.
+  computer, keeps other computers from controlling it, and leaves the other shortcuts to the game. You
+  can change the shortcuts or turn them off in the settings.
 - **Clipboard:** text and images that you copy on one computer can be pasted on the others. You can
   also send the clipboard only when you ask for it.
 - **Files:** drop files on a computer under **Connections**, and paste them in the file manager of that
@@ -34,17 +35,20 @@ is encrypted. There is no account and no server.
 
 ## Install
 
-There are no ready-made packages yet, so you have to build Mousehole yourself. First install the
-libraries for your system, see [Building from source](#building-from-source). Then run:
+There are no ready-made packages yet, so you have to build Mousehole yourself, on each of your
+computers. [Building from source](#building-from-source) has the steps for each system.
 
-```sh
-git clone https://github.com/LLeon360/Mousehole
-cd Mousehole
-cargo build --release
+If you use a coding agent such as Claude Code, you can let it do this. Start it on each computer and
+give it this:
+
+```text
+Clone https://github.com/LLeon360/Mousehole and install it on this computer. Follow "Building from
+source" in README.md. Ask me before you install packages or change firewall or privacy settings.
+Then tell me how to connect it to my other computer.
 ```
 
-The program is then `target/release/mousehole` (`mousehole.exe` on Windows). On macOS, build the app
-bundle instead, because macOS remembers permissions for an app and not for a file in a build folder.
+On Windows, run the agent in Windows itself and not in WSL. A program built in WSL is a Linux program
+and cannot use the keyboard and mouse of Windows.
 
 Install the same version on all your computers.
 
@@ -137,8 +141,8 @@ mousehole cli send-files photo.jpg notes.txt     # to all connected computers
 mousehole cli lock-all                           # lock this screen and theirs
 ```
 
-If `mousehole` is not found, give the path of the program. This is `target\release\mousehole.exe` on
-Windows after building, and `/Applications/Mousehole.app/Contents/MacOS/mousehole` on macOS.
+If `mousehole` is not found, give the path of the program. This is `bin\mousehole.exe` in the
+folder of Mousehole on Windows, and `~/Applications/Mousehole.app/Contents/MacOS/mousehole` on macOS.
 
 `mousehole cli help` lists all commands, and `mousehole cli help <command>` explains one of them.
 
@@ -185,9 +189,17 @@ Mousehole chooses suitable backends for the desktop on its own. To select others
 
 ## Building from source
 
-You need [Rust](https://www.rust-lang.org/tools/install) 1.88 or newer, which is newer than the one in
-most Linux distributions, and these libraries. On Linux, received files can only
-be pasted if `wl-copy` (Wayland) or `xclip` (X11) is installed, so the commands install both.
+```sh
+git clone https://github.com/LLeon360/Mousehole
+cd Mousehole
+```
+
+On Linux and macOS, you need [Rust](https://www.rust-lang.org/tools/install) 1.88 or newer, which is
+newer than the one in most Linux distributions. On Windows, the steps below install it.
+
+On Linux, install the libraries for your distribution and then run `cargo build --release`. The program
+is `target/release/mousehole`. Received files can only be pasted if `wl-copy` (Wayland) or `xclip`
+(X11) is installed, so the commands install both.
 
 <details>
 <summary>Ubuntu 24.04, Debian 13, or newer</summary>
@@ -230,46 +242,38 @@ Home Manager module, see [nix/README.md](nix/README.md).
 ```sh
 brew install libadwaita adwaita-icon-theme pkg-config imagemagick librsvg
 cargo install cargo-bundle
-scripts/makeicns.sh            # creates the icon
-cargo bundle --release         # creates target/release/bundle/osx/Mousehole.app
-scripts/copy-macos-dylib.sh "target/release/bundle/osx/Mousehole.app/Contents/MacOS/mousehole"
+scripts/macos-dev.sh
 ```
 
-Move `Mousehole.app` to the Applications folder. It is not signed by a registered developer. If macOS
-refuses to open an app that you built or copied, allow it under Privacy & Security in the system
-settings.
+The script builds `Mousehole.app`, installs it to `~/Applications` and starts it. The first time, it
+creates a certificate in your login keychain and signs the app with it. If macOS asks whether `codesign`
+may use the key, choose **Always Allow**. Then give Mousehole the Accessibility permission when it asks.
 
-> [!WARNING]
-> **Every new build loses the Accessibility permission, and macOS does not tell you.** The build is
-> signed ad hoc, so macOS identifies it by its exact hash, and each rebuild has a different one. The
-> Mousehole entry under Privacy & Security → Accessibility stays switched on but belongs to the old
-> build. The new build then shows "Input capture is off" and reports to the other computers that it
-> cannot take input (they show "not accepting input"). Switching the entry off and on does not
-> help. Remove it with the minus button, add the new `Mousehole.app` again, and restart Mousehole.
-> If you rebuild often, use `scripts/macos-dev.sh` instead of the commands above. It builds, bundles,
-> signs every build with the same local certificate (created in your login keychain on the first
-> run), installs the app to `~/Applications` and starts it. macOS then recognises the app by its
-> bundle ID and that certificate instead of its hash, so you grant the permission once and it
-> survives rebuilds. The first run may ask you to allow `codesign` to use the new key: choose
-> "Always Allow".
+Use the script for updates too. An app that is built in another way loses the permission with every
+build, see [CONTRIBUTING.md](CONTRIBUTING.md#the-accessibility-permission-on-macos).
 
 </details>
 
 <details>
 <summary>Windows</summary>
 
-Install the Visual Studio Build Tools with the C++ workload, and then GTK and libadwaita as described
-in the [gtk-rs book](https://gtk-rs.org/gtk4-rs/stable/latest/book/installation_windows.html).
-The quickest way is to unpack `GTK4_Gvsbuild_…_x64.zip` from the
-[releases of gvsbuild](https://github.com/wingtk/gvsbuild/releases) to `C:\gtk-build\gtk\x64\release`.
-You can also build both with gvsbuild, which takes much longer:
+Install [MSYS2](https://www.msys2.org), which provides the compiler and the libraries. Then open
+**MSYS2 MINGW64** from the Start menu, go to the folder of Mousehole, and run:
 
-```powershell
-gvsbuild build gtk4 libadwaita librsvg adwaita-icon-theme
+```sh
+scripts/build-windows.sh --install-deps
 ```
 
-Add `C:\gtk-build\gtk\x64\release\bin` to your `PATH`. You can also leave out the window and
-control Mousehole from the command line instead, see [CONTRIBUTING.md](CONTRIBUTING.md#building).
+This creates the folder `target\release\windows\Mousehole`, which contains everything the program needs.
+Move it to where you want to keep it, and start `Mousehole.vbs` in it. You can also copy the folder to
+another Windows computer.
+
+The same can be started from PowerShell, for example by a coding agent:
+
+```powershell
+$env:MSYSTEM = "MINGW64"; $env:CHERE_INVOKING = "1"
+C:\msys64\usr\bin\bash.exe -lc "scripts/build-windows.sh --install-deps"
+```
 
 </details>
 

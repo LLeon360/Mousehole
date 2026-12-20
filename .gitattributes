@@ -1,0 +1,5 @@
+# Git for Windows converts line endings by default, and bash cannot run a script with Windows ones.
+*.sh text eol=lf
+.githooks/* text eol=lf
+*.cmd text eol=crlf
+*.vbs text eol=crlf
