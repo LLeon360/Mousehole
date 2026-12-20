@@ -13,8 +13,8 @@ const CONTROL_NOTIFICATION_ID: &str = "mousehole-control-remote";
 
 impl Window {
     /// While another computer is being controlled, say which one and how to get back:
-    /// in a toast, a desktop notification and, on Linux, the tray icon. The last two
-    /// stay visible when the window is hidden behind others.
+    /// in a toast, a desktop notification and, on Linux and Windows, the tray icon. The
+    /// last two stay visible when the window is hidden.
     pub(super) fn set_control_status(
         &self,
         active_client: Option<ClientHandle>,
@@ -30,6 +30,8 @@ impl Window {
             }
             #[cfg(target_os = "linux")]
             crate::tray::set_remote(None);
+            #[cfg(windows)]
+            crate::windows_tray::set_remote(None);
             return;
         };
 
@@ -52,6 +54,8 @@ impl Window {
         }
         #[cfg(target_os = "linux")]
         crate::tray::set_remote(Some((name, bind)));
+        #[cfg(windows)]
+        crate::windows_tray::set_remote(Some((name, bind)));
     }
 
     fn control_target_name(&self, handle: ClientHandle) -> String {

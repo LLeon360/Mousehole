@@ -142,6 +142,10 @@ meanwhile, and look through a log before you post it.
 | **Windows firewall.** Start Mousehole on a Windows computer that has no firewall rule for it. | The Connections page says that the firewall does not allow Mousehole yet, or that it is blocking it. |
 | Choose "Allow Mousehole through the firewall" and refuse the administrator prompt. | A message says that the setup was cancelled or failed. The warning stays. |
 | Choose it again and accept the prompt. | The warning disappears. `mousehole cli doctor` says that the firewall has a rule that allows Mousehole. |
+| **Windows tray icon.** Close the window on a Windows computer. | The icon next to the clock stays, possibly behind the arrow (^). A click on it opens the window again. |
+| Close the window and start Mousehole again. | The same window opens. There is still one icon. |
+| Restart the Explorer in the Task Manager. | The icon comes back. |
+| Right-click the icon and choose "Quit Mousehole". | The icon disappears, and no `mousehole.exe` is left in the Task Manager. |
 | **macOS permission.** Build the app bundle and open it from the Finder on a Mac where Mousehole has no Accessibility permission. Started from a terminal, it would use the permission of the terminal. | macOS asks for the permission. The Connections page says that input capture is off. |
 | Grant the permission in the system settings. | The page offers to relaunch Mousehole. After the relaunch, the warning is gone. |
 | Take the permission away again while Mousehole runs. | Mousehole quits within a few seconds. The mouse and keyboard of the Mac work normally. |

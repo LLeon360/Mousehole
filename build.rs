@@ -7,6 +7,8 @@ fn main() {
         .build()
         .expect("shadow build");
     rerun_after_commit();
+    #[cfg(windows)]
+    embed_windows_resources();
 
     let unix = cfg!(unix);
     let macos = cfg!(target_os = "macos");
@@ -60,6 +62,20 @@ fn main() {
     if x11_emulation {
         println!("cargo::rustc-cfg=x11_emulation");
     }
+}
+
+/// Add the icon and name that Windows shows for the program, for example in the taskbar and in the
+/// firewall prompt. GTK also takes the icon of the window from here.
+#[cfg(windows)]
+fn embed_windows_resources() {
+    const ICON: &str = "mousehole-gtk/resources/mousehole.ico";
+    println!("cargo::rerun-if-changed={ICON}");
+    winresource::WindowsResource::new()
+        .set_icon(ICON)
+        .set("ProductName", "Mousehole")
+        .set("FileDescription", "Mousehole")
+        .compile()
+        .expect("could not compile the Windows resources");
 }
 
 /// The version contains the commit, which two computers compare to warn about different versions.

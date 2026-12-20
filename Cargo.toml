@@ -38,6 +38,9 @@ panic = "abort"
 [build-dependencies]
 shadow-rs = "1.2.0"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
 [dependencies]
 async-trait = "0.1"
 input-event = { path = "input-event" }

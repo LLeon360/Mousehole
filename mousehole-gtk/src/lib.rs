@@ -22,6 +22,8 @@ mod theme;
 #[cfg(target_os = "linux")]
 mod tray;
 mod window;
+#[cfg(windows)]
+mod windows_tray;
 
 use std::{env, process, sync::OnceLock};
 
@@ -167,6 +169,8 @@ fn build_ui(app: &Application) {
     let window = Window::new(app, requests);
     #[cfg(target_os = "linux")]
     tray::setup(app, &window);
+    #[cfg(windows)]
+    windows_tray::setup(app, window.upcast_ref());
     #[cfg(target_os = "macos")]
     setup_macos(app, &window);
 

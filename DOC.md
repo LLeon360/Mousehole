@@ -70,7 +70,7 @@ Some words have a fixed meaning in the code:
 | `mousehole-share` | The data connection: clipboard, files, shelf |
 | `mousehole-ipc` | The local socket between daemon and frontends, and code that several frontends need: firewall commands and pairing codes |
 | `mousehole-cli` | The `mousehole cli` commands |
-| `mousehole-gtk` | The window, the tray icon on Linux and the menu bar icon on macOS |
+| `mousehole-gtk` | The window, the tray icon on Linux and Windows, and the menu bar icon on macOS |
 | `mousehole` (the root, `src/`) | The program itself: command line arguments, configuration, and the daemon that connects all of the above |
 
 `input-event`, `input-capture` and `input-emulation` are shared with
@@ -502,3 +502,7 @@ those, so no function may be reachable only through the tray icon.
 
 GIO, which the window uses for desktop notifications, does not support Windows. Whatever the user has
 to know is therefore also shown inside the window.
+
+Closing the window leaves Mousehole running behind its tray icon. If Windows does not show the icon at
+that moment, for example because the Explorer is not running, closing the window quits instead.
+Mousehole would otherwise keep running with no way to open or quit it.

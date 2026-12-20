@@ -44,8 +44,11 @@ bundle instead, because macOS remembers permissions for an app and not for a fil
 
 Install the same version on all your computers.
 
-Closing the window also stops Mousehole on Linux and Windows. On macOS it keeps running behind its icon
-in the menu bar. To share without a window, start `mousehole daemon` instead, or on Linux the
+Closing the window also stops Mousehole on Linux. On macOS it keeps running behind its icon in the menu
+bar, and on Windows behind its icon next to the clock. Windows may hide the icon behind the arrow (^)
+there. Right-click it to quit.
+
+To share without a window, start `mousehole daemon` instead, or on Linux the
 [service](#start-with-the-desktop-on-linux). The window then connects to the one that is running.
 
 ### If you have used Lan Mouse
