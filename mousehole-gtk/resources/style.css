@@ -70,7 +70,12 @@ separator.sidebar-divider {
     background-color: alpha(black, 0.6);
 }
 
+/* Not the `card` style, which lets the page shine through in dark themes. */
 .tour-card {
+    background-color: @popover_bg_color;
+    color: @popover_fg_color;
+    border: 1px solid alpha(currentColor, 0.15);
+    border-radius: 12px;
     padding: 16px;
     box-shadow: 0 6px 24px alpha(black, 0.35);
 }

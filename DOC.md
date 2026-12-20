@@ -436,6 +436,57 @@ are compared, so a clock that is off by minutes can make an older choice win. Th
 have the other as a client ignores its claims, so the layout is only synchronized when both list each
 other.
 
+### Pointer speed
+
+The same movement of the mouse can move the pointer much further on one computer than on another,
+because their screens have different sizes and resolutions. Each computer therefore has one pointer
+speed in percent, 100 by default, and every other computer keeps the same number for it. Movement
+from A to B is multiplied by the speed of B and divided by the speed of A. The way back then undoes
+the way there, and with three computers it is enough to set one number for each, not one for each
+pair.
+
+`Capture` multiplies, right before sending. The receiver only plays what it gets, so this also works
+with a receiver from before pointer speeds. It sends whole numbers, because a Mac with an older
+version drops the fraction of every movement, and keeps the remainder for the next movement
+(`src/motion_scale.rs`).
+
+The speeds are exchanged with `DataMsg::PointerSpeed`. As with positions, each one is stored with the
+time the user chose it, and the newer choice wins. When two computers connect, both send their own
+speed and the one they know for the other. A computer whose speed was changed passes it on to its
+other peers, so that all of them agree. Only the computer that a speed belongs to does this, and only
+if the change is newer than what it had, which is why a change cannot go around in a circle. At equal
+times, the computer that the speed belongs to is right.
+
+### Suggested pointer speed
+
+After crossing to another computer, the same hand movement should move the pointer about as far on
+its screen as before. The window offers a pointer speed for the other computer that is meant to
+achieve this. It is an estimate, so it is never applied without the user asking for it.
+
+Computers measure movement in different units, Windows in physical pixels and macOS in points. Each
+computer sends `DataMsg::PointerScale` with the number of its units in a metre of its main screen,
+when it connects and when that changes. The suggestion is the speed at which the distance is the
+same on both screens (`src/service/pointer_suggestion.rs`). Sizes that cannot be true, which
+projectors, televisions and virtual machines often report, count as unknown, and then there is no
+suggestion. Linux reports no size, because Wayland does not tell it to programs and X11 often invents
+one.
+
+There is one speed for each computer, and the way back uses the inverse factor. This only fits if a
+computer that is told to move the pointer by some distance moves it by exactly that. macOS does,
+because Mousehole sets the position itself. Windows multiplies emulated movement by the mouse speed
+from its settings, so `input-emulation/src/mouse_speed.rs` divides by the same factor before. The
+speed at which other computers move the pointer of a Windows computer therefore does not depend on
+the mouse settings there.
+
+With mouse acceleration ("Enhance pointer precision"), Windows has no fixed factor. The movement is
+then passed on unchanged, and the suggestion only takes the screens into account, so the user has to
+adjust the speed by hand. Mousehole does not measure how far the pointer really goes. The result would
+be different each time, and using it would change the speed of the pointer while it is moving.
+
+Suggestions are rounded, so the suggestion for the way back would often be slightly off the speed that
+the other computer has. A speed that is already close enough is therefore suggested unchanged.
+Otherwise, two users who each accept what their window offers could change the speeds without an end.
+
 ### Locking
 
 "Lock all computers" asks every connected computer to lock its screen and then locks this one. The

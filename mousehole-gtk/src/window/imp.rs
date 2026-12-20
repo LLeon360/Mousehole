@@ -11,7 +11,7 @@ use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, gli
 use mousehole_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 
 use super::pairing_dialogs::OpenDialog;
-use crate::layout_grid::LayoutGrid;
+use crate::{layout_grid::LayoutGrid, pointer_speed_row::PointerSpeedRow};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/window.ui")]
@@ -61,6 +61,8 @@ pub struct Window {
     #[template_child]
     pub discovered_list: TemplateChild<ListBox>,
     #[template_child]
+    pub own_pointer_speed: TemplateChild<PointerSpeedRow>,
+    #[template_child]
     pub shelf_list: TemplateChild<ListBox>,
     #[template_child]
     pub received_list: TemplateChild<ListBox>,
@@ -88,6 +90,8 @@ pub struct Window {
 
     /// Files received since the window was opened, newest last.
     pub received_files: RefCell<Vec<PathBuf>>,
+    /// The size of each of them as shown, `None` for those shown as gone.
+    pub received_sizes: RefCell<Vec<Option<u64>>>,
     /// Prompts for files that can still be accepted, by sender fingerprint and batch.
     pub file_offer_toasts: RefCell<HashMap<(String, u64), adw::Toast>>,
     /// The toast shown while another computer is being controlled.
@@ -104,6 +108,7 @@ impl ObjectSubclass for Window {
     type ParentType = adw::ApplicationWindow;
 
     fn class_init(klass: &mut Self::Class) {
+        PointerSpeedRow::ensure_type();
         klass.bind_template();
         klass.bind_template_callbacks();
     }
@@ -223,6 +228,11 @@ impl Window {
     }
 
     #[template_callback]
+    fn handle_own_speed_chosen(&self, percent: u32) {
+        self.obj().request_own_pointer_speed(percent as u16);
+    }
+
+    #[template_callback]
     fn handle_shelf_push(&self, _button: &Button) {
         self.obj().request_shelf_push();
     }
@@ -265,6 +275,11 @@ impl ObjectImpl for Window {
         obj.setup_clients();
         obj.setup_authorized();
         obj.rebuild_received_list();
+        obj.connect_is_active_notify(|window| {
+            if window.is_active() {
+                window.refresh_received_list();
+            }
+        });
     }
 }
 

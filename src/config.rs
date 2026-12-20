@@ -16,7 +16,9 @@ use thiserror::Error;
 use toml;
 
 use mousehole_cli::CliArgs;
-use mousehole_ipc::{DEFAULT_PORT, Position, parse_fingerprint};
+use mousehole_ipc::{
+    DEFAULT_POINTER_SPEED, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, parse_fingerprint,
+};
 
 use input_event::scancode::{
     self,
@@ -56,6 +58,10 @@ struct ConfigToml {
     clipboard_auto_sync: Option<bool>,
     /// show a message on this machine while another one is being controlled, on by default
     show_control_indicator: Option<bool>,
+    /// pointer speed of this computer in percent, see [`DEFAULT_POINTER_SPEED`]
+    pointer_speed: Option<u16>,
+    /// when the user chose `pointer_speed`, in milliseconds since the Unix epoch
+    pointer_speed_changed_at: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -66,6 +72,9 @@ struct TomlClient {
     position: Option<Position>,
     /// when the user chose `position`, in milliseconds since the Unix epoch
     position_changed_at: Option<u64>,
+    /// like the options of the same name for this computer
+    pointer_speed: Option<u16>,
+    pointer_speed_changed_at: Option<u64>,
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
@@ -287,11 +296,29 @@ pub struct ConfigClient {
     pub port: u16,
     pub pos: Position,
     pub pos_changed_at: u64,
+    pub pointer_speed: u16,
+    pub pointer_speed_changed_at: u64,
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
     /// SHA-256 fingerprint of the certificate the client must have
     pub fingerprint: Option<String>,
+}
+
+/// The speed in use for a value from the file. Out of range, the nearest possible one is taken.
+fn pointer_speed_from_toml(percent: Option<u16>) -> u16 {
+    percent
+        .unwrap_or(DEFAULT_POINTER_SPEED)
+        .clamp(*POINTER_SPEED_RANGE.start(), *POINTER_SPEED_RANGE.end())
+}
+
+/// The values to save for a pointer speed and the time it was chosen. The time is also needed for
+/// the default speed, if the user went back to it.
+fn pointer_speed_to_toml(percent: u16, changed_at: u64) -> (Option<u16>, Option<u64>) {
+    (
+        (percent != DEFAULT_POINTER_SPEED).then_some(percent),
+        (changed_at != 0).then_some(changed_at),
+    )
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -314,6 +341,8 @@ impl From<TomlClient> for ConfigClient {
             port,
             pos,
             pos_changed_at,
+            pointer_speed: pointer_speed_from_toml(toml.pointer_speed),
+            pointer_speed_changed_at: toml.pointer_speed_changed_at.unwrap_or(0),
             active,
             enter_hook,
             leave_hook,
@@ -335,6 +364,8 @@ impl From<ConfigClient> for TomlClient {
         };
         let position = Some(client.pos);
         let position_changed_at = (client.pos_changed_at != 0).then_some(client.pos_changed_at);
+        let (pointer_speed, pointer_speed_changed_at) =
+            pointer_speed_to_toml(client.pointer_speed, client.pointer_speed_changed_at);
         let activate_on_startup = if client.active { Some(true) } else { None };
         let enter_hook = client.enter_hook;
         let leave_hook = client.leave_hook;
@@ -344,6 +375,8 @@ impl From<ConfigClient> for TomlClient {
             port,
             position,
             position_changed_at,
+            pointer_speed,
+            pointer_speed_changed_at,
             activate_on_startup,
             enter_hook,
             leave_hook,
@@ -678,6 +711,25 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// the pointer speed of this computer in percent
+    pub fn pointer_speed(&self) -> u16 {
+        pointer_speed_from_toml(self.config_toml.as_ref().and_then(|c| c.pointer_speed))
+    }
+
+    /// when the user last chose the pointer speed of this computer, 0 if never
+    pub fn pointer_speed_changed_at(&self) -> u64 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.pointer_speed_changed_at)
+            .unwrap_or(0)
+    }
+
+    pub fn set_pointer_speed(&mut self, percent: u16, changed_at: u64) {
+        let toml = self.toml_mut();
+        (toml.pointer_speed, toml.pointer_speed_changed_at) =
+            pointer_speed_to_toml(percent, changed_at);
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         self.toml_mut().clients = Some(clients.into_iter().map(|c| c.into()).collect::<Vec<_>>());
@@ -869,6 +921,44 @@ mod tests {
             .map(|c| c.fingerprint)
             .collect();
         assert_eq!(fingerprints, [Some(fingerprint), None]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pointer_speeds_are_saved_unless_they_are_the_default() {
+        let dir = scratch_dir("speed");
+        let (mut config, _tx) = test_config(&dir);
+        let toml = "pointer_speed = 5\n[[clients]]\npointer_speed = 2000\n[[clients]]\n";
+        fs::write(&config.config_path, toml).unwrap();
+        assert!(config.read_from_disk().unwrap());
+        assert_eq!(
+            (config.pointer_speed(), config.pointer_speed_changed_at()),
+            (10, 0)
+        );
+        let speeds: Vec<_> = config.clients().iter().map(|c| c.pointer_speed).collect();
+        assert_eq!(speeds, [1000, 100]);
+
+        let mut save = |percent, changed_at| {
+            let mut clients = config.clients();
+            clients.truncate(1);
+            clients[0].pointer_speed = percent;
+            clients[0].pointer_speed_changed_at = changed_at;
+            config.set_clients(clients);
+            config.set_pointer_speed(percent, changed_at);
+            config.write_back().unwrap();
+            config.read_from_disk().unwrap();
+            assert_eq!(config.pointer_speed(), percent);
+            assert_eq!(config.pointer_speed_changed_at(), changed_at);
+            assert_eq!(config.clients()[0].pointer_speed, percent);
+            assert_eq!(config.clients()[0].pointer_speed_changed_at, changed_at);
+            fs::read_to_string(&config.config_path).unwrap()
+        };
+        assert_eq!(save(150, 7).matches("pointer_speed = 150").count(), 2);
+        // going back to the default is a choice as well, and has to win over an older one
+        let text = save(100, 8);
+        assert!(!text.contains("pointer_speed ="));
+        assert_eq!(text.matches("pointer_speed_changed_at = 8").count(), 2);
+        assert!(!save(100, 0).contains("pointer_speed"));
         fs::remove_dir_all(dir).unwrap();
     }
 

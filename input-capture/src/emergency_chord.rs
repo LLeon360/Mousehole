@@ -10,7 +10,7 @@
 use input_event::scancode::Linux;
 
 /// Left Ctrl, left Shift, left Win/Command and left Alt held at once.
-const KEYS: [Linux; 4] = [
+pub const KEYS: [Linux; 4] = [
     Linux::KeyLeftCtrl,
     Linux::KeyLeftShift,
     Linux::KeyLeftMeta,

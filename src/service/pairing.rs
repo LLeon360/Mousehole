@@ -2,7 +2,7 @@
 
 use super::Service;
 use crate::{config::ConfigClient, connect::spawn_pairing_probe, discovery::DiscoveryEvent};
-use mousehole_ipc::{FrontendEvent, Position, parse_fingerprint};
+use mousehole_ipc::{DEFAULT_POINTER_SPEED, FrontendEvent, Position, parse_fingerprint};
 use std::{collections::HashMap, net::IpAddr};
 
 /// A computer running Mousehole that was found on the network.
@@ -71,6 +71,8 @@ impl Service {
             port,
             pos: Position::default(),
             pos_changed_at: 0,
+            pointer_speed: DEFAULT_POINTER_SPEED,
+            pointer_speed_changed_at: 0,
             active: false,
             enter_hook: None,
             leave_hook: None,

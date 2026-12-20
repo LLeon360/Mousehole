@@ -8,6 +8,7 @@
 //! - `incoming`: other computers controlling this one
 //! - `pairing`: discovered computers and authorized certificates
 //! - `data_plane`: the connections for the clipboard and files
+//! - `pointer_speed`: how fast the pointer is on each computer
 //! - `settings`: saving and reloading the configuration file
 
 use crate::{
@@ -44,9 +45,12 @@ mod control;
 mod data_plane;
 mod incoming;
 mod pairing;
+mod pointer_speed;
+mod pointer_suggestion;
 mod settings;
 
 use incoming::Incoming;
+use pointer_suggestion::PointerScales;
 
 /// how often the names of active clients without an address are looked up again
 const RESOLVE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -106,6 +110,9 @@ pub struct Service {
     next_trigger_handle: u64,
     /// addresses of the peers with a data connection, by certificate fingerprint
     share_peers: HashMap<String, IpAddr>,
+    /// The pointer speeds that the connected peers sent for themselves, by fingerprint. Also kept
+    /// for a peer that is not a client, because it may become one.
+    peer_speeds: HashMap<String, pointer_speed::TimedSpeed>,
     /// the addresses being dialed for a data connection for each active client
     share_dialed: HashMap<ClientHandle, HashSet<SocketAddr>>,
     /// when a peer last made this computer lock its screen
@@ -122,6 +129,8 @@ pub struct Service {
     /// Crossing to such a client is attempted again at every edge hit, which must
     /// not bring the message back each time.
     reported_certificates: HashSet<(ClientHandle, String)>,
+    /// for suggesting pointer speeds
+    pointer_scales: PointerScales,
 }
 
 impl Service {
@@ -130,6 +139,7 @@ impl Service {
         for client in config.clients() {
             client_manager.add_with_config(client);
         }
+        client_manager.set_own_pointer_speed(config.pointer_speed());
 
         // load certificate
         let cert = crypto::load_or_generate_key_and_cert(config.cert_path())?;
@@ -215,6 +225,7 @@ impl Service {
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             share_peers: Default::default(),
+            peer_speeds: Default::default(),
             last_peer_lock: None,
             shelf: Default::default(),
             active_control: None,
@@ -222,6 +233,7 @@ impl Service {
             alive_rx,
             connect_failures,
             reported_certificates: Default::default(),
+            pointer_scales: PointerScales::new(),
         };
         Ok(service)
     }
@@ -247,7 +259,10 @@ impl Service {
                 handle = self.alive_rx.recv() => self.broadcast_client(handle.expect("channel closed")),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 event = self.discovery.event() => self.handle_discovery_event(event),
-                _ = resolve_retry.tick() => self.retry_unresolved_clients(),
+                _ = resolve_retry.tick() => {
+                    self.retry_unresolved_clients();
+                    self.refresh_pointer_scale();
+                }
                 failure = self.connect_failures.recv() => {
                     self.handle_connect_failure(failure.expect("channel closed"))
                 }
@@ -313,6 +328,9 @@ impl Service {
                 if self.update_pos(handle, pos) {
                     self.save_config();
                 }
+            }
+            FrontendRequest::SetPointerSpeed(handle, percent) => {
+                self.set_pointer_speed(handle, percent)
             }
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => {
@@ -395,6 +413,7 @@ impl Service {
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
         ));
+        self.notify_frontend(FrontendEvent::PointerSpeed(self.config.pointer_speed()));
         self.notify_authorized_keys();
         self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
         self.notify_control_status();

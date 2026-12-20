@@ -32,4 +32,4 @@ mod transfer;
 
 pub use clipboard_sync::ClipboardSyncMode;
 pub use manager::{FileOfferExpiredReason, HeldOffer, ShareEvent, ShareManager, ShelfItemInfo};
-pub use protocol::{DataMsg, EdgePosition};
+pub use protocol::{DataMsg, EdgePosition, PointerScale};

@@ -3,7 +3,7 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mousehole_ipc::{ClientHandle, DEFAULT_PORT, Position, parse_fingerprint};
+use mousehole_ipc::{ClientHandle, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, parse_fingerprint};
 
 /// Shown at the end of `mousehole cli help`. The main program replaces the description of
 /// [`CliArgs`] with that of its `cli` subcommand, so this text would be lost there.
@@ -89,6 +89,15 @@ pub(crate) enum DaemonCommand {
         id: ClientHandle,
         /// left, right, top or bottom
         pos: Position,
+    },
+    /// Set how fast the pointer is on a computer, so that it feels the same on all of them
+    SetPointerSpeed {
+        /// The speed in percent, from 10 to 1000. 100 is normal
+        #[arg(value_parser = pointer_speed_parser())]
+        percent: u16,
+        /// Id of the client, as shown by `list`; leave it out to set the speed of this computer
+        #[arg(long)]
+        id: Option<ClientHandle>,
     },
     /// Set the IP addresses of a client
     SetIps {
@@ -241,6 +250,11 @@ pub(crate) enum ShelfCommand {
 
 fn fingerprint(text: &str) -> Result<String, &'static str> {
     parse_fingerprint(text).ok_or("a SHA-256 fingerprint has 64 hexadecimal digits")
+}
+
+fn pointer_speed_parser() -> clap::builder::RangedI64ValueParser<u16> {
+    let (slowest, fastest) = (*POINTER_SPEED_RANGE.start(), *POINTER_SPEED_RANGE.end());
+    clap::value_parser!(u16).range(i64::from(slowest)..=i64::from(fastest))
 }
 
 #[cfg(test)]

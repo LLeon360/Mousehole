@@ -74,6 +74,8 @@ pub enum FrontendEvent {
     FilesSendFailed(String),
     /// whether the pointer may cross to other computers (`false` while suspended)
     SwitchingEnabled(bool),
+    /// the pointer speed of this computer in percent, see [`crate::DEFAULT_POINTER_SPEED`]
+    PointerSpeed(u16),
     /// a peer was discovered on the local network via mDNS
     DiscoveredPeer {
         /// the name the peer advertises
@@ -140,6 +142,8 @@ pub enum FrontendRequest {
     UpdateHostname(ClientHandle, Option<String>),
     UpdatePort(ClientHandle, u16),
     UpdatePosition(ClientHandle, Position),
+    /// change the pointer speed of a client, or of this computer (`None`), in percent
+    SetPointerSpeed(Option<ClientHandle>, u16),
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
     EnableCapture,
     EnableEmulation,
@@ -310,6 +314,8 @@ mod tests {
             port: 5000,
             pos: Position::Top,
             pos_changed_at: 1_700_000_000_000,
+            pointer_speed: 150,
+            pointer_speed_changed_at: 1_700_000_000_000,
             cmd: Some("first line\nsecond \"line\"".into()),
             leave_cmd: None,
             fingerprint: Some("ab:cd".into()),

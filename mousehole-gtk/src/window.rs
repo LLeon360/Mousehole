@@ -148,6 +148,10 @@ impl Window {
         self.request(FrontendRequest::ChangePort(port));
     }
 
+    fn request_own_pointer_speed(&self, percent: u16) {
+        self.request(FrontendRequest::SetPointerSpeed(None, percent));
+    }
+
     /// Show a message for a few seconds.
     fn show_toast(&self, msg: &str) {
         let imp = self.imp();

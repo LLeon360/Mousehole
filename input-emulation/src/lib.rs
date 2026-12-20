@@ -29,6 +29,9 @@ mod macos;
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
+#[cfg(any(windows, test))]
+mod mouse_speed;
+pub mod pointer_scale;
 
 pub type EmulationHandle = u64;
 

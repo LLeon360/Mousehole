@@ -264,7 +264,6 @@ impl Tour {
         buttons.append(&next);
 
         let card = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        card.add_css_class("card");
         card.add_css_class("tour-card");
         card.set_width_request(CARD_WIDTH);
         for widget in [

@@ -22,6 +22,7 @@ mod emulation;
 pub mod emulation_test;
 mod listen;
 mod lock;
+mod motion_scale;
 pub mod service;
 #[cfg(test)]
 mod testing;

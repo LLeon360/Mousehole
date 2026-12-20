@@ -34,10 +34,13 @@ impl Service {
                 if let Some(handle) = self.client_of_share_peer(&fingerprint) {
                     self.send_position_claim(handle);
                 }
+                self.send_pointer_speeds(&fingerprint);
+                self.send_pointer_scale(&fingerprint);
             }
             ShareEvent::PeerDisconnected(fp) => {
                 log::info!("data connection closed: {fp}");
                 self.share_peers.remove(&fp);
+                self.peer_speeds.remove(&fp);
                 self.update_data_connected();
             }
             ShareEvent::ClipboardTextReceived => log::debug!("clipboard text synced from peer"),
@@ -88,6 +91,15 @@ impl Service {
                 });
                 self.shelf = items.collect();
                 self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
+            }
+            ShareEvent::PointerSpeedReceived {
+                fingerprint,
+                of_sender,
+                percent,
+                changed_at,
+            } => self.apply_pointer_speed(&fingerprint, of_sender, percent, changed_at),
+            ShareEvent::PointerScaleReceived { fingerprint, scale } => {
+                self.apply_pointer_scale(&fingerprint, scale)
             }
             ShareEvent::PositionClaimReceived {
                 fingerprint,
@@ -162,9 +174,12 @@ impl Service {
     /// Tell the frontends which clients have a connection. Has to be called whenever a
     /// connection, the list of clients or the addresses of a client change.
     pub(super) fn update_data_connected(&mut self) {
-        for handle in self.client_manager.update_data_connected(&self.share_peers) {
+        let changed = self.client_manager.update_data_connected(&self.share_peers);
+        for &handle in &changed {
             self.broadcast_client(handle);
         }
+        self.adopt_known_peer_speeds(&changed);
+        self.update_pointer_suggestions();
     }
 
     /// The certificate fingerprint of the client, if it is connected.

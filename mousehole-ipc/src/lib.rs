@@ -18,7 +18,10 @@ mod messages;
 mod paths;
 pub mod sas;
 
-pub use client::{ClientConfig, ClientHandle, ClientState, Position, PositionParseError};
+pub use client::{
+    ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, POINTER_SPEED_RANGE, Position,
+    PositionParseError,
+};
 pub use connect::{
     FrontendEventReader, FrontendRequestWriter, connect, is_service_running, try_connect,
 };

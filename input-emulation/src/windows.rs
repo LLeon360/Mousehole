@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 use windows::core::Error;
 
-use super::{Emulation, EmulationHandle};
+use super::{Emulation, EmulationHandle, mouse_speed::MouseSpeed};
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -30,6 +30,7 @@ pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
     /// fraction of a pixel of relative motion that is not yet injected
     motion_remainder: (f64, f64),
+    mouse_speed: MouseSpeed,
 }
 
 impl WindowsEmulation {
@@ -37,6 +38,7 @@ impl WindowsEmulation {
         Ok(Self {
             repeat_task: None,
             motion_remainder: (0.0, 0.0),
+            mouse_speed: MouseSpeed::new(),
         })
     }
 }
@@ -47,6 +49,7 @@ impl Emulation for WindowsEmulation {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
+                    let (dx, dy) = self.mouse_speed.undo(dx, dy);
                     // SendInput takes whole pixels, but macOS and libinput
                     // senders report fractions. Carrying the remainder keeps
                     // slow motion from being rounded away.

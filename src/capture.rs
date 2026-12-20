@@ -12,14 +12,17 @@ use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehole_ipc::DeviceLostReason;
 use mousehole_proto::ProtoEvent;
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::{ClientConnections, ConnectionError};
+use crate::{
+    connect::{ClientConnections, ConnectionError},
+    motion_scale::MotionScale,
+};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -91,6 +94,7 @@ impl Capture {
             conn,
             cross_cooldown: Default::default(),
             event_tx,
+            motion_scale: Default::default(),
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             return_bind: Rc::new(RefCell::new(return_bind)),
@@ -192,6 +196,8 @@ struct CaptureTask {
     /// clients that just failed to accept input, and when the pointer may cross to them again
     cross_cooldown: HashMap<CaptureHandle, Instant>,
     event_tx: Sender<ICaptureEvent>,
+    /// adapts movement to the pointer speed of the active client
+    motion_scale: MotionScale,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     return_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
@@ -478,6 +484,7 @@ impl CaptureTask {
             self.cleanup_active_client(capture, "the pointer went on to another computer")
                 .await;
             self.waiting_since = Some(Instant::now());
+            self.motion_scale.reset();
             self.active_client.replace(handle);
             self.active_name = self.conn.client_name(handle);
             self.event_tx
@@ -501,7 +508,7 @@ impl CaptureTask {
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
+                State::Sending => ProtoEvent::Input(self.scale_motion(e, handle)),
             },
         };
 
@@ -509,6 +516,19 @@ impl CaptureTask {
             self.handle_send_failure(capture, handle, e).await?;
         }
         Ok(())
+    }
+
+    /// Adapt pointer movement to the pointer speed of the client. It has to be done here and not
+    /// by the receiver, because a receiver with an older version does not know about the speed.
+    fn scale_motion(&mut self, event: Event, handle: CaptureHandle) -> Event {
+        let Event::Pointer(PointerEvent::Motion { time, dx, dy }) = event else {
+            return event;
+        };
+        let factor = self.conn.pointer_factor(handle);
+        // Movement that is not yet a whole step is sent as zero. Sending is also how a lost
+        // connection is noticed, which returns control to this computer.
+        let (dx, dy) = self.motion_scale.apply(factor, dx, dy);
+        Event::Pointer(PointerEvent::Motion { time, dx, dy })
     }
 
     /// Whether the pointer may cross to a client that is not controlled yet. Trying it with one
@@ -774,6 +794,7 @@ mod tests {
             conn,
             cross_cooldown: Default::default(),
             event_tx,
+            motion_scale: Default::default(),
             request_rx: channel().1,
             release_bind: Default::default(),
             return_bind: Default::default(),
@@ -900,6 +921,37 @@ mod tests {
                 drop(events);
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn movement_is_scaled_by_the_speeds_of_both_computers() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
+        let conn = ClientConnections::new(
+            cert,
+            clients.clone(),
+            Default::default(),
+            channel().0,
+            channel().0,
+        );
+        let (mut task, _events) = test_task_with(conn);
+        let motion = |dx, dy| Event::Pointer(PointerEvent::Motion { time: 7, dx, dy });
+
+        assert_eq!(
+            task.scale_motion(motion(0.5, 2.0), handle),
+            motion(0.5, 2.0)
+        );
+        clients.set_pointer_speed(handle, 150, 1);
+        clients.set_own_pointer_speed(50);
+        assert_eq!(
+            task.scale_motion(motion(1.0, -2.0), handle),
+            motion(3.0, -6.0)
+        );
+        let CaptureEvent::Input(key) = KEY_DOWN else {
+            unreachable!()
+        };
+        assert_eq!(task.scale_motion(key, handle), key);
     }
 
     /// `InputCapture::create` panics if a handle already exists, and `destroy` if it does not.

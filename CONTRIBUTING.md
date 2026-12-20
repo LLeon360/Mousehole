@@ -174,6 +174,8 @@ Authorize both computers again for these steps, and open a text editor on B.
 | Hold a letter key while controlling B, and press the release shortcut without letting go of it. | B does not go on typing the letter. |
 | Move B to another edge under "Arrangement" on A. B must have A as a client for this; add it with "Add". | The pointer crosses at the new edge. On B, A has moved to the opposite edge. |
 | Move B to another edge on A while B is closed, then open B. | Once they are connected, B shows A at the opposite edge, without anything being done on B. |
+| On A, set the pointer speed of B to 200, and cross to B. Set it to 50 and move the mouse very slowly. | The pointer on B is twice as fast, then half as fast, and also follows slow movement. "Pointer speed of this computer" in the settings of B shows the same number. |
+| Leave the speed of B at 50 and cross from B to A with the mouse of B. | The pointer on A is twice as fast as it is with a speed of 100. |
 | Choose "Suspend switching" in the menu of A and move the pointer against the edge. Turn it off again. | The pointer stays on A while switching is suspended, and crosses afterwards. |
 
 ### When something goes wrong

@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     rc::Rc,
@@ -7,13 +7,25 @@ use std::{
 
 use slab::Slab;
 
-use mousehole_ipc::{ClientConfig, ClientHandle, ClientState, Position};
+use mousehole_ipc::{ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, Position};
 
 use crate::config::ConfigClient;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ClientManager {
     clients: Rc<RefCell<Slab<(ClientConfig, ClientState)>>>,
+    /// The pointer speed of this computer. It is kept with those of the clients, because movement
+    /// for a client depends on both.
+    own_pointer_speed: Rc<Cell<u16>>,
+}
+
+impl Default for ClientManager {
+    fn default() -> Self {
+        Self {
+            clients: Default::default(),
+            own_pointer_speed: Rc::new(Cell::new(DEFAULT_POINTER_SPEED)),
+        }
+    }
 }
 
 impl ClientManager {
@@ -36,6 +48,8 @@ impl ClientManager {
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
             fingerprint: config_client.fingerprint,
+            pointer_speed: config_client.pointer_speed,
+            pointer_speed_changed_at: config_client.pointer_speed_changed_at,
         };
         let state = ClientState {
             active: config_client.active,
@@ -284,6 +298,40 @@ impl ClientManager {
         }
     }
 
+    pub(crate) fn own_pointer_speed(&self) -> u16 {
+        self.own_pointer_speed.get()
+    }
+
+    pub(crate) fn set_own_pointer_speed(&self, percent: u16) {
+        self.own_pointer_speed.set(percent);
+    }
+
+    /// The pointer speed of the client in percent, and when it was chosen, see
+    /// [`ClientConfig::pointer_speed_changed_at`].
+    pub(crate) fn pointer_speed(&self, handle: ClientHandle) -> Option<(u16, u64)> {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .map(|(c, _)| (c.pointer_speed, c.pointer_speed_changed_at))
+    }
+
+    pub(crate) fn set_pointer_speed(&self, handle: ClientHandle, percent: u16, changed_at: u64) {
+        if let Some((c, _)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            c.pointer_speed = percent;
+            c.pointer_speed_changed_at = changed_at;
+        }
+    }
+
+    /// By how much movement of this computer's mouse has to be multiplied so that the pointer is
+    /// as fast on the client as here. Called for every movement.
+    pub(crate) fn pointer_factor(&self, handle: ClientHandle) -> f64 {
+        let own = self.own_pointer_speed.get();
+        match self.clients.borrow().get(handle as usize) {
+            Some((c, _)) if own != 0 => f64::from(c.pointer_speed) / f64::from(own),
+            _ => 1.0,
+        }
+    }
+
     /// update the enter hook command of the client
     pub(crate) fn set_enter_hook(&self, handle: ClientHandle, enter_hook: Option<String>) {
         if let Some((c, _s)) = self.clients.borrow_mut().get_mut(handle as usize) {
@@ -396,6 +444,21 @@ impl ClientManager {
             }
         }
         changed
+    }
+
+    /// Returns whether the suggestion changed.
+    pub(crate) fn set_suggested_pointer_speed(
+        &self,
+        handle: ClientHandle,
+        percent: Option<u16>,
+    ) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((_, s)) if s.suggested_pointer_speed != percent => {
+                s.suggested_pointer_speed = percent;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn set_peer_commit(&self, handle: ClientHandle, commit: Option<[u8; 8]>) {

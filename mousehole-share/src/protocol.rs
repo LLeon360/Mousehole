@@ -58,6 +58,16 @@ pub enum DataMsg {
         /// milliseconds since the Unix epoch on the sender's clock, 0 if not known
         changed_at: u64,
     },
+    /// The pointer speed that the sender knows for itself (`of_sender`) or for the receiver. Sent
+    /// when it is changed and whenever two computers connect. The newer choice wins.
+    PointerSpeed {
+        of_sender: bool,
+        percent: u16,
+        /// like in [`DataMsg::PositionClaim`]
+        changed_at: u64,
+    },
+    /// How large the units of the sender are on its screen, for suggesting a pointer speed.
+    PointerScale(PointerScale),
 }
 
 /// An RGBA image with 8 bits per channel.
@@ -93,6 +103,14 @@ pub struct FileMeta {
 pub enum ShelfContent {
     Text(String),
     Image(Image),
+}
+
+/// How a computer measures pointer movement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerScale {
+    /// How many of the units in which it reports and emulates movement fit into a metre of its
+    /// screen. 0 if the size of the screen is not known.
+    pub units_per_metre: u32,
 }
 
 /// The screen edge a peer sits on, from the point of view of the computer describing it.
@@ -207,6 +225,14 @@ mod tests {
             DataMsg::Ping,
             DataMsg::Pong,
             DataMsg::LockAll,
+            DataMsg::PointerSpeed {
+                of_sender: true,
+                percent: 150,
+                changed_at: 1_700_000_000_000,
+            },
+            DataMsg::PointerScale(PointerScale {
+                units_per_metre: 3211,
+            }),
         ];
         messages.extend(ALL_EDGES.map(DataMsg::ReciprocalPosition));
         messages.extend(ALL_EDGES.map(|edge| DataMsg::PositionClaim {
@@ -250,6 +276,12 @@ mod tests {
                 edge: EdgePosition::Left,
                 changed_at: 0,
             },
+            DataMsg::PointerSpeed {
+                of_sender: false,
+                percent: 100,
+                changed_at: 0,
+            },
+            DataMsg::PointerScale(PointerScale::default()),
         ];
         for (tag, msg) in expected.iter().enumerate() {
             let bytes = bincode::serialize(msg).unwrap();

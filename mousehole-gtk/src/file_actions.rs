@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use gtk::gio;
+
 /// Start `cmd` and wait for it on another thread. Without the wait, every helper would stay
 /// behind as a zombie process on Unix until Mousehole exits.
 fn spawn_and_reap(mut cmd: Command) -> std::io::Result<()> {
@@ -51,14 +53,40 @@ pub fn reveal(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Open a file with the default application for its type. Fails only if the command that
-/// does so cannot be started.
-pub fn open(path: &Path) -> std::io::Result<()> {
+/// Open a file with the default application for its type. Windows itself tells the user if there
+/// is no such application. On the other systems the command only ends with an error, which is
+/// returned here.
+pub async fn open(path: &Path) -> Result<(), String> {
+    let mut child = open_command(path).spawn().map_err(|e| e.to_string())?;
+    let status = gio::spawn_blocking(move || child.wait())
+        .await
+        .map_err(|_| "waiting for the command failed".to_string())?
+        .map_err(|e| e.to_string())?;
+    if open_failed(status.code()) {
+        return Err("no application could open it".to_string());
+    }
+    Ok(())
+}
+
+/// Whether the exit code of the command from [`open_command`] means that nothing was opened.
+fn open_failed(code: Option<i32>) -> bool {
+    if cfg!(target_os = "windows") {
+        false
+    } else if cfg!(target_os = "macos") {
+        code != Some(0)
+    } else {
+        // Some desktops keep `xdg-open` running until the application ends, and then return the
+        // code of the application. These are the codes that `xdg-open` documents for itself.
+        matches!(code, Some(3 | 4))
+    }
+}
+
+fn open_command(path: &Path) -> Command {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("open");
         cmd.arg(path);
-        spawn_and_reap(cmd)
+        cmd
     }
     #[cfg(target_os = "windows")]
     {
@@ -72,13 +100,13 @@ pub fn open(path: &Path) -> std::io::Result<()> {
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "start", ""])
             .raw_arg(format!("\"{}\"", path.display()));
-        spawn_and_reap(cmd)
+        cmd
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let mut cmd = Command::new("xdg-open");
         cmd.arg(path);
-        spawn_and_reap(cmd)
+        cmd
     }
 }
 

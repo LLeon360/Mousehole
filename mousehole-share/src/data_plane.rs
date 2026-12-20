@@ -186,15 +186,8 @@ impl DataPlane {
                 let changed = self.shelf.clear();
                 self.shelf_changed(changed);
             }
-            ShareCmd::SendReciprocalPosition(fingerprint, position) => {
-                let msg = DataMsg::ReciprocalPosition(position);
-                if !self.peers.send_position(&fingerprint, msg) {
-                    self.disconnect(&fingerprint).await;
-                }
-            }
-            ShareCmd::SendPositionClaim(fingerprint, edge, changed_at) => {
-                let msg = DataMsg::PositionClaim { edge, changed_at };
-                if !self.peers.send_position(&fingerprint, msg) {
+            ShareCmd::SendTo(fingerprint, msg) => {
+                if !self.peers.send_to(&fingerprint, msg) {
                     self.disconnect(&fingerprint).await;
                 }
             }
@@ -257,6 +250,19 @@ impl DataPlane {
             DataMsg::Pong => {}
             DataMsg::ReciprocalPosition(pos) => {
                 self.emit(ShareEvent::ReciprocalPositionReceived { fingerprint, pos });
+            }
+            DataMsg::PointerSpeed {
+                of_sender,
+                percent,
+                changed_at,
+            } => self.emit(ShareEvent::PointerSpeedReceived {
+                fingerprint,
+                of_sender,
+                percent,
+                changed_at,
+            }),
+            DataMsg::PointerScale(scale) => {
+                self.emit(ShareEvent::PointerScaleReceived { fingerprint, scale })
             }
             DataMsg::PositionClaim { edge, changed_at } => {
                 self.emit(ShareEvent::PositionClaimReceived {

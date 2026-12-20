@@ -73,6 +73,10 @@ impl Window {
             let port = arg::<u32>(args) as u16;
             window.request(FrontendRequest::UpdatePort(handle, port));
         });
+        connect("request-pointer-speed", |window, handle, args| {
+            let percent = arg::<u32>(args) as u16;
+            window.request(FrontendRequest::SetPointerSpeed(Some(handle), percent));
+        });
         connect("request-activate", |window, handle, args| {
             window.request(FrontendRequest::Activate(handle, arg(args)));
         });
@@ -188,11 +192,14 @@ impl Window {
         state: ClientState,
     ) {
         let (connected, controllable) = (state.data_connected, state.alive);
+        let (speed, suggested_speed) = (client.pointer_speed, state.suggested_pointer_speed);
         self.clients()
             .append(&ClientObject::new(handle, client, state));
         if let Some(row) = self.row_by_handle(handle) {
             row.set_connection_state(connected);
             row.set_controllable_state(controllable);
+            row.set_pointer_speed(speed);
+            row.set_suggested_pointer_speed(suggested_speed);
         }
         self.track_connected(handle, connected);
         self.update_client_placeholder();
@@ -218,6 +225,7 @@ impl Window {
         row.set_hostname(client.hostname);
         row.set_port(client.port);
         row.set_position(client.pos);
+        row.set_pointer_speed(client.pointer_speed);
         self.refresh_layout();
     }
 
@@ -230,6 +238,7 @@ impl Window {
         row.set_active(state.active);
         row.set_connection_state(state.data_connected);
         row.set_controllable_state(state.alive);
+        row.set_suggested_pointer_speed(state.suggested_pointer_speed);
         self.track_connected(handle, state.data_connected);
         self.refresh_layout();
 

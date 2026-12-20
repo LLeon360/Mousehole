@@ -1,5 +1,4 @@
 mod imp;
-mod pending_edit;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -96,6 +95,15 @@ impl ClientRow {
 
     pub fn set_position(&self, pos: Position) {
         self.imp().set_position(pos);
+    }
+
+    pub fn set_pointer_speed(&self, percent: u16) {
+        self.imp().pointer_speed.show_speed(percent);
+    }
+
+    /// Offer a pointer speed that was estimated for this computer, or none.
+    pub fn set_suggested_pointer_speed(&self, percent: Option<u16>) {
+        self.imp().pointer_speed.show_suggestion(percent);
     }
 
     /// Show whether there is a connection for the clipboard and files.

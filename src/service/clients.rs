@@ -116,7 +116,7 @@ impl Service {
         if !self.move_client(handle, pos) {
             return false;
         }
-        self.client_manager.set_pos_changed_at(handle, now_millis());
+        self.note_position_choice(handle);
         // the peer then places us at its opposite edge, so that both screens fit together
         if let Some(fp) = self.share_peer(handle) {
             // builds from before the claim know only this message
@@ -125,6 +125,12 @@ impl Service {
         }
         self.send_position_claim(handle);
         true
+    }
+
+    fn note_position_choice(&mut self, handle: ClientHandle) {
+        let previous = self.client_manager.get_pos_changed_at(handle).unwrap_or(0);
+        self.client_manager
+            .set_pos_changed_at(handle, time_of_choice(previous));
     }
 
     /// Tell the computer behind `handle` where this one has to sit on its screen. It keeps its
@@ -153,7 +159,7 @@ impl Service {
         let pos = from_edge_pos(pos);
         if self.move_client(handle, pos) {
             log::info!("peer {fingerprint} set its position to {pos}");
-            self.client_manager.set_pos_changed_at(handle, now_millis());
+            self.note_position_choice(handle);
             self.save_config();
         }
     }
@@ -315,10 +321,14 @@ fn judge_claim(
     }
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
+/// The time to save for a setting that the user has just changed, in milliseconds since the Unix
+/// epoch. It is later than `previous`, the time of the last change: that one may come from a
+/// computer whose clock was ahead, and would win over every change until then otherwise.
+pub(super) fn time_of_choice(previous: u64) -> u64 {
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+        .map_or(0, |d| d.as_millis() as u64);
+    now.max(previous.saturating_add(1))
 }
 
 fn to_edge_pos(pos: Position) -> EdgePosition {
@@ -352,6 +362,15 @@ mod tests {
         // neither side has a time: exactly one of the two gives way
         assert_eq!(judge_claim(Left, 0, Right, 0, true), Claim::Assert);
         assert_eq!(judge_claim(Right, 0, Left, 0, false), Claim::Adopt);
+    }
+
+    #[test]
+    fn a_choice_is_newer_than_the_last_one_even_if_that_is_in_the_future() {
+        let now = time_of_choice(0);
+        assert!(now > 1_700_000_000_000);
+        let future = now + 1_000_000_000;
+        assert_eq!(time_of_choice(future), future + 1);
+        assert_eq!(time_of_choice(u64::MAX), u64::MAX);
     }
 
     #[test]

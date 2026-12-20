@@ -344,6 +344,29 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     LRESULT(1)
 }
 
+/// Let the main loop see the whole chord, so that it also ends the capture on its side and releases
+/// the keys held on the other computer. The key events themselves may have been dropped, because
+/// the queue is full while the main loop is stuck. Waiting for room here would block all input of
+/// this computer, so another thread does it.
+fn report_emergency_release(client: Position) {
+    let Some(tx) = EVENT_TX.with_borrow(|tx| tx.clone()) else {
+        return;
+    };
+    thread::spawn(move || {
+        for key in crate::emergency_chord::KEYS {
+            let key = KeyboardEvent::Key {
+                time: 0,
+                key: key as u32,
+                state: 1,
+            };
+            let event = CaptureEvent::Input(Event::Keyboard(key));
+            if tx.blocking_send((client, event)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
@@ -371,6 +394,7 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     if emergency {
         log::warn!("emergency release: Ctrl+Shift+Win+Alt is held, ending capture");
         ACTIVE_CLIENT.take();
+        report_emergency_release(client);
     }
 
     /* don't pass event to applications */

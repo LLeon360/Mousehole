@@ -2,6 +2,8 @@
 
 use mousehole_ipc::{DeviceLostReason, FrontendEvent};
 
+use adw::subclass::prelude::*;
+
 use super::Window;
 use crate::file_actions::file_count;
 
@@ -20,6 +22,9 @@ impl Window {
             FrontendEvent::CaptureStatus(s) => self.set_capture(s.into()),
             FrontendEvent::EmulationStatus(s) => self.set_emulation(s.into()),
             FrontendEvent::SwitchingEnabled(enabled) => self.set_switching_enabled(enabled),
+            FrontendEvent::PointerSpeed(percent) => {
+                self.imp().own_pointer_speed.show_speed(percent)
+            }
 
             FrontendEvent::AuthorizedUpdated(keys) => self.set_authorized_keys(keys),
             FrontendEvent::PublicKeyFingerprint(fp) => self.set_own_fingerprint(&fp),

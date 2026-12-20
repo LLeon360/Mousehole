@@ -198,9 +198,9 @@ impl Peers {
     }
 
     /// Returns false if the connection turned out to be broken.
-    pub fn send_position(&self, fingerprint: &str, msg: DataMsg) -> bool {
+    pub fn send_to(&self, fingerprint: &str, msg: DataMsg) -> bool {
         let Some(peer) = self.by_fingerprint.get(fingerprint) else {
-            log::debug!("position: peer {fingerprint} not connected");
+            log::debug!("message for {fingerprint} dropped, it is not connected");
             return true;
         };
         peer.try_send(fingerprint, Arc::new(msg))

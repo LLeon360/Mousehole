@@ -77,6 +77,13 @@ async fn execute(command: DaemonCommand) -> Result<(), CliError> {
         DaemonCommand::SetPosition { id, pos } => {
             FrontendRequest::UpdatePosition(daemon.existing_client(id).await?, pos)
         }
+        DaemonCommand::SetPointerSpeed { percent, id } => {
+            let client = match id {
+                Some(id) => Some(daemon.existing_client(id).await?),
+                None => None,
+            };
+            FrontendRequest::SetPointerSpeed(client, percent)
+        }
         DaemonCommand::SetIps { id, ips } => {
             FrontendRequest::UpdateFixIps(daemon.existing_client(id).await?, ips)
         }
@@ -187,7 +194,11 @@ fn describe_client(id: ClientHandle, config: &ClientConfig, state: &ClientState)
     } else {
         ips.join(", ")
     };
-    format!("id {id}: {host}:{port} ({pos}), {active}, {connected}, addresses: {ips}")
+    let speed = config.pointer_speed;
+    format!(
+        "id {id}: {host}:{port} ({pos}), {active}, {connected}, pointer speed: {speed}%, \
+         addresses: {ips}"
+    )
 }
 
 async fn add_client(daemon: &mut Daemon, client: Client) -> Result<(), CliError> {
@@ -324,7 +335,7 @@ mod tests {
         let mut state = ClientState::default();
         assert_eq!(
             describe_client(0, &config, &state),
-            "id 0: laptop:4242 (left), inactive, not connected, addresses: none"
+            "id 0: laptop:4242 (left), inactive, not connected, pointer speed: 100%, addresses: none"
         );
         state.active = true;
         state.data_connected = true;
@@ -333,7 +344,7 @@ mod tests {
             .into();
         assert_eq!(
             describe_client(0, &config, &state),
-            "id 0: laptop:4242 (left), active, connected, \
+            "id 0: laptop:4242 (left), active, connected, pointer speed: 100%, \
              addresses: 10.0.0.2, 10.0.0.3, fe80::1"
         );
     }

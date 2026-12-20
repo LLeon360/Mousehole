@@ -36,6 +36,13 @@ clipboard_auto_sync = true
 # Show a notification when control moves to another computer
 show_control_indicator = true
 
+# How fast the pointer moves on this computer compared with the others, in percent
+# (10 to 1000). Raise it if the pointer is slower here than on the other computers.
+# Connected computers keep the same number for this one and the last change counts,
+# so `pointer_speed_changed_at` with the time of the change is saved next to it. A
+# change made here counts as the last one if Mousehole is running.
+pointer_speed = 100
+
 # How input is captured and replayed. Chosen automatically if not set.
 #   capture:   "input-capture-portal", "layer-shell", "windows", "macos", "dummy"
 #   emulation: "wlroots", "libei", "xdp", "x11", "windows", "macos", "dummy"
@@ -57,6 +64,8 @@ show_control_indicator = true
 [[clients]]
 # screen edge that leads to this computer: "left" (default), "right", "top" or "bottom"
 position = "right"
+# pointer speed of this client, like `pointer_speed` above
+pointer_speed = 150
 # host name; can be left out if `ips` is given
 hostname = "iridium"
 # known addresses, tried in addition to those the host name resolves to

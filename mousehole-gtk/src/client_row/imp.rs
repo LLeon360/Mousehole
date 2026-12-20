@@ -9,8 +9,9 @@ use gtk::{Button, CompositeTemplate, DropTarget, Entry, EventControllerFocus, gd
 use mousehole_ipc::{DEFAULT_PORT, Position};
 use std::sync::OnceLock;
 
-use super::pending_edit::PendingEdit;
-use crate::client_object::ClientObject;
+use crate::{
+    client_object::ClientObject, pending_edit::PendingEdit, pointer_speed_row::PointerSpeedRow,
+};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/client_row.ui")]
@@ -27,6 +28,8 @@ pub struct ClientRow {
     pub dns_loading_indicator: TemplateChild<gtk::Spinner>,
     #[template_child]
     pub controllable_indicator: TemplateChild<gtk::Image>,
+    #[template_child]
+    pub pointer_speed: TemplateChild<PointerSpeedRow>,
     // Blocked while the row shows a value from the daemon, so that it is not sent back.
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,
@@ -49,6 +52,7 @@ impl ObjectSubclass for ClientRow {
     type ParentType = adw::ExpanderRow;
 
     fn class_init(klass: &mut Self::Class) {
+        PointerSpeedRow::ensure_type();
         klass.bind_template();
         klass.bind_template_callbacks();
     }
@@ -124,6 +128,9 @@ impl ObjectImpl for ClientRow {
                 Signal::builder("request-port-change")
                     .param_types([u32::static_type()])
                     .build(),
+                Signal::builder("request-pointer-speed")
+                    .param_types([u32::static_type()])
+                    .build(),
                 Signal::builder("request-send-files").build(),
                 Signal::builder("request-send-clipboard-files").build(),
                 Signal::builder("request-send-files-paths")
@@ -155,6 +162,12 @@ impl ClientRow {
     fn handle_request_send_clipboard_files(&self, _button: &Button) {
         self.obj()
             .emit_by_name::<()>("request-send-clipboard-files", &[]);
+    }
+
+    #[template_callback]
+    fn handle_speed_chosen(&self, percent: u32) {
+        self.obj()
+            .emit_by_name::<()>("request-pointer-speed", &[&percent]);
     }
 
     /// Call `send` when the user has stopped typing, presses Enter or leaves the field. Returns

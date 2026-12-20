@@ -54,6 +54,13 @@
 			</object>
 		</child>
 		<child>
+			<object class="PointerSpeedRow" id="pointer_speed">
+				<property name="title" translatable="yes">Pointer speed</property>
+				<property name="subtitle" translatable="yes">Raise it if the pointer is slower on that computer than on this one, lower it if it is faster</property>
+				<signal name="speed-chosen" handler="handle_speed_chosen" swapped="true"/>
+			</object>
+		</child>
+		<child>
 			<object class="AdwActionRow">
 				<property name="title" translatable="yes">Send files</property>
 				<property name="subtitle" translatable="yes">Drop files here, send the files you copied, or choose them</property>

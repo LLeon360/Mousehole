@@ -79,6 +79,10 @@ Move the pointer back over the same edge to return. If that does not work, press
 Shift, Super (Windows or Command) and Alt keys together. This brings control back even if the other
 computer has crashed.
 
+If the pointer is faster or slower on the other computer, open its entry under **Connections** and
+change **Pointer speed**. If Mousehole can estimate a good value, a button next to it offers it. Both
+computers then use the new value, and it applies in both directions.
+
 If a computer is not listed as nearby, choose **Add** and enter its hostname or IP address. If its name
 is not found, add `.local` to it, which Macs usually need. Then choose **Authorize** on both computers,
 each time with the fingerprint from the Settings page of the other one.
@@ -96,9 +100,8 @@ any time under **Authorized computers**, which also ends open connections.
 Every computer has its own certificate, and all connections are encrypted (DTLS and TLS). A connection
 is only made if both computers have authorized the certificate of the other one.
 
-The 6-digit code protects you from pairing with the wrong computer. It does not protect you from a
-skilled attacker who is on the same network at that moment and has prepared for it. If you do not
-trust the network, choose **Compare fingerprints** when you pair.
+The 6-digit code makes sure that you pair with the right computer. On a network you do not trust, such
+as public Wi-Fi, choose **Compare fingerprints** instead, which is the stricter check.
 
 With automatic clipboard synchronization, everything you copy is sent to the connected computers,
 passwords included. To turn it off, run `mousehole cli clipboard-sync manual`.
@@ -134,6 +137,7 @@ mousehole cli authorize-key laptop <fingerprint of the other computer>
 mousehole cli add-client --hostname laptop       # prints an id, such as 0
 mousehole cli set-position 0 right
 mousehole cli activate 0
+mousehole cli set-pointer-speed 150 --id 0       # if the pointer is too slow there
 
 mousehole cli send-files photo.jpg notes.txt     # to all connected computers
 mousehole cli lock-all                           # lock this screen and theirs
@@ -151,7 +155,7 @@ Mousehole saves its settings in `config.toml`:
 - Linux and macOS: `~/.config/mousehole/`
 - Windows: `%LOCALAPPDATA%\mousehole\`
 
-The window changes the port, the computers and the authorizations. The other options are set in the
+The window changes the port, the pointer speeds, the computers and the authorizations. The other options are set in the
 file, for example other keys for returning control (`release_bind`, `return_bind`), a confirmation
 before files are accepted (`accept_files`), and commands that run when the pointer enters or leaves a
 computer. The example [`config.toml`](config.toml) explains every option.

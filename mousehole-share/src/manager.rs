@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use crate::clipboard::Clipboard;
 use crate::clipboard_sync::ClipboardSyncMode;
 use crate::data_plane::{self, Settings};
-use crate::protocol::EdgePosition;
+use crate::protocol::{DataMsg, EdgePosition, PointerScale};
 
 #[derive(Debug, Clone)]
 pub enum ShareEvent {
@@ -65,6 +65,18 @@ pub enum ShareEvent {
         fingerprint: String,
         pos: EdgePosition,
         changed_at: u64,
+    },
+    /// see [`DataMsg::PointerSpeed`]
+    PointerSpeedReceived {
+        fingerprint: String,
+        of_sender: bool,
+        percent: u16,
+        changed_at: u64,
+    },
+    /// see [`DataMsg::PointerScale`]
+    PointerScaleReceived {
+        fingerprint: String,
+        scale: PointerScale,
     },
     /// a batch from [`ShareEvent::IncomingFilesPending`] can no longer be accepted
     FileOfferExpired {
@@ -134,8 +146,8 @@ pub enum ShareCmd {
     RemoveShelfItem(u64),
     PinShelfItem(u64, bool),
     ClearShelf,
-    SendReciprocalPosition(String, EdgePosition),
-    SendPositionClaim(String, EdgePosition, u64),
+    /// send a small message to one peer, or drop it if the peer is not connected
+    SendTo(String, DataMsg),
     Shutdown,
 }
 
@@ -293,14 +305,42 @@ impl ShareManager {
     /// [opposite](EdgePosition::opposite) of where that peer sits on ours. A peer that is not
     /// connected does not learn about it later.
     pub fn send_reciprocal_position(&self, fingerprint: String, pos: EdgePosition) {
-        self.send(ShareCmd::SendReciprocalPosition(fingerprint, pos));
+        self.send(ShareCmd::SendTo(
+            fingerprint,
+            DataMsg::ReciprocalPosition(pos),
+        ));
     }
 
     /// Tell a connected peer where this computer wants to sit on its screen, and when that was
     /// chosen. Does nothing for a peer that is not connected: the claim is sent again when it
     /// connects.
     pub fn send_position_claim(&self, fingerprint: String, pos: EdgePosition, changed_at: u64) {
-        self.send(ShareCmd::SendPositionClaim(fingerprint, pos, changed_at));
+        let msg = DataMsg::PositionClaim {
+            edge: pos,
+            changed_at,
+        };
+        self.send(ShareCmd::SendTo(fingerprint, msg));
+    }
+
+    /// Tell a connected peer the pointer speed of this computer (`of_sender`) or its own one.
+    pub fn send_pointer_speed(
+        &self,
+        fingerprint: String,
+        of_sender: bool,
+        percent: u16,
+        changed_at: u64,
+    ) {
+        let msg = DataMsg::PointerSpeed {
+            of_sender,
+            percent,
+            changed_at,
+        };
+        self.send(ShareCmd::SendTo(fingerprint, msg));
+    }
+
+    /// Tell a connected peer how this computer measures pointer movement.
+    pub fn send_pointer_scale(&self, fingerprint: String, scale: PointerScale) {
+        self.send(ShareCmd::SendTo(fingerprint, DataMsg::PointerScale(scale)));
     }
 
     /// Wait for the next event. Never returns after [`Self::terminate`].

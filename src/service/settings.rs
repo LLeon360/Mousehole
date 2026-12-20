@@ -26,6 +26,8 @@ impl Service {
                 port: c.port,
                 pos: c.pos,
                 pos_changed_at: c.pos_changed_at,
+                pointer_speed: c.pointer_speed,
+                pointer_speed_changed_at: c.pointer_speed_changed_at,
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
@@ -42,7 +44,12 @@ impl Service {
 
     /// Apply the configuration file after the user has edited it.
     pub(super) fn handle_config_change(&mut self) {
+        // First, because some of the steps below save the configuration, which would otherwise
+        // write the previous authorizations over the edited ones.
+        self.replace_authorized_keys(self.config.authorized_fingerprints());
+        let mut previous_speeds = HashSet::new();
         for h in self.client_manager.registered_clients() {
+            previous_speeds.extend(self.client_manager.pointer_speed(h));
             self.remove_client(h);
         }
         for c in self.config.clients() {
@@ -51,14 +58,22 @@ impl Service {
             let (c, s) = self.client_manager.get_state(handle).unwrap();
             self.notify_frontend(FrontendEvent::Created(handle, c, s));
         }
+        let speeds_edited = self.note_edited_speeds(&previous_speeds);
         self.activate_configured_clients();
         self.update_data_connected();
 
         self.capture.set_release_bind(self.config.release_bind());
         self.capture.set_return_bind(self.config.return_bind());
-        self.replace_authorized_keys(self.config.authorized_fingerprints());
         self.share
             .set_clipboard_sync_mode(clipboard_sync_mode(self.config.clipboard_auto_sync()));
+        for fingerprint in self.share_peers.keys().cloned().collect::<Vec<_>>() {
+            self.send_pointer_speeds(&fingerprint);
+        }
+        self.update_pointer_suggestions();
+        // Only if necessary, because saving removes the user's comments from the file.
+        if speeds_edited {
+            self.save_config();
+        }
         self.sync_frontend();
     }
 

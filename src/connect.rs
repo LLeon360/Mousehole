@@ -302,6 +302,12 @@ impl ClientConnections {
         clients.active_addr(handle).is_some() && clients.alive(handle) == Some(false)
     }
 
+    /// By how much movement for the client has to be multiplied, see
+    /// [`ClientManager::pointer_factor`].
+    pub(crate) fn pointer_factor(&self, handle: ClientHandle) -> f64 {
+        self.shared.client_manager.pointer_factor(handle)
+    }
+
     /// Send an event to a client. If there is no connection yet, the event is
     /// dropped, connecting starts in the background and [`ConnectionError::Connecting`]
     /// is returned.

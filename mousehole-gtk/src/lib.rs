@@ -18,6 +18,8 @@ mod macos_privacy;
 #[cfg(target_os = "macos")]
 mod macos_status_item;
 mod pairing;
+mod pending_edit;
+mod pointer_speed_row;
 mod theme;
 mod tour;
 #[cfg(target_os = "linux")]

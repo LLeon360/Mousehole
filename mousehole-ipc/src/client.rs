@@ -68,6 +68,13 @@ impl Display for Position {
     }
 }
 
+/// Each computer has one pointer speed, in percent, and every computer that knows it has the same
+/// number for it. Movement sent from A to B is multiplied by the speed of B and divided by that of
+/// A, so the way back undoes the way there, and any pair out of several computers fits together.
+pub const DEFAULT_POINTER_SPEED: u16 = 100;
+/// The slowest and the fastest pointer speed that can be chosen.
+pub const POINTER_SPEED_RANGE: std::ops::RangeInclusive<u16> = 10..=1000;
+
 /// The settings of a client, as saved in the configuration file.
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -81,6 +88,10 @@ pub struct ClientConfig {
     /// When the user last chose `pos`, in milliseconds since the Unix epoch, or 0 if never.
     /// Two computers that disagree on their layout keep the newer choice.
     pub pos_changed_at: u64,
+    /// The pointer speed of the client in percent, see [`DEFAULT_POINTER_SPEED`].
+    pub pointer_speed: u16,
+    /// When the user last chose `pointer_speed`, like `pos_changed_at`. The newer choice wins.
+    pub pointer_speed_changed_at: u64,
     /// shell command to run when the pointer enters the client
     pub cmd: Option<String>,
     /// shell command to run when the pointer leaves the client
@@ -98,6 +109,8 @@ impl Default for ClientConfig {
             fix_ips: Default::default(),
             pos: Default::default(),
             pos_changed_at: 0,
+            pointer_speed: DEFAULT_POINTER_SPEED,
+            pointer_speed_changed_at: 0,
             cmd: None,
             leave_cmd: None,
             fingerprint: None,
@@ -129,4 +142,8 @@ pub struct ClientState {
     /// Short commit hash of the build the client runs, used to warn when the two computers run
     /// different versions. `None` until the client has reported it.
     pub peer_commit: Option<[u8; 8]>,
+    /// The `pointer_speed` with which the pointer should move as far on the screen of the client
+    /// as on this one. Only offered to the user, never applied without being asked. `None` if
+    /// it cannot be estimated.
+    pub suggested_pointer_speed: Option<u16>,
 }
