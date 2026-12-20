@@ -9,6 +9,7 @@
 //! - `pairing`: discovered computers and authorized certificates
 //! - `data_plane`: the connections for the clipboard and files
 //! - `pointer_speed`: how fast the pointer is on each computer
+//! - `shortcuts`: moving control with the keyboard, and game mode
 //! - `settings`: saving and reloading the configuration file
 
 use crate::{
@@ -17,7 +18,7 @@ use crate::{
     config::{AcceptFiles, Config},
     connect::{ClientConnections, ConnectFailure},
     crypto,
-    discovery::Discovery,
+    discovery::{ANNOUNCE_INTERVAL, Discovery},
     dns::DnsResolver,
     emulation::Emulation,
     listen::PeerListener,
@@ -27,7 +28,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use log;
 use mousehole_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, ShelfItem, Status,
+    IpcListenerCreationError, ShelfItem, Shortcut, Status,
 };
 use mousehole_share::ShareManager;
 use std::{
@@ -38,7 +39,10 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::{signal, sync::Notify};
+use tokio::{
+    signal,
+    sync::{Notify, mpsc::UnboundedReceiver},
+};
 
 mod clients;
 mod control;
@@ -48,6 +52,7 @@ mod pairing;
 mod pointer_speed;
 mod pointer_suggestion;
 mod settings;
+mod shortcuts;
 
 use incoming::Incoming;
 use pointer_suggestion::PointerScales;
@@ -103,6 +108,13 @@ pub struct Service {
     emulation_status: Status,
     /// whether the pointer may cross to other computers
     switching_enabled: bool,
+    /// the shortcuts that the user presses
+    shortcut_rx: UnboundedReceiver<Shortcut>,
+    /// see [`FrontendRequest::PauseShortcuts`]
+    shortcuts_paused: bool,
+    /// The shortcut for this computer before the last change, to notice when the user edits it in
+    /// the configuration file.
+    previous_home_shortcut: Option<Shortcut>,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -113,6 +125,8 @@ pub struct Service {
     /// The pointer speeds that the connected peers sent for themselves, by fingerprint. Also kept
     /// for a peer that is not a client, because it may become one.
     peer_speeds: HashMap<String, pointer_speed::TimedSpeed>,
+    /// The shortcuts that the connected peers sent for themselves, like `peer_speeds`.
+    peer_shortcuts: HashMap<String, shortcuts::TimedShortcut>,
     /// the addresses being dialed for a data connection for each active client
     share_dialed: HashMap<ClientHandle, HashSet<SocketAddr>>,
     /// when a peer last made this computer lock its screen
@@ -142,6 +156,7 @@ impl Service {
         for client in config.clients() {
             client_manager.add_with_config(client);
         }
+        client_manager.assign_shortcuts(&config.shortcuts());
         client_manager.set_own_pointer_speed(config.pointer_speed());
 
         // load certificate
@@ -174,11 +189,13 @@ impl Service {
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
+        let (shortcut_tx, shortcut_rx) = tokio::sync::mpsc::unbounded_channel();
         let capture = Capture::new(
             capture_backend,
             conn,
             config.release_bind(),
             config.return_bind(),
+            shortcut_tx,
         );
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
@@ -232,11 +249,15 @@ impl Service {
             capture_status: Default::default(),
             emulation_status: Default::default(),
             switching_enabled: true,
+            shortcut_rx,
+            shortcuts_paused: false,
+            previous_home_shortcut: None,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             share_peers: Default::default(),
             peer_speeds: Default::default(),
+            peer_shortcuts: Default::default(),
             last_peer_lock: None,
             shelf: Default::default(),
             active_control: None,
@@ -253,9 +274,14 @@ impl Service {
 
     pub async fn run(&mut self) -> Result<(), ServiceError> {
         self.activate_configured_clients();
+        self.update_shortcuts();
 
         let mut resolve_retry = tokio::time::interval(RESOLVE_RETRY_INTERVAL);
         resolve_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut announce = tokio::time::interval(ANNOUNCE_INTERVAL);
+        announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        announce.reset(); // `Discovery::new` did it the first time
 
         // Waited for across all iterations, because a signal that arrives while an event is handled
         // would be lost otherwise.
@@ -268,10 +294,14 @@ impl Service {
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
+                shortcut = self.shortcut_rx.recv() => {
+                    self.handle_shortcut(shortcut.expect("channel closed"))
+                }
                 event = self.share.event() => self.handle_share_event(event),
                 handle = self.alive_rx.recv() => self.broadcast_client(handle.expect("channel closed")),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 event = self.discovery.event() => self.handle_discovery_event(event),
+                _ = announce.tick() => self.discovery.announce_again(),
                 _ = resolve_retry.tick() => {
                     self.retry_unresolved_clients();
                     self.refresh_pointer_scale();
@@ -349,10 +379,17 @@ impl Service {
             FrontendRequest::SetPointerSpeed(handle, percent) => {
                 self.set_pointer_speed(handle, percent)
             }
+            FrontendRequest::SetShortcuts(settings) => self.set_shortcuts(settings),
+            FrontendRequest::SetClientShortcut(handle, shortcut) => {
+                self.set_client_shortcut(handle, shortcut)
+            }
+            FrontendRequest::PauseShortcuts(paused) => self.pause_shortcuts(paused),
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => {
                 // a window that was just opened has not shown the message yet
                 self.reported_certificates.clear();
+                // the one before may have been closed while the user was choosing a shortcut
+                self.pause_shortcuts(false);
                 self.sync_frontend()
             }
             FrontendRequest::RemoveAuthorizedKey(key) => {
@@ -433,6 +470,7 @@ impl Service {
             self.public_key_fingerprint.clone(),
         ));
         self.notify_frontend(FrontendEvent::PointerSpeed(self.config.pointer_speed()));
+        self.notify_frontend(FrontendEvent::Shortcuts(self.config.shortcuts()));
         self.notify_authorized_keys();
         self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
         self.notify_control_status();

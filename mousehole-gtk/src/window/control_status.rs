@@ -7,6 +7,7 @@ use gtk::gio;
 use mousehole_ipc::ClientHandle;
 
 use super::{Window, wrapping_toast};
+use crate::shortcut_button::shortcut_label;
 
 /// Sending a notification with the id of an earlier one replaces it.
 const CONTROL_NOTIFICATION_ID: &str = "mousehole-control-remote";
@@ -37,7 +38,8 @@ impl Window {
 
         let name = self.control_target_name(handle);
         let bind = release_bind.unwrap_or_else(|| "the release shortcut".to_string());
-        let msg = format!("Controlling {name}. Press {bind} to return.");
+        let shortcut = shortcut_label(&bind);
+        let msg = format!("Controlling {name}. Press {shortcut} to return.");
 
         let toast = wrapping_toast(&msg);
         toast.set_timeout(0); // stay until dismissed

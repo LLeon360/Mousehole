@@ -1,5 +1,6 @@
 //! The icon in the notification area of Windows. Mousehole keeps running behind it when the
-//! window is closed, and it shows whether another computer is being controlled.
+//! window is closed, and it shows whether another computer is being controlled and whether game
+//! mode is on.
 //!
 //! An icon cannot take dropped files on Windows, and desktop notifications do not work well there.
 //! A small window next to the icon, the [`Card`], does both.
@@ -16,21 +17,23 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::glib::{self, clone};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use self::card::{Card, CardEvent, Content};
-use super::ControlTarget;
 use super::drag::{Action, DragWatcher, Pointer};
 use super::placement::Rect;
+use super::{ControlTarget, GameMode};
 use crate::file_actions::file_count;
 use crate::window::Window;
 
 const ICON: &[u8] = include_bytes!("../../resources/tray.png");
 const ICON_CONTROLLING: &[u8] = include_bytes!("../../resources/tray-controlling.png");
+const ICON_GAME_MODE: &[u8] = include_bytes!("../../resources/tray-game-mode.png");
 
 const OPEN: &str = "open";
 const SEND_FILES: &str = "send-files";
+const GAME_MODE: &str = "game-mode";
 const QUIT: &str = "quit";
 
 /// Windows cuts off a tooltip after this many UTF-16 units.
@@ -57,6 +60,7 @@ thread_local! {
 enum TrayAction {
     Open,
     SendFiles,
+    ToggleGameMode,
     Quit,
 }
 
@@ -75,10 +79,12 @@ enum Shown {
 
 struct Tray {
     icon: TrayIcon,
+    game_mode_item: CheckMenuItem,
     /// `None` if it could not be created. The icon and its menu work without it.
     card: Option<Card>,
     window: glib::WeakRef<Window>,
     remote: RefCell<ControlTarget>,
+    game_mode: RefCell<Option<GameMode>>,
     shown: Cell<Option<Shown>>,
     content: RefCell<Content>,
     /// Counts what the card showed, so that a timer does not close something newer.
@@ -93,8 +99,8 @@ struct Tray {
 /// Show the icon, and let the window close to it. Without an icon, closing the window quits.
 pub fn setup(app: &adw::Application, window: &Window) {
     let (actions_tx, actions_rx) = async_channel::unbounded();
-    let icon = match create(actions_tx) {
-        Ok(icon) => icon,
+    let (icon, game_mode_item) = match create(actions_tx) {
+        Ok(created) => created,
         Err(e) => {
             log::warn!("no icon in the notification area, closing the window will quit: {e}");
             return;
@@ -107,9 +113,11 @@ pub fn setup(app: &adw::Application, window: &Window) {
     let has_card = card.is_some();
     TRAY.set(Some(Rc::new(Tray {
         icon,
+        game_mode_item,
         card,
         window: window.downgrade(),
         remote: RefCell::default(),
+        game_mode: RefCell::default(),
         shown: Cell::new(None),
         content: RefCell::default(),
         shown_count: Cell::new(0),
@@ -142,6 +150,14 @@ pub fn setup(app: &adw::Application, window: &Window) {
                         Some(tray) if tray.card.is_some() => tray.open_area(Shown::MenuArea),
                         _ => window.present(),
                     },
+                    TrayAction::ToggleGameMode => {
+                        window.toggle_game_mode();
+                        // Windows has already changed the check mark. Show the real state until
+                        // the daemon confirms the new one.
+                        if let Some(tray) = tray() {
+                            tray.game_mode_item.set_checked(window.game_mode());
+                        }
+                    }
                     TrayAction::Quit => app.quit(),
                 }
             }
@@ -175,11 +191,15 @@ fn tray() -> Option<Rc<Tray>> {
     TRAY.with_borrow(Clone::clone)
 }
 
-fn create(actions: async_channel::Sender<TrayAction>) -> Result<TrayIcon, Box<dyn Error>> {
+fn create(
+    actions: async_channel::Sender<TrayAction>,
+) -> Result<(TrayIcon, CheckMenuItem), Box<dyn Error>> {
+    let game_mode_item = CheckMenuItem::with_id(GAME_MODE, "Game mode", true, false, None);
     let menu = Menu::new();
     menu.append_items(&[
         &MenuItem::with_id(OPEN, "Open Mousehole", true, None),
         &MenuItem::with_id(SEND_FILES, "Send files…", true, None),
+        &game_mode_item,
         &PredefinedMenuItem::separator(),
         &MenuItem::with_id(QUIT, "Quit Mousehole", true, None),
     ])?;
@@ -191,6 +211,7 @@ fn create(actions: async_channel::Sender<TrayAction>) -> Result<TrayIcon, Box<dy
             let action = match event.id().as_ref() {
                 OPEN => TrayAction::Open,
                 SEND_FILES => TrayAction::SendFiles,
+                GAME_MODE => TrayAction::ToggleGameMode,
                 QUIT => TrayAction::Quit,
                 _ => return,
             };
@@ -210,11 +231,11 @@ fn create(actions: async_channel::Sender<TrayAction>) -> Result<TrayIcon, Box<dy
 
     let tray = TrayIconBuilder::new()
         .with_icon(decode(ICON)?)
-        .with_tooltip(tooltip(None))
+        .with_tooltip(tooltip(None, None))
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()?;
-    Ok(tray)
+    Ok((tray, game_mode_item))
 }
 
 /// Update the icon, and open or close the note that says how to return. Does nothing if there is
@@ -222,6 +243,15 @@ fn create(actions: async_channel::Sender<TrayAction>) -> Result<TrayIcon, Box<dy
 pub fn set_remote(remote: ControlTarget) {
     if let Some(tray) = tray() {
         tray.set_remote(remote);
+    }
+}
+
+pub fn set_game_mode(game_mode: Option<GameMode>) {
+    if let Some(tray) = tray() {
+        tray.game_mode_item.set_checked(game_mode.is_some());
+        if tray.game_mode.replace(game_mode.clone()) != game_mode {
+            tray.refresh_icon();
+        }
     }
 }
 
@@ -238,17 +268,7 @@ impl Tray {
             return;
         }
         self.remote.replace(remote.clone());
-        let icon = if remote.is_some() {
-            ICON_CONTROLLING
-        } else {
-            ICON
-        };
-        let updated = decode(icon)
-            .and_then(|icon| Ok(self.icon.set_icon(Some(icon))?))
-            .and_then(|()| Ok(self.icon.set_tooltip(Some(tooltip(remote.as_ref())))?));
-        if let Err(e) = updated {
-            log::warn!("could not update the icon in the notification area: {e}");
-        }
+        self.refresh_icon();
 
         match remote {
             Some(remote) if crate::prefs::return_hint_enabled() => {
@@ -259,6 +279,28 @@ impl Tray {
             Some(_) => self.hide(),
             None if self.shown.get() == Some(Shown::ReturnNote) => self.hide(),
             None => {}
+        }
+    }
+
+    /// Show in the icon and its tooltip what is controlled and whether game mode is on.
+    fn refresh_icon(&self) {
+        let (remote, game_mode) = (
+            self.remote.borrow().clone(),
+            self.game_mode.borrow().clone(),
+        );
+        let icon = if remote.is_some() {
+            ICON_CONTROLLING
+        } else if game_mode.is_some() {
+            ICON_GAME_MODE
+        } else {
+            ICON
+        };
+        let text = tooltip(remote.as_ref(), game_mode.as_ref());
+        let updated = decode(icon)
+            .and_then(|icon| Ok(self.icon.set_icon(Some(icon))?))
+            .and_then(|()| Ok(self.icon.set_tooltip(Some(text))?));
+        if let Err(e) = updated {
+            log::warn!("could not update the icon in the notification area: {e}");
         }
     }
 
@@ -415,8 +457,12 @@ fn control_text((name, bind): &(String, String)) -> String {
     format!("Controlling {short}{dots}\nPress {bind} to return")
 }
 
-fn tooltip(remote: Option<&(String, String)>) -> String {
-    let text = remote.map_or_else(|| "Mousehole".to_string(), control_text);
+fn tooltip(remote: Option<&(String, String)>, game_mode: Option<&GameMode>) -> String {
+    let text = match (remote, game_mode) {
+        (Some(remote), _) => control_text(remote),
+        (None, Some(game_mode)) => game_mode.text(),
+        (None, None) => "Mousehole".to_string(),
+    };
     cut_off(&text, MAX_TOOLTIP).to_string()
 }
 
@@ -436,28 +482,41 @@ mod tests {
 
     #[test]
     fn icons_can_be_decoded() {
-        for png in [ICON, ICON_CONTROLLING] {
+        for png in [ICON, ICON_CONTROLLING, ICON_GAME_MODE] {
             decode(png).unwrap();
         }
     }
 
     #[test]
     fn tooltip_names_the_controlled_computer_and_fits() {
-        assert_eq!(tooltip(None), "Mousehole");
+        assert_eq!(tooltip(None, None), "Mousehole");
         let remote = ("laptop".to_string(), "LeftCtrl+LeftAlt".to_string());
         assert_eq!(
-            tooltip(Some(&remote)),
+            tooltip(Some(&remote), None),
             "Controlling laptop\nPress LeftCtrl+LeftAlt to return"
         );
         let long = ("💻".repeat(100), "x".repeat(200));
-        assert!(tooltip(Some(&long)).encode_utf16().count() <= MAX_TOOLTIP);
+        assert!(tooltip(Some(&long), None).encode_utf16().count() <= MAX_TOOLTIP);
+    }
+
+    #[test]
+    fn tooltip_shows_game_mode_unless_another_computer_is_controlled() {
+        let game_mode = GameMode {
+            shortcut: Some("Ctrl+Alt+0".to_string()),
+        };
+        assert_eq!(
+            tooltip(None, Some(&game_mode)),
+            "Game mode is on. Press Ctrl+Alt+0 to turn it off."
+        );
+        let remote = ("laptop".to_string(), "Ctrl+Alt+1".to_string());
+        assert!(tooltip(Some(&remote), Some(&game_mode)).starts_with("Controlling laptop"));
     }
 
     #[test]
     fn a_long_name_leaves_room_for_the_shortcut() {
         let bind = "LeftCtrl+LeftShift+LeftMeta+LeftAlt";
         for name in ["n".repeat(100), "💻".repeat(100)] {
-            let text = tooltip(Some(&(name, bind.to_string())));
+            let text = tooltip(Some(&(name, bind.to_string())), None);
             assert!(text.ends_with("…\nPress LeftCtrl+LeftShift+LeftWin+LeftAlt to return"));
         }
     }

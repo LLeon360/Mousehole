@@ -80,6 +80,13 @@ pub enum ShareEvent {
         percent: u16,
         changed_at: u64,
     },
+    /// see [`DataMsg::Shortcut`]
+    ShortcutReceived {
+        fingerprint: String,
+        of_sender: bool,
+        shortcut: String,
+        changed_at: u64,
+    },
     /// see [`DataMsg::PointerScale`]
     PointerScaleReceived {
         fingerprint: String,
@@ -340,6 +347,22 @@ impl ShareManager {
         let msg = DataMsg::PointerSpeed {
             of_sender,
             percent,
+            changed_at,
+        };
+        self.send(ShareCmd::SendTo(fingerprint, msg));
+    }
+
+    /// Tell a connected peer the shortcut for this computer (`of_sender`) or for itself.
+    pub fn send_shortcut(
+        &self,
+        fingerprint: String,
+        of_sender: bool,
+        shortcut: String,
+        changed_at: u64,
+    ) {
+        let msg = DataMsg::Shortcut {
+            of_sender,
+            shortcut,
             changed_at,
         };
         self.send(ShareCmd::SendTo(fingerprint, msg));

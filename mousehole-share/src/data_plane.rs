@@ -261,6 +261,16 @@ impl DataPlane {
                 percent,
                 changed_at,
             }),
+            DataMsg::Shortcut {
+                of_sender,
+                shortcut,
+                changed_at,
+            } => self.emit(ShareEvent::ShortcutReceived {
+                fingerprint,
+                of_sender,
+                shortcut,
+                changed_at,
+            }),
             DataMsg::PointerScale(scale) => {
                 self.emit(ShareEvent::PointerScaleReceived { fingerprint, scale })
             }

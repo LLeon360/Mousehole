@@ -15,8 +15,10 @@ is encrypted. There is no account and no server.
   <img src="screenshots/connections.png" alt="The Mousehole window, with a second computer placed to the right of this one" width="720">
 </p>
 
-- **Keyboard and mouse:** cross to another computer at any edge of the screen, or suspend that while
-  you play a full-screen game.
+- **Keyboard and mouse:** cross to another computer at any edge of the screen.
+- **Shortcuts:** every computer has a number. Press Ctrl+Alt and the number, for example Ctrl+Alt+1, to
+  go to it without moving the mouse there. **Game mode** (Ctrl+Alt+0) keeps your mouse on this
+  computer, keeps other computers from controlling it, and leaves the other shortcuts to the game. You can change them or turn them off in the settings.
 - **Clipboard:** text and images that you copy on one computer can be pasted on the others. You can
   also send the clipboard only when you ask for it.
 - **Files:** drop files on a computer under **Connections**, and paste them in the file manager of that
@@ -147,10 +149,11 @@ Mousehole saves its settings in `config.toml`:
 - Linux and macOS: `~/.config/mousehole/`
 - Windows: `%LOCALAPPDATA%\mousehole\`
 
-The window changes the port, the pointer speeds, the computers and the authorizations. The other
-options are set in the file, for example other keys for returning control (`release_bind`,
-`return_bind`), a confirmation before files are accepted (`accept_files`), and commands that run when
-the pointer enters or leaves a computer. The example [`config.toml`](config.toml) explains every option.
+The window changes the port, the pointer speeds, the shortcuts, the computers and the
+authorizations. The other options are set in the file, for example other keys for returning control
+(`release_bind`, `return_bind`), a confirmation before files are accepted (`accept_files`), and
+commands that run when the pointer enters or leaves a computer. The example
+[`config.toml`](config.toml) explains every option.
 
 ## Supported systems
 
@@ -165,6 +168,10 @@ the pointer enters or leaves a computer. The example [`config.toml`](config.toml
 
 Known problems:
 
+- **Linux:** shortcuts only work while another computer is being controlled. They can return from it
+  or go on to a third one, but not start from this computer.
+- **macOS:** shortcuts do not work while a password field is selected, because macOS hides the keyboard
+  from other programs then.
 - **Windows:** the pointer is invisible while the computer is being controlled if no mouse is
   connected to it.
 - **macOS:** locking all computers may only turn off the display of a Mac. It is locked if the system

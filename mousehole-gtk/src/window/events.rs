@@ -27,6 +27,7 @@ impl Window {
             FrontendEvent::CaptureStatus(s) => self.set_capture(s.into()),
             FrontendEvent::EmulationStatus(s) => self.set_emulation(s.into()),
             FrontendEvent::SwitchingEnabled(enabled) => self.set_switching_enabled(enabled),
+            FrontendEvent::Shortcuts(settings) => self.set_shortcuts(settings),
             FrontendEvent::PointerSpeed(percent) => {
                 self.imp().own_pointer_speed.show_speed(percent)
             }
@@ -128,6 +129,9 @@ fn device_lost_message(name: &str, reason: DeviceLostReason) -> String {
             "{name} is not accepting input, so control is back on this computer. If it is \
              a Mac, check its Accessibility permission."
         ),
+        DeviceLostReason::GameMode => {
+            format!("{name} is in game mode, so the mouse and keyboard stay on this computer")
+        }
         DeviceLostReason::Disconnected => {
             format!("Lost the connection to {name}, so control is back on this computer")
         }

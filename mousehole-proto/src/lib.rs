@@ -77,6 +77,10 @@ pub enum ProtoEvent {
     /// The short commit hash of the sender's build in ASCII, used to warn about different
     /// versions. The connecting side sends it once and the listening side answers with its own.
     Hello { commit: [u8; 8] },
+    /// Whether the controlled computer is in game mode, in which it takes no input from others. Sent
+    /// before each `Pong(false)` while it is, and once when it ends. It only explains the
+    /// `Pong(false)`, so it does no harm if it is lost or not understood.
+    GameMode(bool),
 }
 
 impl Display for ProtoEvent {
@@ -98,6 +102,7 @@ impl Display for ProtoEvent {
                 let s = std::str::from_utf8(commit).unwrap_or("????????");
                 write!(f, "Hello({s})")
             }
+            ProtoEvent::GameMode(on) => write!(f, "GameMode({on})"),
         }
     }
 }
@@ -118,6 +123,7 @@ pub enum EventType {
     Leave,
     Ack,
     Hello,
+    GameMode,
 }
 
 impl ProtoEvent {
@@ -141,6 +147,7 @@ impl ProtoEvent {
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
+            ProtoEvent::GameMode(_) => EventType::GameMode,
         }
     }
 }
@@ -202,6 +209,7 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 }
                 Ok(Self::Hello { commit })
             }
+            EventType::GameMode => Ok(Self::GameMode(decode_u8(&mut buf)? != 0)),
         }
     }
 }
@@ -263,6 +271,7 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
+                ProtoEvent::GameMode(on) => encode_u8(buf, len, on as u8),
                 ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
                 ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
@@ -324,7 +333,7 @@ mod tests {
     fn messages_keep_their_encoding() {
         let pointer = |event| ProtoEvent::Input(InputEvent::Pointer(event));
         let keyboard = |event| ProtoEvent::Input(InputEvent::Keyboard(event));
-        let messages: [(ProtoEvent, &[u8]); 12] = [
+        let messages: [(ProtoEvent, &[u8]); 13] = [
             (
                 pointer(PointerEvent::Motion {
                     time: 0x01020304,
@@ -388,6 +397,7 @@ mod tests {
                 },
                 b"\x0bc3b5d20f",
             ),
+            (ProtoEvent::GameMode(true), &[12, 1]),
         ];
         for (message, bytes) in messages {
             let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = message.into();

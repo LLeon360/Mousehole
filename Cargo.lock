@@ -2225,6 +2225,8 @@ dependencies = [
  "glib-build-tools",
  "gtk4",
  "hostname",
+ "input-event",
+ "keycode",
  "ksni",
  "libadwaita",
  "log",
@@ -2241,6 +2243,7 @@ name = "mousehole-ipc"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "input-event",
  "log",
  "serde",
  "serde_json",

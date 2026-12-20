@@ -17,6 +17,7 @@ mod received_files;
 mod send_files;
 mod send_help;
 mod shelf;
+mod shortcuts;
 mod speed_offer;
 mod tour;
 
@@ -57,48 +58,70 @@ impl Window {
         };
     }
 
-    /// Add the action behind the "Suspend switching" menu item.
+    /// Add the action behind the "Game mode" menu item.
     ///
     /// The menu shows the state that the daemon reports, which
     /// [`set_switching_enabled`](Self::set_switching_enabled) applies. The handler only
     /// sends the request.
     fn setup_switching_action(&self) {
-        let action =
-            gio::SimpleAction::new_stateful("suspend-switching", None, &false.to_variant());
+        let action = gio::SimpleAction::new_stateful("game-mode", None, &false.to_variant());
         action.connect_change_state(clone!(
             #[weak(rename_to = window)]
             self,
             move |_action, requested| {
-                let suspended = requested.and_then(|s| s.get::<bool>()).unwrap_or(false);
-                window.request(FrontendRequest::SetSwitchingEnabled(!suspended));
+                let game_mode = requested.and_then(|s| s.get::<bool>()).unwrap_or(false);
+                window.request(FrontendRequest::SetSwitchingEnabled(!game_mode));
             }
         ));
         self.add_action(&action);
     }
 
-    /// Show the daemon's switching state in the menu. Only a change shows a toast,
+    /// Whether game mode is on, as far as the daemon has said.
+    pub(crate) fn game_mode(&self) -> bool {
+        self.lookup_action("game-mode")
+            .and_then(|action| action.state())
+            .and_then(|state| state.get::<bool>())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn toggle_game_mode(&self) {
+        // The request is the other way round: switching is possible while game mode is off.
+        self.request(FrontendRequest::SetSwitchingEnabled(self.game_mode()));
+    }
+
+    /// Show the daemon's switching state in the menu and at the tray icon. Only a change shows a toast,
     /// because the daemon also reports the state when a window connects.
     fn set_switching_enabled(&self, enabled: bool) {
         let Some(action) = self
-            .lookup_action("suspend-switching")
+            .lookup_action("game-mode")
             .and_downcast::<gio::SimpleAction>()
         else {
             return;
         };
-        let suspended = !enabled;
-        let was_suspended = action
-            .state()
-            .and_then(|s| s.get::<bool>())
-            .unwrap_or(false);
-        if suspended == was_suspended {
+        let game_mode = !enabled;
+        if game_mode == self.game_mode() {
             return;
         }
-        action.set_state(&suspended.to_variant());
-        self.show_toast(if enabled {
-            "Switching resumed"
+        action.set_state(&game_mode.to_variant());
+        crate::tray::set_game_mode(game_mode, self.game_mode_shortcut());
+        let message = if game_mode {
+            match self.game_mode_shortcut() {
+                Some(shortcut) => format!(
+                    "Game mode is on. Your mouse stays on this computer, and other computers cannot \
+                     control it. Press {shortcut} to turn it off."
+                ),
+                None => "Game mode is on. Your mouse stays on this computer, and other computers \
+                         cannot control it."
+                    .to_string(),
+            }
         } else {
-            "Switching suspended. The mouse stays on this computer."
-        });
+            "Game mode is off".to_string()
+        };
+        self.show_toast(&message);
+        // After the shortcut was pressed, another program is in front.
+        if !self.is_active() {
+            self.notify_desktop("mousehole-game-mode", &message);
+        }
     }
 
     fn setup_lock_all_action(&self) {

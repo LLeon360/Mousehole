@@ -125,7 +125,7 @@ name = "Mousehole"
 icon = ["target/icon.icns", "target/icon.svg"]
 identifier = "dev.leonliu.Mousehole"
 deb_depends = [ "libadwaita-1-0" ]
-resources = ["target/menubar-template.png"]
+resources = ["target/menubar-template.png", "target/menubar-game-mode.png"]
 
 [package.metadata.bundle.osx]
 info_plist_exts = ["build-aux/macos-lsui-element.plist"]

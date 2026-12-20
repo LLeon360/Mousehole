@@ -1,7 +1,7 @@
 //! Saving and reloading the configuration file.
 
 use super::Service;
-use crate::config::{ConfigChange, ConfigClient};
+use crate::config::{ConfigChange, ConfigClient, ShortcutChoice};
 use mousehole_ipc::FrontendEvent;
 use mousehole_share::ClipboardSyncMode;
 use std::collections::HashSet;
@@ -32,6 +32,8 @@ impl Service {
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
                 fingerprint: c.fingerprint,
+                shortcut: Some(ShortcutChoice(c.shortcut)),
+                shortcut_changed_at: c.shortcut_changed_at,
             })
             .collect();
         self.config.set_clients(clients);
@@ -56,16 +58,24 @@ impl Service {
         if change == ConfigChange::Problem {
             return self.notify_config_problem();
         }
+        let previous_home = self.previous_home_shortcut;
         // First, because some of the steps below save the configuration, which would otherwise
         // write the previous authorizations over the edited ones.
         self.replace_authorized_keys(self.config.authorized_fingerprints());
         let mut previous_speeds = HashSet::new();
+        let mut previous_shortcuts = HashSet::new();
         for h in self.client_manager.registered_clients() {
             previous_speeds.extend(self.client_manager.pointer_speed(h));
+            previous_shortcuts.extend(self.client_manager.shortcut(h));
             self.remove_client(h);
         }
-        for c in self.config.clients() {
-            let handle = self.client_manager.add_with_config(c);
+        let clients = self.config.clients().into_iter();
+        let added: Vec<_> = clients
+            .map(|c| self.client_manager.add_with_config(c))
+            .collect();
+        let shortcuts_edited = self.note_edited_shortcuts(previous_home, &previous_shortcuts);
+        self.assign_client_shortcuts();
+        for handle in added {
             log::info!("added client {handle}");
             let (c, s) = self.client_manager.get_state(handle).unwrap();
             self.notify_frontend(FrontendEvent::Created(handle, c, s));
@@ -80,10 +90,11 @@ impl Service {
             .set_clipboard_sync_mode(clipboard_sync_mode(self.config.clipboard_auto_sync()));
         for fingerprint in self.share_peers.keys().cloned().collect::<Vec<_>>() {
             self.send_pointer_speeds(&fingerprint);
+            self.send_shortcuts(&fingerprint);
         }
         self.update_pointer_suggestions();
         // Only if necessary, because saving removes the user's comments from the file.
-        if speeds_edited {
+        if speeds_edited || shortcuts_edited {
             self.save_config();
         }
         self.sync_frontend();

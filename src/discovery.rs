@@ -5,12 +5,23 @@
 //! anything, so this decides nothing about trust: a connection still requires that the user has
 //! authorized the certificate (see [`crate::crypto`]).
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::IpAddr,
+    time::Duration,
+};
 
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 
 /// The name may be at most 15 bytes long (RFC 6763).
 const SERVICE_TYPE: &str = "_mousehole._udp.local.";
+
+/// How often to repeat the announcement. Others forget an address after two minutes, and on some
+/// networks the question whether it is still valid, which they send before that, never arrives.
+pub(crate) const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(45);
+
+/// A label in DNS is at most this many bytes long.
+const MAX_LABEL: usize = 63;
 
 // keys of the TXT records
 const TXT_FINGERPRINT: &str = "fp";
@@ -46,20 +57,57 @@ pub(crate) struct Discovery {
     daemon: Option<ServiceDaemon>,
     events: Option<Receiver<ServiceEvent>>,
     our_fingerprint: String,
-    /// fingerprints by service name, as only the name is known when a service is removed
-    fullname_to_fp: HashMap<String, String>,
+    services: Services,
+    /// found out, but not returned yet
+    pending: VecDeque<DiscoveryEvent>,
+    /// the name to show to the user
+    name: String,
+    /// the name of the service, which is different for every certificate
     instance_name: String,
+    port: u16,
     host_name: String,
     version: String,
 }
 
+/// The fingerprint of each announced service, by the name of the service. Only the name is known
+/// when a service is removed.
+#[derive(Default)]
+struct Services(HashMap<String, String>);
+
+impl Services {
+    /// Returns the fingerprint of a computer that is gone, because another one has its name now.
+    fn found(&mut self, service: String, fingerprint: String) -> Option<String> {
+        let previous = self.0.insert(service, fingerprint)?;
+        self.unless_announced(previous)
+    }
+
+    /// Returns the fingerprint of the computer that is gone.
+    fn removed(&mut self, service: &str) -> Option<String> {
+        let fingerprint = self.0.remove(service)?;
+        self.unless_announced(fingerprint)
+    }
+
+    /// A computer can have two services for a while, for example after an update that names the
+    /// service differently.
+    fn unless_announced(&self, fingerprint: String) -> Option<String> {
+        (!self.0.values().any(|f| *f == fingerprint)).then_some(fingerprint)
+    }
+}
+
+/// Without the fingerprint, two computers with the same hostname, or a computer before and after
+/// it got a new certificate, would be one service to others.
+fn instance_name(name: &str, fp_compact: &str) -> String {
+    let suffix = format!(" ({fp_compact})");
+    let mut end = name.len().min(MAX_LABEL - suffix.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &name[..end])
+}
+
 impl Discovery {
-    /// `instance_name` is the name other computers show to their user.
-    pub(crate) fn new(
-        port: u16,
-        fingerprint: String,
-        instance_name: &str,
-    ) -> Result<Self, DiscoveryError> {
+    /// `name` is the name other computers show to their user.
+    pub(crate) fn new(port: u16, fingerprint: String, name: &str) -> Result<Self, DiscoveryError> {
         let daemon = ServiceDaemon::new()?;
         let events = daemon.browse(SERVICE_TYPE)?;
         let version = String::from_utf8_lossy(&crate::config::local_commit())
@@ -71,12 +119,15 @@ impl Discovery {
             daemon: Some(daemon),
             events: Some(events),
             our_fingerprint: fingerprint,
-            fullname_to_fp: HashMap::new(),
-            instance_name: instance_name.to_string(),
+            services: Services::default(),
+            pending: VecDeque::new(),
+            name: name.to_string(),
+            instance_name: instance_name(name, &fp_compact),
+            port,
             host_name: format!("mousehole-{fp_compact}.local."),
             version,
         };
-        discovery.announce(port)?;
+        discovery.announce()?;
         Ok(discovery)
     }
 
@@ -85,13 +136,13 @@ impl Discovery {
     }
 
     /// Announce this computer, replacing an earlier announcement with another port.
-    fn announce(&self, port: u16) -> Result<(), DiscoveryError> {
+    fn announce(&self) -> Result<(), DiscoveryError> {
         let Some(daemon) = &self.daemon else {
             return Ok(());
         };
         let properties = [
             (TXT_FINGERPRINT, self.our_fingerprint.as_str()),
-            (TXT_NAME, self.instance_name.as_str()),
+            (TXT_NAME, self.name.as_str()),
             (TXT_VERSION, self.version.as_str()),
         ];
         let info = ServiceInfo::new(
@@ -99,7 +150,7 @@ impl Discovery {
             &self.instance_name,
             &self.host_name,
             "",
-            port,
+            self.port,
             &properties[..],
         )?
         // fills in the addresses of this computer and keeps them up to date
@@ -109,14 +160,23 @@ impl Discovery {
     }
 
     pub(crate) fn change_port(&mut self, port: u16) {
-        if let Err(e) = self.announce(port) {
-            log::warn!("failed to announce the new port {port}: {e}");
+        self.port = port;
+        self.announce_again();
+    }
+
+    /// Call it every [`ANNOUNCE_INTERVAL`].
+    pub(crate) fn announce_again(&self) {
+        if let Err(e) = self.announce() {
+            log::warn!("failed to announce this computer on the network: {e}");
         }
     }
 
     /// Wait for the next event, forever if discovery is disabled.
     pub(crate) async fn event(&mut self) -> DiscoveryEvent {
         loop {
+            if let Some(event) = self.pending.pop_front() {
+                return event;
+            }
             let Some(events) = self.events.as_ref() else {
                 std::future::pending::<()>().await;
                 unreachable!("pending future never resolves");
@@ -149,8 +209,12 @@ impl Discovery {
                         .collect();
                     addrs.sort(); // IPv4 first, which is easier to recognize
                     let port = info.get_port();
-                    self.fullname_to_fp
-                        .insert(info.get_fullname().to_string(), fingerprint.clone());
+                    let gone = self
+                        .services
+                        .found(info.get_fullname().to_string(), fingerprint.clone());
+                    if let Some(fingerprint) = gone {
+                        self.pending.push_back(DiscoveryEvent::Lost { fingerprint });
+                    }
                     return DiscoveryEvent::Found {
                         name,
                         fingerprint,
@@ -159,7 +223,7 @@ impl Discovery {
                     };
                 }
                 ServiceEvent::ServiceRemoved(_ty, fullname) => {
-                    if let Some(fingerprint) = self.fullname_to_fp.remove(&fullname) {
+                    if let Some(fingerprint) = self.services.removed(&fullname) {
                         return DiscoveryEvent::Lost { fingerprint };
                     }
                 }
@@ -180,7 +244,33 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn a_computer_is_lost_when_another_one_takes_its_name() {
+        let mut services = Services::default();
+        let (a, b) = ("aa".to_string(), "bb".to_string());
+        assert_eq!(services.found("host".into(), a.clone()), None);
+        assert_eq!(services.found("host".into(), a.clone()), None);
+        assert_eq!(services.found("host".into(), b.clone()), Some(a));
+        assert_eq!(services.removed("host"), Some(b));
+        assert_eq!(services.removed("host"), None);
+    }
+
+    #[test]
+    fn a_computer_with_two_names_is_lost_with_the_last_one() {
+        let mut services = Services::default();
+        services.found("old name".into(), "aa".into());
+        services.found("new name".into(), "aa".into());
+        assert_eq!(services.removed("old name"), None);
+        assert_eq!(services.removed("new name"), Some("aa".into()));
+    }
+
+    #[test]
+    fn the_service_name_is_unique_and_fits() {
+        assert_eq!(instance_name("host", "0123456789ab"), "host (0123456789ab)");
+        let long = instance_name(&"ü".repeat(60), "0123456789ab");
+        assert!(long.len() <= MAX_LABEL && long.ends_with("ü (0123456789ab)"));
+    }
 
     #[tokio::test]
     #[ignore = "requires a multicast-capable interface; run with --ignored"]

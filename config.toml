@@ -54,6 +54,20 @@ pointer_speed = 100
 # path, because `~` is not understood.
 # cert_path = "/path/to/mousehole.pem"
 
+# Shortcuts that move control without the mouse. Each is one key together with any of
+# Ctrl, Alt, Shift and Meta (the Windows, Command or Super key). The names of the keys
+# are those in input-event/src/scancode.rs without `Key`. "" turns a shortcut off.
+[shortcuts]
+enabled = true
+# to this computer. Connected computers keep the same shortcut for this one, like
+# `pointer_speed`. If two of them have the same, one changes to the next free number.
+home = "Ctrl+Alt+1"
+# Game mode keeps the pointer on this computer and ignores all other shortcuts.
+game_mode = "Ctrl+Alt+0"
+# to whichever computer is at this edge of the screen: left, right, top, bottom.
+# Not set by default.
+# left = "Ctrl+Alt+Left"
+
 # Certificate fingerprints of the computers that may control this one and that
 # this one may send input to, each with a name of your choice. This one is an
 # example: replace it with the fingerprint shown on the other computer.
@@ -66,6 +80,8 @@ pointer_speed = 100
 position = "right"
 # pointer speed of this client, like `pointer_speed` above
 pointer_speed = 150
+# moves control to this client. The next free number is taken if this is left out.
+shortcut = "Ctrl+Alt+2"
 # host name; can be left out if `ips` is given
 hostname = "iridium"
 # known addresses, tried in addition to those the host name resolves to

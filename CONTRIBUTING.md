@@ -180,10 +180,32 @@ Authorize both computers again for these steps, and open a text editor on B.
 | Move B to another edge on A while B is closed, then open B. | Once they are connected, B shows A at the opposite edge, without anything being done on B. |
 | On A, set the pointer speed of B to 200, and cross to B. Set it to 50 and move the mouse very slowly. | The pointer on B is twice as fast, then half as fast, and also follows slow movement. "Pointer speed of this computer" in the settings of B shows the same number. |
 | Leave the speed of B at 50 and cross from B to A with the mouse of B. | The pointer on A is twice as fast as it is with a speed of 100. |
-| Choose "Suspend switching" in the menu of A and move the pointer against the edge. Turn it off again. | The pointer stays on A while switching is suspended, and crosses afterwards. |
+| Choose "Game mode" in the menu of A and move the pointer against the edge. Turn it off again. | The pointer stays on A while game mode is on, and crosses afterwards. |
+| While B controls A, turn on game mode on A with the keyboard of A. | The pointer of B is back on B at once, and B says that A is in game mode. No key stays pressed on A. |
+| Try to cross from B to A, with the pointer and with the shortcut. Turn game mode off on A, and try again. | Both are refused, and the entry of A in the window of B says "In game mode". Afterwards both work. |
+| **Game mode at the icon.** Turn game mode on with its shortcut, with the menu of the window, and with the menu of the icon (right click). | Each time, the icon shows a game controller, its tooltip says how to turn game mode off, and "Game mode" is checked in both menus. All of it goes back when game mode is off. |
 | **Note at the icon.** With A running macOS or Windows, type in an editor on A, close the Mousehole window, and cross to B. | A note opens next to the icon of A with the name of B and the shortcut. It closes when control returns. The editor on A still has the focus. |
 | Turn off "Show how to return" in the settings of A, and cross to B. | No note opens. |
 | On Windows, repeat the first step with the icon behind the arrow (^), with the taskbar on another side if Windows allows it, and with a second screen that has a different scale. | The note is completely visible next to the icon or the arrow, and its text has the size of other texts. It is not in the taskbar or in Alt+Tab. |
+
+### Shortcuts
+
+A has to run macOS or Windows for the first steps. The numbers are shown under "Arrangement", and are
+the same on A and B.
+
+| Step | Expected result |
+| --- | --- |
+| With the pointer in the middle of the screen of A, press Ctrl+Alt and the number of B. Type in the editor on B. | Control moves to B at once. The letters are typed normally, so neither Ctrl nor Alt is stuck. |
+| Press Ctrl+Alt and the number of A. Type on A, and click something. | The pointer is back where it was. Neither Ctrl nor Alt is stuck on A or on B. |
+| Hold Ctrl and Alt, and press the numbers of B, A and B one after the other without letting go. | Control follows each number. |
+| Quit and open Mousehole on B, and press the number of B on A once. | Control moves to B as soon as the connection is there. |
+| With a third computer C, press the number of C while controlling B. | Control goes from B to C. The keys pressed then arrive only on C. |
+| Press Ctrl+Alt and the number of B while dragging a window on A. | Nothing happens, and the window can be dropped. |
+| On Windows with a keyboard that has AltGr, type `@` and `{` with it. | The characters are typed, and control does not move. |
+| In the settings of A, give B another number. | B shows it too, and it works on both. |
+| In the settings of A, open "Screen edges" and choose a shortcut for the edge of B. Move B to another edge and press it. | It goes to B, and after the move to nobody. |
+| Press Ctrl+Alt+0 while another program is in front, then the number of B. Press Ctrl+Alt+0 again. | A message says that game mode is on and how to end it. The number of B reaches the program, and the pointer does not cross. Both work again afterwards. |
+| On Linux, cross to B with the pointer and press the number of this computer. | Control returns. |
 
 ### When something goes wrong
 

@@ -27,6 +27,8 @@ pub struct LayoutGrid {
     pub top_edge: TemplateChild<gtk::Box>,
     #[template_child]
     pub bottom_edge: TemplateChild<gtk::Box>,
+    #[template_child]
+    pub own_shortcut: TemplateChild<gtk::Label>,
     /// The chip that was clicked and goes to the edge that is clicked next.
     selected: Cell<Option<ClientHandle>>,
 }
@@ -164,8 +166,17 @@ impl LayoutGrid {
     }
 
     fn build_chip(&self, client: &LayoutClient) -> gtk::Button {
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&gtk::Label::new(Some(&client.label)));
+        if let Some(shortcut) = &client.shortcut {
+            let label = gtk::Label::builder()
+                .label(shortcut)
+                .css_classes(["caption", "dim-label"])
+                .build();
+            content.append(&label);
+        }
         let chip = gtk::Button::builder()
-            .label(&client.label)
+            .child(&content)
             .css_classes(["layout-chip", "pill"])
             .tooltip_text(
                 "Drag to an edge, or click and then click an edge. With the keyboard, \

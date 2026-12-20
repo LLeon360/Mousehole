@@ -19,6 +19,7 @@ mod pairing;
 mod pending_edit;
 mod pointer_speed_row;
 mod prefs;
+mod shortcut_button;
 mod theme;
 mod tour;
 mod tray;

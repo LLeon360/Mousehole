@@ -1,7 +1,10 @@
 mod imp;
 
 use adw::subclass::prelude::*;
-use gtk::glib::{self, Object};
+use gtk::{
+    glib::{self, Object},
+    prelude::*,
+};
 
 use crate::layout::LayoutClient;
 
@@ -18,5 +21,12 @@ impl LayoutGrid {
 
     pub fn set_clients(&self, clients: &[LayoutClient]) {
         self.imp().set_clients(clients);
+    }
+
+    /// Show the shortcut that leads to this computer, or none.
+    pub fn set_own_shortcut(&self, shortcut: Option<&str>) {
+        let label = &self.imp().own_shortcut;
+        label.set_visible(shortcut.is_some());
+        label.set_label(shortcut.unwrap_or_default());
     }
 }

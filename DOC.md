@@ -78,9 +78,9 @@ project that Mousehole is based on (see the README), and fixes made there are st
 Their paths and their structure therefore stay as they are. Renaming or splitting their files would
 turn each later merge into a conflict.
 
-`mousehole-cli` and `mousehole-gtk` depend on none of the other crates except `mousehole-ipc`. All
-they can do with the daemon goes through the local socket, so a feature that the daemon offers there
-is available to both.
+`mousehole-cli` and `mousehole-gtk` depend on none of the other crates except `mousehole-ipc` and,
+for the names of keys, `input-event`. All they can do with the daemon goes through the local socket,
+so a feature that the daemon offers there is available to both.
 
 ## The daemon
 
@@ -241,10 +241,12 @@ matters more than any feature, so control returns in all of these cases:
 - The connection is lost. Each outgoing connection sends a `Ping` every half second and is closed
   after four in a row without an answer, so after about two seconds. The next input event then cannot
   be sent, which ends the capture.
-- The other computer answers `Pong(false)`, which means that it cannot emulate input. macOS ignores
-  emulated input without an error if the permission for it is missing, so the permission is checked
-  again for every `Pong`.
-- The client is turned off or removed, the user suspends switching, or the capture backend fails.
+- The other computer answers `Pong(false)`, which means that it cannot emulate input or is in game
+  mode. macOS ignores emulated input without an error if the permission for it is missing, so the
+  permission is checked again for every `Pong`.
+- The user presses the shortcut of this computer, by default Ctrl+Alt and a number (see
+  [Shortcuts](#shortcuts)).
+- The client is turned off or removed, the user turns on game mode, or the capture backend fails.
 
 After a failed attempt, the same client cannot be entered for one second. Otherwise a pointer that is
 held against the edge would enter and leave hundreds of times a second. A client that is connected
@@ -272,6 +274,52 @@ A peer that went silent also loses the edge over which its pointer could return.
 computer must therefore wait clearly longer than the controlling one, which would otherwise continue
 to send input to a computer that its pointer cannot leave. If input does arrive from a peer that was
 given up, for example because the controlled computer itself was suspended, the edge is set up again.
+
+### Shortcuts
+
+The user can move control to a computer with a key combination, such as Ctrl+Alt+2. A shortcut belongs
+to one computer, wherever it is in the layout, or to an edge, for whichever computer is there. The
+daemon decides what each one does (`src/service/shortcuts.rs`). The capture backends only recognize the
+combinations that it gives them.
+
+The shortcut for a computer is the same on all computers. Otherwise Ctrl+Alt+1 would mean this computer
+on every one of them, and the user would have to think about whose keyboard they are using. The
+shortcuts are exchanged like [pointer speeds](#pointer-speed), with `DataMsg::Shortcut`. All computers
+start with number 1, so when two of them meet, the one that has had it for less time takes the next free
+number. Shortcuts for edges and for game mode are not exchanged, because every computer has its own
+layout.
+
+A jump uses the capture at the edge where the client is:
+
+- If nothing is captured, the backend starts to capture as if the pointer had crossed that edge, but
+  leaves the pointer where it is. It comes back there. Nothing happens while a mouse button is held,
+  because the program under the pointer would never see its release.
+- If another client is controlled, the backend already captures. `InputCapture` then only passes the
+  input to the other edge.
+- A connection is only made when it is needed. If there is none yet, the jump waits for it for up to
+  five seconds, and the input stays where it is until then.
+
+The backends for Windows and macOS see the keyboard at all times. The ones for Linux only see it while
+they capture, so `InputCapture` looks for shortcuts itself there, and a jump cannot start from a Linux
+computer.
+
+After a jump, Ctrl and Alt are usually still held. The local system saw them being pressed, so their
+release has to reach it too, although the input is captured by then. The same is true for every other
+key that was held. On Windows, the keyboard hook also has to remember the modifiers that were pressed
+while it hid them from the system, or holding Ctrl and Alt while pressing 2 and then 1 would not work.
+
+The right Alt key does not count as Alt on Windows and Linux. On many keyboards it is AltGr, which
+Windows reports as Ctrl and Alt together, so typing `@` or `{` would move control to another computer.
+
+Game mode removes the captures at the edges and all shortcuts except the one that ends it. It also
+works in the other direction, because a pointer from another computer disturbs a game, and its user
+could not leave over the edge any more. A computer in game mode sends `Leave` to whoever controls it,
+answers `Enter` with `Leave`, and answers pings with `Pong(false)`, which keeps older versions out too.
+`ProtoEvent::GameMode` only tells the other computer the reason, so that its window can name it.
+
+A user who forgot that game mode is on sees a pointer that does not cross and shortcuts that do nothing.
+The icon in the menu bar or next to the clock therefore shows a game controller the whole time. Its
+tooltip names the shortcut that turns game mode off, and the menu of the icon can do it too.
 
 ## Trust
 
@@ -503,6 +551,11 @@ announcements of others, which the window lists under "Nearby computers". An ann
 name, a fingerprint and a port. Anyone on the network can announce any name, so it only saves
 typing, and the user still has to authorize the computer. Mousehole also works on networks that block
 mDNS. Clients are then added by hostname or address.
+
+On some networks, announcements arrive but questions do not. Others would then forget a computer two
+minutes after it started, because nobody confirms that its address is still valid. Every computer
+therefore repeats its announcement before that. The name of the service contains the fingerprint, so
+that two computers with the same hostname do not replace each other.
 
 Hostnames are resolved by the operating system instead of a DNS library, because only the system
 knows names ending in `.local` and entries in the hosts file. Windows sometimes fails to resolve

@@ -405,11 +405,13 @@ copy_runtime_data
 
 # cargo-bundle preserves the source path under Contents/Resources (so
 # `target/menubar-template.png` lands at `Resources/target/...`). Flatten it
-# so NSBundle pathForResource: finds the file at the Resources root.
-if [ -f "$resources_path/target/menubar-template.png" ]; then
-  mv "$resources_path/target/menubar-template.png" "$resources_path/menubar-template.png"
-  rmdir "$resources_path/target" 2>/dev/null || true
-fi
+# so NSBundle pathForResource: finds the files at the Resources root.
+for image in menubar-template.png menubar-game-mode.png; do
+  if [ -f "$resources_path/target/$image" ]; then
+    mv "$resources_path/target/$image" "$resources_path/$image"
+  fi
+done
+rmdir "$resources_path/target" 2>/dev/null || true
 
 # Ensure the main executable has our Frameworks path in its RPATH
 if ! otool -l "$exec_path" | grep -qF "@executable_path/../Frameworks"; then

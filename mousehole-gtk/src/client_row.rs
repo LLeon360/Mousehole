@@ -147,6 +147,11 @@ impl ClientRow {
         self.refresh_version_status();
     }
 
+    /// Call it before [`Self::set_controllable_state`], which shows both.
+    pub fn set_game_mode(&self, game_mode: bool) {
+        self.imp().game_mode.set(game_mode);
+    }
+
     /// Show whether the computer accepts keyboard and mouse input. It may be connected and
     /// still not accept any, for example while it is asleep.
     pub fn set_controllable_state(&self, controllable: Option<bool>) {
@@ -163,7 +168,11 @@ impl ClientRow {
     /// so if it runs a different version.
     pub fn refresh_version_status(&self) {
         let imp = self.imp();
-        let (word, detail) = status_text(imp.connected.get(), imp.controllable.get());
+        let (word, detail) = status_text(
+            imp.connected.get(),
+            imp.controllable.get(),
+            imp.game_mode.get(),
+        );
         let note = version_note(imp.client().peer_commit(), crate::local_commit());
         if note.is_some() {
             self.add_css_class("peer-mismatch");
@@ -183,6 +192,7 @@ impl ClientRow {
 pub(crate) fn status_text(
     connected: bool,
     controllable: Option<bool>,
+    game_mode: bool,
 ) -> (&'static str, &'static str) {
     match (connected, controllable) {
         (false, _) => (
@@ -191,6 +201,10 @@ pub(crate) fn status_text(
              each other, and that they are on the same network.",
         ),
         (true, Some(true)) => ("Ready", "You can control this computer."),
+        (true, Some(false)) if game_mode => (
+            "In game mode",
+            "It cannot be controlled until game mode is turned off there.",
+        ),
         (true, Some(false)) => (
             "Connected, but it will not take input",
             "It may be asleep, or Mousehole may lack permission there. On a Mac, turn on \
@@ -220,10 +234,15 @@ mod tests {
 
     #[test]
     fn status_names_what_is_missing() {
-        assert_eq!(status_text(false, Some(true)).0, "Offline");
-        assert_eq!(status_text(true, Some(true)).0, "Ready");
-        assert!(status_text(true, Some(false)).1.contains("Accessibility"));
-        assert_eq!(status_text(true, None).0, "Connected");
+        assert_eq!(status_text(false, Some(true), false).0, "Offline");
+        assert_eq!(status_text(true, Some(true), false).0, "Ready");
+        assert!(
+            status_text(true, Some(false), false)
+                .1
+                .contains("Accessibility")
+        );
+        assert_eq!(status_text(true, None, false).0, "Connected");
+        assert_eq!(status_text(true, Some(false), true).0, "In game mode");
     }
 
     #[test]

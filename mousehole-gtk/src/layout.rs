@@ -31,6 +31,8 @@ pub struct LayoutClient {
     pub pos: Position,
     /// Whether the computer is reachable now. The grid draws other ones dimmed.
     pub connected: bool,
+    /// the shortcut that leads to it, as shown to the user
+    pub shortcut: Option<String>,
 }
 
 /// Group clients by their edge, in the order of [`EDGES`]. Clients on the same edge keep
@@ -53,6 +55,7 @@ mod tests {
             label: label.to_owned(),
             pos,
             connected: true,
+            shortcut: None,
         }
     }
 

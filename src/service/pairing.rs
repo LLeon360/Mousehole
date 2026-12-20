@@ -7,6 +7,7 @@ use std::{collections::HashMap, net::IpAddr};
 use tokio::task::spawn_local;
 
 /// A computer running Mousehole that was found on the network.
+#[derive(PartialEq, Eq)]
 pub(super) struct DiscoveredPeer {
     name: String,
     addrs: Vec<IpAddr>,
@@ -22,9 +23,14 @@ impl Service {
                 addrs,
                 port,
             } => {
+                let peer = DiscoveredPeer { name, addrs, port };
+                // computers repeat their announcements
+                if self.discovered.get(&fingerprint) == Some(&peer) {
+                    return;
+                }
+                let DiscoveredPeer { name, addrs, port } = &peer;
                 log::info!("discovered peer {name} ({fingerprint}) at {addrs:?}:{port}");
-                self.discovered
-                    .insert(fingerprint.clone(), DiscoveredPeer { name, addrs, port });
+                self.discovered.insert(fingerprint.clone(), peer);
                 self.notify_discovered_peer(fingerprint);
                 self.use_discovered_addrs_for_unresolved();
             }
@@ -112,7 +118,10 @@ impl Service {
             enter_hook: None,
             leave_hook: None,
             fingerprint: Some(fingerprint),
+            shortcut: None,
+            shortcut_changed_at: 0,
         });
+        self.assign_client_shortcuts();
         log::info!("added discovered client {handle}");
         let (c, s) = self.client_manager.get_state(handle).unwrap();
         self.notify_frontend(FrontendEvent::Created(handle, c, s));

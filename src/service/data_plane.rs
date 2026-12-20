@@ -35,12 +35,14 @@ impl Service {
                     self.send_position_claim(handle);
                 }
                 self.send_pointer_speeds(&fingerprint);
+                self.send_shortcuts(&fingerprint);
                 self.send_pointer_scale(&fingerprint);
             }
             ShareEvent::PeerDisconnected(fp) => {
                 log::info!("data connection closed: {fp}");
                 self.share_peers.remove(&fp);
                 self.peer_speeds.remove(&fp);
+                self.peer_shortcuts.remove(&fp);
                 self.update_data_connected();
             }
             ShareEvent::ClipboardTextReceived => log::debug!("clipboard text synced from peer"),
@@ -101,6 +103,12 @@ impl Service {
                 percent,
                 changed_at,
             } => self.apply_pointer_speed(&fingerprint, of_sender, percent, changed_at),
+            ShareEvent::ShortcutReceived {
+                fingerprint,
+                of_sender,
+                shortcut,
+                changed_at,
+            } => self.apply_shortcut(&fingerprint, of_sender, &shortcut, changed_at),
             ShareEvent::PointerScaleReceived { fingerprint, scale } => {
                 self.apply_pointer_scale(&fingerprint, scale)
             }
@@ -182,6 +190,7 @@ impl Service {
             self.broadcast_client(handle);
         }
         self.adopt_known_peer_speeds(&changed);
+        self.adopt_known_peer_shortcuts(&changed);
         self.update_pointer_suggestions();
     }
 

@@ -12,6 +12,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use input_event::{scancode, shortcut::Shortcut};
+
 use crate::{ClientConfig, ClientHandle, ClientState, Position};
 
 /// Sent by the daemon to its frontends.
@@ -87,6 +89,8 @@ pub enum FrontendEvent {
     FilesSendFailed(String),
     /// whether the pointer may cross to other computers (`false` while suspended)
     SwitchingEnabled(bool),
+    /// the shortcuts that do not belong to a client
+    Shortcuts(ShortcutSettings),
     /// the pointer speed of this computer in percent, see [`crate::DEFAULT_POINTER_SPEED`]
     PointerSpeed(u16),
     /// a peer was discovered on the local network via mDNS
@@ -178,9 +182,17 @@ pub enum FrontendRequest {
     SendFiles(Vec<PathBuf>),
     /// send files to one client
     SendFilesTo(ClientHandle, Vec<PathBuf>),
-    /// Allow the pointer to cross to other computers, or suspend that (`false`), for example
-    /// while a full-screen game runs.
+    /// Allow control to move to other computers, or turn on game mode (`false`): the pointer
+    /// stays here, and all shortcuts are left to the programs except for the one that ends
+    /// game mode.
     SetSwitchingEnabled(bool),
+    /// change the shortcuts that do not belong to a client
+    SetShortcuts(ShortcutSettings),
+    /// change the shortcut that moves control to a client, or remove it
+    SetClientShortcut(ClientHandle, Option<Shortcut>),
+    /// Ignore all shortcuts (`true`) while the user chooses one, so that those already in use
+    /// can be pressed as well.
+    PauseShortcuts(bool),
     /// Accept or decline the files announced by [`FrontendEvent::IncomingFilesPending`].
     /// Declined files are deleted.
     RespondToFileOffer {
@@ -233,6 +245,31 @@ pub enum FrontendRequest {
     CopyFilesToClipboard(Vec<PathBuf>),
 }
 
+/// The shortcuts of this computer, except for those of the clients, see
+/// [`ClientConfig::shortcut`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutSettings {
+    /// whether any shortcuts are in use, also those of the clients
+    pub enabled: bool,
+    /// moves control back to this computer
+    pub home: Option<Shortcut>,
+    /// turns game mode on and off
+    pub game_mode: Option<Shortcut>,
+    /// moves control to whichever client is at this edge
+    pub positions: HashMap<Position, Shortcut>,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            home: Some(Shortcut::ctrl_alt(scancode::Linux::Key1)),
+            game_mode: Some(Shortcut::ctrl_alt(scancode::Linux::Key0)),
+            positions: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Status {
     #[default]
@@ -255,6 +292,8 @@ pub enum DeviceLostReason {
     /// The client is connected but cannot inject input, for example because macOS has not been
     /// given the Accessibility permission.
     EmulationUnavailable,
+    /// the client is in game mode and takes no input
+    GameMode,
     /// an established connection dropped or timed out
     Disconnected,
     /// the client could not be reached in the first place
@@ -337,6 +376,8 @@ mod tests {
             cmd: Some("first line\nsecond \"line\"".into()),
             leave_cmd: None,
             fingerprint: Some("ab:cd".into()),
+            shortcut: Some("Ctrl+Alt+2".parse().unwrap()),
+            shortcut_changed_at: 1_700_000_000_000,
         };
         let state = ClientState {
             active: true,

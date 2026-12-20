@@ -5,9 +5,21 @@ use std::{
     rc::Rc,
 };
 
-use mousehole_ipc::{ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, Position};
+use input_event::scancode::Linux;
+use mousehole_ipc::{
+    ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, Position, Shortcut,
+    ShortcutSettings,
+};
 
 use crate::config::ConfigClient;
+
+/// The shortcut with Ctrl, Alt and the lowest number that is not in use.
+pub(crate) fn free_shortcut(used: &HashSet<Shortcut>) -> Option<Shortcut> {
+    (Linux::Key1 as u32..=Linux::Key9 as u32)
+        .filter_map(|code| Linux::try_from(code).ok())
+        .map(Shortcut::ctrl_alt)
+        .find(|shortcut| !used.contains(shortcut))
+}
 
 #[derive(Clone)]
 pub struct ClientManager {
@@ -18,6 +30,8 @@ pub struct ClientManager {
     /// The pointer speed of this computer. It is kept with those of the clients, because movement
     /// for a client depends on both.
     own_pointer_speed: Rc<Cell<u16>>,
+    /// clients that get a shortcut from [`ClientManager::assign_shortcuts`]
+    without_shortcut: Rc<RefCell<Vec<ClientHandle>>>,
 }
 
 impl Default for ClientManager {
@@ -26,6 +40,7 @@ impl Default for ClientManager {
             clients: Default::default(),
             next_handle: Default::default(),
             own_pointer_speed: Rc::new(Cell::new(DEFAULT_POINTER_SPEED)),
+            without_shortcut: Default::default(),
         }
     }
 }
@@ -48,6 +63,8 @@ impl ClientManager {
             fingerprint: config_client.fingerprint,
             pointer_speed: config_client.pointer_speed,
             pointer_speed_changed_at: config_client.pointer_speed_changed_at,
+            shortcut: config_client.shortcut.and_then(|choice| choice.0),
+            shortcut_changed_at: config_client.shortcut_changed_at,
         };
         let state = ClientState {
             active: config_client.active,
@@ -55,6 +72,9 @@ impl ClientManager {
             ..Default::default()
         };
         let handle = self.add_client();
+        if config_client.shortcut.is_some() {
+            self.without_shortcut.borrow_mut().retain(|h| *h != handle);
+        }
         self.set_config(handle, config);
         self.set_state(handle, state);
         handle
@@ -65,7 +85,70 @@ impl ClientManager {
         let handle = self.next_handle.get();
         self.next_handle.set(handle + 1);
         self.clients.borrow_mut().insert(handle, Default::default());
+        self.without_shortcut.borrow_mut().push(handle);
         handle
+    }
+
+    /// Give each new client the shortcut with the lowest free number. A client keeps its number
+    /// when others are added, moved or removed.
+    pub(crate) fn assign_shortcuts(&self, settings: &ShortcutSettings) {
+        for handle in self.without_shortcut.take() {
+            let free = free_shortcut(&self.used_shortcuts(settings, None));
+            self.set_shortcut(handle, free, 0);
+        }
+    }
+
+    /// Whether the client was just added and waits for [`Self::assign_shortcuts`].
+    pub(crate) fn lacks_shortcut(&self, handle: ClientHandle) -> bool {
+        self.without_shortcut.borrow().contains(&handle)
+    }
+
+    /// The shortcuts of all clients, if necessary without one of them, and of `settings`.
+    pub(crate) fn used_shortcuts(
+        &self,
+        settings: &ShortcutSettings,
+        except: Option<ClientHandle>,
+    ) -> HashSet<Shortcut> {
+        self.clients
+            .borrow()
+            .iter()
+            .filter(|(handle, _)| Some(**handle) != except)
+            .filter_map(|(_, (c, _))| c.shortcut)
+            .chain(settings.home)
+            .chain(settings.game_mode)
+            .chain(settings.positions.values().copied())
+            .collect()
+    }
+
+    /// The shortcut of the client and when it was chosen, see
+    /// [`ClientConfig::shortcut_changed_at`].
+    pub(crate) fn shortcut(&self, handle: ClientHandle) -> Option<(Option<Shortcut>, u64)> {
+        self.clients
+            .borrow()
+            .get(&handle)
+            .map(|(c, _)| (c.shortcut, c.shortcut_changed_at))
+    }
+
+    pub(crate) fn set_shortcut(
+        &self,
+        handle: ClientHandle,
+        shortcut: Option<Shortcut>,
+        changed_at: u64,
+    ) {
+        if let Some((c, _)) = self.clients.borrow_mut().get_mut(&handle) {
+            c.shortcut = shortcut;
+            c.shortcut_changed_at = changed_at;
+        }
+    }
+
+    /// The clients that control can move to, with their shortcuts and positions.
+    pub(crate) fn jump_targets(&self) -> Vec<(ClientHandle, Option<Shortcut>, Position)> {
+        self.clients
+            .borrow()
+            .iter()
+            .filter(|(_, (_, s))| s.active)
+            .map(|(handle, (c, _))| (*handle, c.shortcut, c.pos))
+            .collect()
     }
 
     /// set the config of the given client
@@ -423,6 +506,21 @@ impl ClientManager {
         }
     }
 
+    /// Set whether the client says that it is in game mode. Returns whether that changed.
+    pub(crate) fn set_game_mode(&self, handle: ClientHandle, game_mode: bool) -> bool {
+        match self.clients.borrow_mut().get_mut(&handle) {
+            Some((_, s)) => std::mem::replace(&mut s.game_mode, game_mode) != game_mode,
+            None => false,
+        }
+    }
+
+    pub(crate) fn game_mode(&self, handle: ClientHandle) -> bool {
+        self.clients
+            .borrow()
+            .get(&handle)
+            .is_some_and(|(_, s)| s.game_mode)
+    }
+
     /// Update which clients have a data connection, given all connected peers with their
     /// addresses. Returns the clients for which this changed.
     pub(crate) fn update_data_connected(
@@ -520,6 +618,7 @@ fn connected_peer<'a>(
 fn forget_connection(state: &mut ClientState) {
     state.active_addr = None;
     state.alive = None;
+    state.game_mode = false;
     state.peer_commit = None;
 }
 
@@ -642,5 +741,27 @@ mod tests {
         assert_eq!(connected(&[ip(1), ip(2)]), (true, true));
         assert_eq!(connected(&[ip(1)]), (false, true));
         assert_eq!(connected(&[]), (true, false));
+    }
+
+    #[test]
+    fn new_clients_get_the_lowest_free_number() {
+        let clients = ClientManager::default();
+        let settings = ShortcutSettings::default();
+        let shortcut = |handle| {
+            let (config, _) = clients.get_state(handle).unwrap();
+            config.shortcut.map(|s| s.to_string())
+        };
+        let (a, b) = (clients.add_client(), clients.add_client());
+        clients.assign_shortcuts(&settings);
+        assert_eq!(shortcut(a).as_deref(), Some("Ctrl+Alt+2"));
+        assert_eq!(shortcut(b).as_deref(), Some("Ctrl+Alt+3"));
+
+        // the others keep theirs, and one that was turned off stays off
+        clients.remove_client(a);
+        clients.set_shortcut(b, None, 1);
+        let c = clients.add_client();
+        clients.assign_shortcuts(&settings);
+        assert_eq!(shortcut(b), None);
+        assert_eq!(shortcut(c).as_deref(), Some("Ctrl+Alt+2"));
     }
 }

@@ -39,12 +39,6 @@ impl Chord {
         }
         self.0 == (1 << KEYS.len()) - 1
     }
-
-    /// Forget which keys were down, for when capture starts: releases that happen outside of
-    /// capture are not seen, so an old press must not count.
-    pub fn reset(&mut self) {
-        self.0 = 0;
-    }
 }
 
 #[cfg(test)]
@@ -70,15 +64,5 @@ mod tests {
         }
         assert!(!chord.update(Linux::KeyLeftShift as u32, 0));
         assert!(chord.update(Linux::KeyLeftShift as u32, 1));
-    }
-
-    #[test]
-    fn reset_forgets_old_presses() {
-        let mut chord = Chord::default();
-        for key in &KEYS[..3] {
-            chord.update(*key as u32, 1);
-        }
-        chord.reset();
-        assert!(!chord.update(KEYS[3] as u32, 1));
     }
 }

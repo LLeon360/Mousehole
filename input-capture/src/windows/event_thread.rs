@@ -6,9 +6,10 @@ use std::default::Default;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use tokio::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use tokio::sync::mpsc::{Sender, UnboundedSender};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -17,23 +18,28 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PCWSTR, w};
 
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MBUTTON, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    GetPhysicalCursorPos, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW,
+    TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
     scancode::{self, Linux},
+    shortcut::{Modifiers, Shortcut},
 };
 
 use super::{CaptureEvent, Position, display_util};
-use crate::emergency_chord::Chord;
+use crate::{emergency_chord::Chord, shortcuts::ShortcutFilter};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -62,6 +68,19 @@ impl EventThread {
 
     pub(crate) fn destroy(&self, pos: Position) {
         self.client_update(ClientUpdate::Destroy(pos));
+    }
+
+    /// Start to capture without the pointer crossing an edge.
+    pub(crate) fn enter(&self, pos: Position) {
+        self.client_update(ClientUpdate::Enter(pos));
+    }
+
+    pub(crate) fn set_shortcuts(
+        &self,
+        shortcuts: Vec<Shortcut>,
+        pressed_tx: UnboundedSender<Shortcut>,
+    ) {
+        self.client_update(ClientUpdate::SetShortcuts(shortcuts, pressed_tx));
     }
 
     fn exit(&self) {
@@ -98,6 +117,8 @@ enum RequestType {
 enum ClientUpdate {
     Create(Position),
     Destroy(Position),
+    Enter(Position),
+    SetShortcuts(Vec<Shortcut>, UnboundedSender<Shortcut>),
 }
 
 fn blocking_send_event(pos: Position, event: CaptureEvent) {
@@ -124,6 +145,15 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// keys of the emergency chord that are down while a client is captured
     static EMERGENCY_CHORD: Cell<Chord> = const { Cell::new(Chord::new()) };
+    /// picks out the user's shortcuts
+    static SHORTCUTS: RefCell<ShortcutFilter> = RefCell::default();
+    /// Modifiers that were pressed while a client was captured, with the time of the last such
+    /// press. Windows does not know that they are down, because the hook kept them from it.
+    static HIDDEN_MODIFIERS: Cell<(Modifiers, Option<Instant>)> =
+        const { Cell::new((Modifiers::none(), None)) };
+    /// The keys whose press went to the programs on this computer. Their release has to go there
+    /// too, also if a client is captured by then.
+    static LOCAL_KEYS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
@@ -367,15 +397,85 @@ fn report_emergency_release(client: Position) {
     });
 }
 
-unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    /* get active client if any */
-    let Some(client) = ACTIVE_CLIENT.get() else {
-        return CallNextHookEx(None, ncode, wparam, lparam);
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    // the highest bit is the state, so it makes the number negative
+    unsafe { GetAsyncKeyState(key.0.into()) < 0 }
+}
+
+/// The modifiers that are down, whether or not Windows knows about it.
+fn held_modifiers() -> Modifiers {
+    // The release is missed if the secure desktop (Ctrl+Alt+Del) appears in between. The modifiers
+    // must not count as held from then on.
+    const FORGET_AFTER: Duration = Duration::from_secs(5);
+    let (mut held, pressed_at) = HIDDEN_MODIFIERS.get();
+    if pressed_at.is_none_or(|at| at.elapsed() > FORGET_AFTER) {
+        held = Modifiers::none();
+    }
+    [
+        (VK_LCONTROL, Modifiers::LEFT_CTRL),
+        (VK_RCONTROL, Modifiers::RIGHT_CTRL),
+        (VK_LSHIFT, Modifiers::LEFT_SHIFT),
+        (VK_RSHIFT, Modifiers::RIGHT_SHIFT),
+        (VK_LMENU, Modifiers::LEFT_ALT),
+        (VK_RMENU, Modifiers::RIGHT_ALT),
+        (VK_LWIN, Modifiers::LEFT_META),
+        (VK_RWIN, Modifiers::RIGHT_META),
+    ]
+    .into_iter()
+    .filter(|(key, _)| is_down(*key))
+    .fold(held, |held, (_, modifier)| held.with(modifier))
+}
+
+/// Keep track of the modifiers that the hook hides from Windows.
+fn update_hidden_modifiers(key: Linux, pressed: bool, captured: bool) {
+    let Some(modifier) = Modifiers::of_key(key) else {
+        return;
     };
+    let (hidden, pressed_at) = HIDDEN_MODIFIERS.get();
+    if pressed && captured {
+        HIDDEN_MODIFIERS.set((hidden.with(modifier), Some(Instant::now())));
+    } else {
+        HIDDEN_MODIFIERS.set((hidden.without(modifier), pressed_at));
+    }
+}
+
+unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let client = ACTIVE_CLIENT.get();
 
     /* convert to key event */
     let Some(key_event) = to_key_event(wparam, lparam) else {
+        if client.is_none() {
+            return CallNextHookEx(None, ncode, wparam, lparam);
+        }
         return LRESULT(1);
+    };
+
+    let mut releases_local_key = false;
+    if let KeyboardEvent::Key { key, state, .. } = key_event {
+        let pressed = state == 1;
+        if let Ok(key) = Linux::try_from(key) {
+            update_hidden_modifiers(key, pressed, client.is_some());
+            // a modifier completes no shortcut, and Windows updates its own state only later
+            if Modifiers::of_key(key).is_none()
+                && SHORTCUTS.with_borrow_mut(|shortcuts| {
+                    shortcuts.takes(key, pressed, held_modifiers(), Instant::now())
+                })
+            {
+                return LRESULT(1);
+            }
+        }
+        LOCAL_KEYS.with_borrow_mut(|keys| {
+            if !pressed {
+                releases_local_key = keys.remove(&key);
+            } else if client.is_none() {
+                keys.insert(key);
+            }
+        });
+    }
+
+    /* no client was active */
+    let Some(client) = client else {
+        return CallNextHookEx(None, ncode, wparam, lparam);
     };
 
     // The main loop ends the capture when it sees the release shortcut. If it is stuck, this
@@ -395,6 +495,10 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         log::warn!("emergency release: Ctrl+Shift+Win+Alt is held, ending capture");
         ACTIVE_CLIENT.take();
         report_emergency_release(client);
+    }
+
+    if releases_local_key {
+        return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
     /* don't pass event to applications */
@@ -482,7 +586,35 @@ fn update_clients(request: ClientUpdate) {
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
         }
+        ClientUpdate::Enter(pos) => enter(pos),
+        ClientUpdate::SetShortcuts(shortcuts, pressed_tx) => {
+            SHORTCUTS.with_borrow_mut(|filter| filter.set(shortcuts, pressed_tx));
+        }
     }
+}
+
+/// Start to capture at the current place of the pointer.
+fn enter(pos: Position) {
+    // Without the release of a button, a program here would go on dragging.
+    let dragging = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .into_iter()
+        .any(is_down);
+    if ACTIVE_CLIENT.get().is_some()
+        || dragging
+        || !CLIENTS.with_borrow(|clients| clients.contains(&pos))
+    {
+        return;
+    }
+    // the hook for the mouse gets physical coordinates too
+    let mut point = POINT::default();
+    if let Err(e) = unsafe { GetPhysicalCursorPos(&mut point) } {
+        log::warn!("not entering {pos}, the place of the pointer is unknown: {e}");
+        return;
+    }
+    ENTRY_POINT.set((point.x, point.y));
+    EMERGENCY_CHORD.set(Chord::default());
+    ACTIVE_CLIENT.set(Some(pos));
+    blocking_send_event(pos, CaptureEvent::Begin);
 }
 
 fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {

@@ -156,6 +156,7 @@ enum EmulationRequest {
     Reenable,
     Release(SocketAddr),
     ChangePort(u16),
+    SetGameMode(bool),
     Terminate,
 }
 
@@ -170,6 +171,7 @@ impl Emulation {
             request_rx,
             event_tx,
             peers: Default::default(),
+            game_mode: false,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -182,6 +184,13 @@ impl Emulation {
     pub(crate) fn send_leave_event(&self, addr: SocketAddr) {
         self.request_tx
             .send(EmulationRequest::Release(addr))
+            .expect("channel closed");
+    }
+
+    /// In game mode, no other computer can control this one. One that does is sent back.
+    pub(crate) fn set_game_mode(&self, on: bool) {
+        self.request_tx
+            .send(EmulationRequest::SetGameMode(on))
             .expect("channel closed");
     }
 
@@ -219,6 +228,7 @@ struct ListenTask {
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
     peers: Peers,
+    game_mode: bool,
 }
 
 impl ListenTask {
@@ -257,6 +267,7 @@ impl ListenTask {
                         let result = self.listener.port_changed().await;
                         self.notify(EmulationEvent::PortChanged(result));
                     }
+                    EmulationRequest::SetGameMode(on) => self.set_game_mode(on).await,
                     EmulationRequest::Terminate => break,
                 },
                 _ = peer_check.tick() => {
@@ -274,6 +285,12 @@ impl ListenTask {
         log::trace!("{event} <-<-<-<-<- {addr}");
         self.peers.seen(addr, Instant::now());
         match event {
+            ProtoEvent::Enter(_) if self.game_mode => {
+                // the reason first, so that the peer can tell its user
+                self.listener.reply(addr, ProtoEvent::GameMode(true)).await;
+                self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+            }
+            ProtoEvent::Input(_) if self.game_mode => {}
             ProtoEvent::Enter(pos) => {
                 if self.enter(addr, pos).await {
                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
@@ -290,10 +307,7 @@ impl ListenTask {
                 }
                 self.emulation_proxy.consume(event, addr);
             }
-            ProtoEvent::Ping => {
-                let pong = ProtoEvent::Pong(self.emulation_proxy.can_emulate());
-                self.listener.reply(addr, pong).await;
-            }
+            ProtoEvent::Ping => self.send_availability(addr).await,
             ProtoEvent::Hello { commit } => {
                 let hello = ProtoEvent::Hello {
                     commit: local_commit(),
@@ -302,6 +316,33 @@ impl ListenTask {
                 self.notify(EmulationEvent::PeerHello { addr, commit });
             }
             _ => {}
+        }
+    }
+
+    /// Tell a peer whether it can control this computer.
+    async fn send_availability(&self, addr: SocketAddr) {
+        if self.game_mode {
+            self.listener.reply(addr, ProtoEvent::GameMode(true)).await;
+        }
+        // Versions that do not know game mode only understand this.
+        let available = !self.game_mode && self.emulation_proxy.can_emulate();
+        self.listener.reply(addr, ProtoEvent::Pong(available)).await;
+    }
+
+    async fn set_game_mode(&mut self, on: bool) {
+        self.game_mode = on;
+        let peers: Vec<_> = self.peers.0.keys().copied().collect();
+        for addr in peers {
+            if on {
+                // Its keys are released here, because the input that does it is ignored from now on.
+                self.emulation_proxy.remove(addr);
+                self.listener.reply(addr, ProtoEvent::GameMode(true)).await;
+                self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+            } else {
+                self.listener.reply(addr, ProtoEvent::GameMode(false)).await;
+            }
+            // without waiting for the next ping
+            self.send_availability(addr).await;
         }
     }
 
@@ -653,6 +694,66 @@ mod tests {
                 }
                 assert!(entered);
                 assert!(start.elapsed() < PEER_TIMEOUT);
+                emulation.terminate().await;
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn game_mode_sends_peers_back_and_lets_none_in() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let Pair {
+                    listener,
+                    mut conns,
+                    handle,
+                    clients,
+                    ..
+                } = Pair::connect().await;
+                let mut emulation = Emulation::new(Some(input_emulation::Backend::Dummy), listener);
+                let mut entered = 0;
+                let enter = ProtoEvent::Enter(Position::Left);
+                conns.send(enter, handle).await.expect("send");
+                while entered == 0 {
+                    let event = tokio::time::timeout(Duration::from_secs(10), emulation.event());
+                    if let EmulationEvent::Entered { .. } = event.await.expect("no event") {
+                        entered += 1;
+                    }
+                }
+
+                // the events of this computer are still needed, the rest is driven by `conns`
+                let left = async |conns: &mut crate::connect::ClientConnections| loop {
+                    if let (_, ProtoEvent::Leave(_)) = conns.recv().await {
+                        break;
+                    }
+                };
+                emulation.set_game_mode(true);
+                tokio::time::timeout(Duration::from_secs(5), left(&mut conns))
+                    .await
+                    .expect("the peer was not sent back");
+                assert!(clients.game_mode(handle));
+                let refused = conns.refusal(handle);
+                assert!(matches!(refused, mousehole_ipc::DeviceLostReason::GameMode));
+
+                // a peer that has not heard of it yet
+                clients.set_alive(handle, Some(true));
+                conns.send(enter, handle).await.expect("send");
+                tokio::time::timeout(Duration::from_secs(5), left(&mut conns))
+                    .await
+                    .expect("the peer was let in");
+                while let Ok(event) =
+                    tokio::time::timeout(Duration::from_millis(200), emulation.event()).await
+                {
+                    assert!(!matches!(event, EmulationEvent::Entered { .. }));
+                }
+                assert_eq!(clients.alive(handle), Some(false));
+
+                emulation.set_game_mode(false);
+                let start = Instant::now();
+                while clients.game_mode(handle) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "it did not end");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 emulation.terminate().await;
             })
             .await;

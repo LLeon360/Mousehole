@@ -105,6 +105,12 @@ magick "$workdir/menubar-1024.png" -crop "1024x${MENUBAR_BOTTOM}+0+0" +repage \
 magick "$workdir/menubar-44.png" -channel RGB -evaluate set 0 +channel \
     "$menubar_template"
 
+# The same with a game controller to the right, for game mode. 44x22 points.
+rsvg-convert -w 40 "$(dirname "$svg")/game-controller.svg" -o "$workdir/controller.png"
+magick "$menubar_template" -background none -gravity west -extent 88x44 \
+    "$workdir/controller.png" -gravity east -geometry +1+0 -composite \
+    "$(dirname "$icns")/menubar-game-mode.png"
+
 if ! iconutil -c icns "$iconset" -o "$icns"; then
     if ! command -v perl >/dev/null 2>&1; then
         echo "iconutil failed and perl is not available for the fallback icns writer" >&2

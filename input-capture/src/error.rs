@@ -44,6 +44,9 @@ pub enum CaptureError {
     #[error("failed to warp mouse cursor: `{0}`")]
     WarpCursor(CGError),
     #[cfg(target_os = "macos")]
+    #[error("failed to find out where the mouse cursor is")]
+    CursorLocation,
+    #[cfg(target_os = "macos")]
     #[error("reset_mouse_position called without a connected client")]
     ResetMouseWithoutClient,
     #[cfg(target_os = "macos")]

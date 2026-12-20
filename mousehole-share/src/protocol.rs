@@ -68,6 +68,15 @@ pub enum DataMsg {
     },
     /// How large the units of the sender are on its screen, for suggesting a pointer speed.
     PointerScale(PointerScale),
+    /// The shortcut that moves control to the sender (`of_sender`) or to the receiver, so that it is
+    /// the same on all computers. Sent when it is changed and whenever two computers connect.
+    Shortcut {
+        of_sender: bool,
+        /// for example `Ctrl+Alt+2`, empty if there is none
+        shortcut: String,
+        /// like in [`DataMsg::PositionClaim`]
+        changed_at: u64,
+    },
 }
 
 /// An RGBA image with 8 bits per channel.
@@ -233,6 +242,11 @@ mod tests {
             DataMsg::PointerScale(PointerScale {
                 units_per_metre: 3211,
             }),
+            DataMsg::Shortcut {
+                of_sender: true,
+                shortcut: "Ctrl+Alt+2".into(),
+                changed_at: 1_700_000_000_000,
+            },
         ];
         messages.extend(ALL_EDGES.map(DataMsg::ReciprocalPosition));
         messages.extend(ALL_EDGES.map(|edge| DataMsg::PositionClaim {
@@ -282,6 +296,11 @@ mod tests {
                 changed_at: 0,
             },
             DataMsg::PointerScale(PointerScale::default()),
+            DataMsg::Shortcut {
+                of_sender: false,
+                shortcut: text(),
+                changed_at: 0,
+            },
         ];
         for (tag, msg) in expected.iter().enumerate() {
             let bytes = bincode::serialize(msg).unwrap();

@@ -10,6 +10,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use input_event::shortcut::Shortcut;
+
 use crate::DEFAULT_PORT;
 
 /// Identifies a client for as long as the daemon runs.
@@ -99,6 +101,11 @@ pub struct ClientConfig {
     /// SHA-256 fingerprint of the certificate this client must have. Known if the client was
     /// added by pairing. Without it, any authorized computer at its addresses is accepted.
     pub fingerprint: Option<String>,
+    /// Moves control to the client, wherever it is in the layout. `None` if there is none.
+    pub shortcut: Option<Shortcut>,
+    /// When it was chosen, on this or another computer, like
+    /// [`ClientConfig::pointer_speed_changed_at`].
+    pub shortcut_changed_at: u64,
 }
 
 impl Default for ClientConfig {
@@ -114,6 +121,8 @@ impl Default for ClientConfig {
             cmd: None,
             leave_cmd: None,
             fingerprint: None,
+            shortcut: None,
+            shortcut_changed_at: 0,
         }
     }
 }
@@ -129,6 +138,8 @@ pub struct ClientState {
     pub active_addr: Option<SocketAddr>,
     /// whether the client can replay input; `None` until it has answered on the open connection
     pub alive: Option<bool>,
+    /// Whether the client is in game mode, which is then why `alive` is false.
+    pub game_mode: bool,
     pub dns_ips: Vec<IpAddr>,
     /// all ip addresses associated with a particular client
     /// e.g. Laptops usually have at least an ethernet and a wifi port

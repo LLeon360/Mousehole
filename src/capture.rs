@@ -12,11 +12,14 @@ use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
-use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode, shortcut::Shortcut};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehole_ipc::DeviceLostReason;
 use mousehole_proto::ProtoEvent;
-use tokio::task::{JoinHandle, spawn_local};
+use tokio::{
+    sync::mpsc::UnboundedSender,
+    task::{JoinHandle, spawn_local},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -61,8 +64,12 @@ pub(crate) enum CaptureType {
 
 #[derive(Clone, Debug)]
 enum CaptureRequest {
-    /// capture must release the mouse
-    Release,
+    /// capture must release the mouse, for this reason
+    Release(&'static str),
+    /// move control to a client without the pointer crossing an edge
+    JumpTo(CaptureHandle),
+    /// the shortcuts to report
+    SetShortcuts(Vec<Shortcut>),
     /// add a capture client
     Create(CaptureHandle, Position, CaptureType),
     Destroy(CaptureHandle),
@@ -81,6 +88,7 @@ impl Capture {
         conn: ClientConnections,
         release_bind: Vec<scancode::Linux>,
         return_bind: Vec<scancode::Linux>,
+        shortcut_tx: UnboundedSender<Shortcut>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -95,9 +103,12 @@ impl Capture {
             cross_cooldown: Default::default(),
             event_tx,
             motion_scale: Default::default(),
+            pending_jump: None,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             return_bind: Rc::new(RefCell::new(return_bind)),
+            shortcut_tx,
+            shortcuts: Default::default(),
             state: Default::default(),
             switching_enabled: true,
             waiting_since: None,
@@ -143,10 +154,25 @@ impl Capture {
             .expect("channel closed");
     }
 
-    pub(crate) fn release(&self) {
+    /// Return control to this computer. `reason` is for the log.
+    pub(crate) fn release(&self, reason: &'static str) {
         self.request_tx
-            .send(CaptureRequest::Release)
+            .send(CaptureRequest::Release(reason))
             .expect("channel closed");
+    }
+
+    /// Move control to an active client, from this computer or from another client.
+    pub(crate) fn jump_to(&self, handle: CaptureHandle) {
+        self.request_tx
+            .send(CaptureRequest::JumpTo(handle))
+            .expect("channel closed");
+    }
+
+    /// Send these shortcuts to the `shortcut_tx` of [`Capture::new`] whenever they are pressed.
+    pub(crate) fn set_shortcuts(&self, shortcuts: Vec<Shortcut>) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::SetShortcuts(shortcuts));
     }
 
     pub(crate) async fn event(&mut self) -> ICaptureEvent {
@@ -198,9 +224,13 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     /// adapts movement to the pointer speed of the active client
     motion_scale: MotionScale,
+    /// a client to jump to as soon as it is connected, and when to give up
+    pending_jump: Option<(CaptureHandle, Instant)>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     return_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
+    shortcut_tx: UnboundedSender<Shortcut>,
+    shortcuts: Vec<Shortcut>,
     state: State,
     /// if `false`, no captures are installed at the screen edges
     switching_enabled: bool,
@@ -241,7 +271,10 @@ impl CaptureTask {
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::Release(_) | CaptureRequest::JumpTo(_) => {
+                            /* nothing to do */
+                        }
+                        CaptureRequest::SetShortcuts(shortcuts) => self.shortcuts = shortcuts,
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
@@ -278,7 +311,11 @@ impl CaptureTask {
             return Err(e.into());
         }
 
+        capture
+            .set_shortcuts(self.shortcuts.clone(), self.shortcut_tx.clone())
+            .await?;
         let r = self.do_capture_session(&mut capture).await;
+        self.pending_jump = None;
 
         // the session may have ended while a client was controlled
         self.cleanup_active_client(&mut capture, "input capture ended")
@@ -347,7 +384,10 @@ impl CaptureTask {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
                 },
-                _ = ack_check.tick() => self.check_ack_timeout(capture).await?,
+                _ = ack_check.tick() => {
+                    self.check_ack_timeout(capture).await?;
+                    self.continue_jump(capture).await?;
+                }
                 (handle, event) = self.conn.recv() => {
                     self.handle_client_event(capture, handle, event).await?
                 }
@@ -381,8 +421,18 @@ impl CaptureTask {
             }
             // client disconnected
             ProtoEvent::Leave(_) => {
-                self.release_capture(capture, "the pointer came back over the edge")
-                    .await?;
+                let reason = match self.conn.refusal(handle) {
+                    reason @ DeviceLostReason::GameMode if self.active_client.is_some() => {
+                        // the pointer is at the edge now, which would report it again
+                        PREV_REPORT_UNUSABLE.set(Some(Instant::now()));
+                        self.event_tx
+                            .send(ICaptureEvent::ActiveClientLost(handle, reason))
+                            .expect("channel closed");
+                        "it is in game mode"
+                    }
+                    _ => "the pointer came back over the edge",
+                };
+                self.release_capture(capture, reason).await?;
             }
             _ => {}
         }
@@ -396,9 +446,13 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         match request {
             CaptureRequest::Reenable => { /* already active */ }
-            CaptureRequest::Release => {
-                let reason = "another computer is controlling this one";
-                self.release_capture(capture, reason).await?
+            CaptureRequest::Release(reason) => self.release_capture(capture, reason).await?,
+            CaptureRequest::JumpTo(h) => self.jump_to(capture, h).await?,
+            CaptureRequest::SetShortcuts(shortcuts) => {
+                self.shortcuts.clone_from(&shortcuts);
+                capture
+                    .set_shortcuts(shortcuts, self.shortcut_tx.clone())
+                    .await?;
             }
             CaptureRequest::Create(h, p, t) => {
                 self.add_capture(h, p, t);
@@ -407,7 +461,12 @@ impl CaptureTask {
                 }
             }
             CaptureRequest::Destroy(h) => {
-                if self.active_client == Some(h) {
+                // After a jump, the input for one client can come from the capture of another.
+                let carries_input = self.active_client.is_some()
+                    && self
+                        .get_capture(h)
+                        .is_some_and(|(pos, _)| capture.depends_on(pos));
+                if self.active_client == Some(h) || carries_input {
                     self.release_capture(capture, "it was moved, turned off or removed")
                         .await?;
                 }
@@ -425,6 +484,77 @@ impl CaptureTask {
             CaptureRequest::SetReturnBind(bind) => {
                 self.return_bind.borrow_mut().clone_from(&bind);
             }
+        }
+        Ok(())
+    }
+
+    /// Move control to a client as if the pointer had crossed the edge where it is.
+    async fn jump_to(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+    ) -> Result<(), CaptureError> {
+        self.pending_jump = None;
+        let is_client = self
+            .get_capture(handle)
+            .is_some_and(|(_, t)| t == CaptureType::Default);
+        if !self.switching_enabled || !is_client || self.active_client == Some(handle) {
+            return Ok(());
+        }
+        // The cooldown is for a pointer that rests at the edge, not for a deliberate attempt.
+        self.cross_cooldown.remove(&handle);
+        if self.conn.ready(handle) {
+            return self.enter(capture, handle).await;
+        }
+        // The connection is only made when it is needed, so start it and keep the input where it
+        // is until then. If that fails, the connection reports it.
+        match self.conn.send(ProtoEvent::Ping, handle).await {
+            Err(ConnectionError::TargetEmulationDisabled) => {
+                self.event_tx
+                    .send(ICaptureEvent::ActiveClientLost(
+                        handle,
+                        self.conn.refusal(handle),
+                    ))
+                    .expect("channel closed");
+            }
+            _ => self.pending_jump = Some((handle, Instant::now() + JUMP_TIMEOUT)),
+        }
+        Ok(())
+    }
+
+    /// Carry out a jump that had to wait for the connection.
+    async fn continue_jump(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        let Some((handle, deadline)) = self.pending_jump else {
+            return Ok(());
+        };
+        if self.conn.ready(handle) {
+            self.pending_jump = None;
+            self.enter(capture, handle).await?;
+        } else if self.conn.known_unusable(handle) {
+            self.pending_jump = None;
+            self.event_tx
+                .send(ICaptureEvent::ActiveClientLost(
+                    handle,
+                    self.conn.refusal(handle),
+                ))
+                .expect("channel closed");
+        } else if Instant::now() > deadline {
+            log::info!("not jumping to client {handle}: it did not connect in time");
+            self.pending_jump = None;
+        }
+        Ok(())
+    }
+
+    async fn enter(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+    ) -> Result<(), CaptureError> {
+        let Some((pos, _)) = self.get_capture(handle) else {
+            return Ok(());
+        };
+        if !capture.enter(pos).await? {
+            log::warn!("cannot jump to client {handle}: the capture backend does not support it");
         }
         Ok(())
     }
@@ -483,6 +613,7 @@ impl CaptureTask {
             // control moves straight on to the new one.
             self.cleanup_active_client(capture, "the pointer went on to another computer")
                 .await;
+            self.pending_jump = None;
             self.waiting_since = Some(Instant::now());
             self.motion_scale.reset();
             self.active_client.replace(handle);
@@ -539,12 +670,17 @@ impl CaptureTask {
             debounce!(
                 PREV_LOG_UNUSABLE,
                 Duration::from_millis(500),
-                log::warn!("not crossing to client {handle}: it cannot emulate input")
+                log::warn!(
+                    "not crossing to client {handle}: {:?}",
+                    self.conn.refusal(handle)
+                )
             );
             debounce!(PREV_REPORT_UNUSABLE, Duration::from_secs(30), {
-                let reason = DeviceLostReason::EmulationUnavailable;
                 self.event_tx
-                    .send(ICaptureEvent::ActiveClientLost(handle, reason))
+                    .send(ICaptureEvent::ActiveClientLost(
+                        handle,
+                        self.conn.refusal(handle),
+                    ))
                     .expect("channel closed");
             });
             return false;
@@ -574,9 +710,7 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         const DUR: Duration = Duration::from_millis(500);
         let reason = match error {
-            ConnectionError::TargetEmulationDisabled => {
-                Some(DeviceLostReason::EmulationUnavailable)
-            }
+            ConnectionError::TargetEmulationDisabled => Some(self.conn.refusal(handle)),
             // The first crossing only starts the connection. If it fails, the
             // connection reports that itself, with the cause.
             ConnectionError::Connecting if self.state == State::WaitingForAck => None,
@@ -668,6 +802,7 @@ impl CaptureTask {
         capture: &mut InputCapture,
         reason: &str,
     ) -> Result<(), CaptureError> {
+        self.pending_jump = None;
         self.cleanup_active_client(capture, reason).await;
         capture.release().await
     }
@@ -682,6 +817,9 @@ thread_local! {
 
 /// how long the pointer stays on this computer after a client failed to accept input
 const CROSS_RETRY_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// how long a jump waits for the connection to the client
+const JUMP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// how long to wait for a client to acknowledge that the pointer has crossed to it
 const ACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -795,9 +933,12 @@ mod tests {
             cross_cooldown: Default::default(),
             event_tx,
             motion_scale: Default::default(),
+            pending_jump: None,
             request_rx: channel().1,
             release_bind: Default::default(),
             return_bind: Default::default(),
+            shortcut_tx: tokio::sync::mpsc::unbounded_channel().0,
+            shortcuts: Default::default(),
             state: State::default(),
             switching_enabled: true,
             waiting_since: None,
@@ -919,6 +1060,42 @@ mod tests {
                     .expect("the client was not told");
                 task.await.expect("capture task");
                 drop(events);
+            })
+            .await;
+    }
+
+    /// The connection is only made when control moves to a client for the first time, which a
+    /// jump must not take for a failure.
+    #[tokio::test]
+    async fn a_jump_waits_for_the_connection() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let Pair {
+                    conns,
+                    clients,
+                    handle,
+                    ..
+                } = Pair::connect().await;
+                let (mut task, _events) = test_task_with(conns);
+                let mut cap = dummy_capture().await;
+                task.add_capture(handle, Position::Left, CaptureType::Default);
+
+                clients.set_alive(handle, None);
+                task.jump_to(&mut cap, handle).await.expect("jump");
+                task.continue_jump(&mut cap).await.expect("continue");
+                assert!(task.pending_jump.is_some());
+                clients.set_alive(handle, Some(true));
+                task.continue_jump(&mut cap).await.expect("continue");
+                assert!(task.pending_jump.is_none());
+
+                // game mode and unknown clients
+                clients.set_alive(handle, None);
+                task.jump_to(&mut cap, handle + 1).await.expect("jump");
+                assert!(task.pending_jump.is_none());
+                task.switching_enabled = false;
+                task.jump_to(&mut cap, handle).await.expect("jump");
+                assert!(task.pending_jump.is_none());
             })
             .await;
     }

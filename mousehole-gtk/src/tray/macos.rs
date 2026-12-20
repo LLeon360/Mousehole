@@ -18,6 +18,7 @@ use std::{
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+use super::{ControlTarget, GameMode};
 use crate::window::Window;
 
 type Id = *mut c_void;
@@ -56,6 +57,11 @@ struct StatusItem {
     button: Id,
     popover: Id,
     content: PopoverContent,
+    game_mode_item: Id,
+    /// The image for game mode and the one for the rest of the time. `None` if the bundle
+    /// lacks one, and then the image stays the same.
+    icons: Option<(Id, Id)>,
+    game_mode: Option<GameMode>,
     /// The popover was opened by [`set_remote`], not by a click.
     hint_open: bool,
     /// Another computer is controlled, so the text says how to return.
@@ -97,8 +103,10 @@ pub fn setup(app: &adw::Application, window: &Window) {
             msg_send_bool_usize(ns_app, sel(c"setActivationPolicy:"), 1);
 
             let delegate = new_delegate();
+            let game_mode_item = menu_item(c"Game mode", c"toggleGameMode:");
             let menu = menu(&[
                 menu_item(c"Open Mousehole", c"showMousehole:"),
+                game_mode_item,
                 separator_item(),
                 menu_item(c"Quit Mousehole", c"quitMousehole:"),
             ]);
@@ -115,9 +123,9 @@ pub fn setup(app: &adw::Application, window: &Window) {
 
             let button = msg_send_id(status_item, sel(c"button"));
             assert!(!button.is_null(), "NSStatusItem.button was null");
-            set_button_image(button);
+            let icons = set_button_image(button);
             make_button_a_drop_target(button);
-            msg_send_void_id(button, sel(c"setToolTip:"), nsstring(c"Mousehole"));
+            set_tooltip(button, "Mousehole");
 
             for item in menu_items(menu) {
                 msg_send_void_id(item, sel(c"setTarget:"), delegate);
@@ -148,6 +156,9 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 button,
                 popover,
                 content,
+                game_mode_item,
+                icons,
+                game_mode: None,
                 hint_open: false,
                 remote_active: false,
                 spring_open: false,
@@ -157,23 +168,31 @@ pub fn setup(app: &adw::Application, window: &Window) {
 }
 
 /// Show the template image, which macOS tints to match the menu bar. The app icon and the text
-/// are there in case the bundle lacks it.
-unsafe fn set_button_image(button: Id) {
+/// are there in case the bundle lacks it. Returns the images for [`StatusItem::icons`].
+unsafe fn set_button_image(button: Id) -> Option<(Id, Id)> {
     if let Some(image) = load_menubar_template() {
         msg_send_void_bool(image, sel(c"setTemplate:"), 1);
         msg_send_void_id(button, sel(c"setImage:"), image);
-        return;
+        return load_game_mode_template().map(|game_mode| (game_mode, image));
     }
     if let Some(image) = load_app_icon() {
         msg_send_void_id(button, sel(c"setImage:"), image);
-        return;
+        return None;
     }
     log::warn!("no menu bar image available; falling back to text title");
     msg_send_void_id(button, sel(c"setTitle:"), nsstring(c"MH"));
+    None
 }
 
 unsafe fn load_menubar_template() -> Option<Id> {
     load_resource_image(c"menubar-template", c"png", MENUBAR_ICON_SIZE)
+}
+
+/// The same image with a game controller to the right.
+unsafe fn load_game_mode_template() -> Option<Id> {
+    let image = load_resource_image(c"menubar-game-mode", c"png", 2.0 * MENUBAR_ICON_SIZE)?;
+    msg_send_void_bool(image, sel(c"setTemplate:"), 1);
+    Some(image)
 }
 
 unsafe fn load_app_icon() -> Option<Id> {
@@ -182,7 +201,7 @@ unsafe fn load_app_icon() -> Option<Id> {
         .or_else(|| load_resource_image(c"icon", c"icns", MENUBAR_ICON_SIZE))
 }
 
-unsafe fn load_resource_image(name: &CStr, ext: &CStr, size_pt: c_double) -> Option<Id> {
+unsafe fn load_resource_image(name: &CStr, ext: &CStr, width: c_double) -> Option<Id> {
     let bundle = msg_send_id(class(c"NSBundle"), sel(c"mainBundle"));
     if bundle.is_null() {
         return None;
@@ -215,7 +234,7 @@ unsafe fn load_resource_image(name: &CStr, ext: &CStr, size_pt: c_double) -> Opt
     if image.is_null() {
         return None;
     }
-    msg_send_void_size(image, sel(c"setSize:"), size_pt, size_pt);
+    msg_send_void_size(image, sel(c"setSize:"), width, MENUBAR_ICON_SIZE);
     Some(image)
 }
 
@@ -273,6 +292,12 @@ fn delegate_class() -> Class {
         );
         class_addMethod(
             class,
+            sel(c"toggleGameMode:"),
+            toggle_game_mode as *const c_void,
+            c"v@:@".as_ptr(),
+        );
+        class_addMethod(
+            class,
             sel(c"quitMousehole:"),
             quit_mousehole as *const c_void,
             c"v@:@".as_ptr(),
@@ -296,6 +321,13 @@ fn delegate_class() -> Class {
 
 extern "C" fn show_mousehole(_this: Id, _cmd: Sel, _sender: Id) {
     present_window();
+}
+
+extern "C" fn toggle_game_mode(_this: Id, _cmd: Sel, _sender: Id) {
+    let window = STATUS_ITEM.with(|item| item.borrow().as_ref().and_then(|i| i.window.upgrade()));
+    if let Some(window) = window {
+        window.toggle_game_mode();
+    }
 }
 
 extern "C" fn handle_reopen_event(_this: Id, _cmd: Sel, _event: Id, _reply: Id) {
@@ -347,7 +379,6 @@ const NS_FONT_WEIGHT_SEMIBOLD: c_double = 0.3;
 const DROP_TITLE: &str = "Drop files to send them";
 const DROP_DETAIL: &str = "They go to all connected computers";
 const NO_COMPUTER_TITLE: &str = "No computer is connected";
-const DEFAULT_TOOLTIP: &CStr = c"Mousehole";
 
 const DROP_ZONE_WIDTH: c_double = 260.0;
 const DROP_ZONE_HEIGHT: c_double = 140.0;
@@ -394,7 +425,7 @@ extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
 /// controlled, the tooltip and the popover say how to get back. The popover also opens by
 /// itself, unless the user turned that off, because the pointer is on the other computer and
 /// cannot click the icon.
-pub fn set_remote(remote: Option<(String, String)>) {
+pub fn set_remote(remote: ControlTarget) {
     // Release the borrow before calling AppKit.
     let Some((button, popover, content, hint_open)) = STATUS_ITEM.with(|item| {
         item.borrow_mut().as_mut().map(|i| {
@@ -408,7 +439,7 @@ pub fn set_remote(remote: Option<(String, String)>) {
     unsafe {
         match remote {
             Some((name, bind)) => {
-                let shortcut = mac_shortcut(&bind);
+                let shortcut = crate::shortcut_button::shortcut_label(&bind);
                 set_content(
                     content,
                     false,
@@ -435,7 +466,7 @@ pub fn set_remote(remote: Option<(String, String)>) {
             }
             None => {
                 show_drop_prompt();
-                msg_send_void_id(button, sel(c"setToolTip:"), nsstring(DEFAULT_TOOLTIP));
+                show_usual_tooltip();
                 msg_send_void_isize(popover, sel(c"setBehavior:"), NS_POPOVER_BEHAVIOR_TRANSIENT);
                 if hint_open && msg_send_bool(popover, sel(c"isShown")) != 0 {
                     msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
@@ -448,6 +479,46 @@ pub fn set_remote(remote: Option<(String, String)>) {
             i.hint_open = open_by_itself;
         }
     });
+}
+
+/// Show in the image, the menu and the tooltip whether game mode is on.
+pub fn set_game_mode(game_mode: Option<GameMode>) {
+    // Release the borrow before calling AppKit.
+    let Some((button, item, icons)) = STATUS_ITEM.with(|item| {
+        item.borrow_mut().as_mut().map(|i| {
+            i.game_mode = game_mode.clone();
+            (i.button, i.game_mode_item, i.icons)
+        })
+    }) else {
+        return;
+    };
+    unsafe {
+        // `NSControlStateValueOn` is 1.
+        msg_send_void_isize(item, sel(c"setState:"), isize::from(game_mode.is_some()));
+        if let Some((with_controller, usual)) = icons {
+            let image = if game_mode.is_some() {
+                with_controller
+            } else {
+                usual
+            };
+            msg_send_void_id(button, sel(c"setImage:"), image);
+        }
+    }
+    show_usual_tooltip();
+}
+
+/// The tooltip while no other computer is controlled. [`set_remote`] sets it for the other case.
+fn show_usual_tooltip() {
+    let Some((button, game_mode)) = STATUS_ITEM.with(|item| {
+        item.borrow()
+            .as_ref()
+            .filter(|i| !i.remote_active)
+            .map(|i| (i.button, i.game_mode.clone()))
+    }) else {
+        return;
+    };
+    let text = game_mode.map_or_else(|| "Mousehole".to_string(), |game_mode| game_mode.text());
+    unsafe { set_tooltip(button, &text) };
 }
 
 /// Say that files can be dropped here, or that there is no computer to send them to. While
@@ -491,31 +562,6 @@ unsafe fn set_tooltip(button: Id, text: &str) {
     if let Ok(text) = CString::new(text) {
         msg_send_void_id(button, sel(c"setToolTip:"), nsstring(&text));
     }
-}
-
-/// The shortcut as the Mac shows it: `LeftCtrl+LeftShift+LeftMeta+LeftAlt` becomes `⌃⇧⌘⌥`.
-/// Other keys keep their names, after the modifiers.
-fn mac_shortcut(bind: &str) -> String {
-    let (mut modifiers, mut keys) = (String::new(), Vec::new());
-    for key in bind.split('+') {
-        let key = key.trim();
-        let name = key.trim_start_matches("Left").trim_start_matches("Right");
-        match name {
-            "Ctrl" | "Control" => modifiers.push('⌃'),
-            "Shift" => modifiers.push('⇧'),
-            "Meta" | "Super" | "Cmd" => modifiers.push('⌘'),
-            "Alt" | "Option" => modifiers.push('⌥'),
-            _ if !key.is_empty() => keys.push(key.to_string()),
-            _ => {}
-        }
-    }
-    if modifiers.is_empty() && keys.is_empty() {
-        // The daemon sends words when it has no shortcut to name.
-        return bind.to_string();
-    }
-    keys.insert(0, modifiers);
-    keys.retain(|k| !k.is_empty());
-    keys.join("+")
 }
 
 unsafe fn show_popover(popover: Id, button: Id) {
@@ -1038,26 +1084,4 @@ extern "C" {
         y: c_double,
         view: Id,
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::mac_shortcut;
-
-    #[test]
-    fn modifiers_become_symbols() {
-        assert_eq!(mac_shortcut("LeftCtrl+LeftShift+LeftMeta+LeftAlt"), "⌃⇧⌘⌥");
-        assert_eq!(mac_shortcut("RightCtrl+RightAlt"), "⌃⌥");
-    }
-
-    #[test]
-    fn other_keys_follow_the_modifiers() {
-        assert_eq!(mac_shortcut("LeftCtrl+Escape"), "⌃+Escape");
-        assert_eq!(mac_shortcut("ScrollLock"), "ScrollLock");
-    }
-
-    #[test]
-    fn words_from_the_daemon_stay() {
-        assert_eq!(mac_shortcut("the release shortcut"), "the release shortcut");
-    }
 }

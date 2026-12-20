@@ -44,8 +44,8 @@
     </section>
     <section>
       <item>
-        <attribute name="label" translatable="yes">_Suspend switching</attribute>
-        <attribute name="action">win.suspend-switching</attribute>
+        <attribute name="label" translatable="yes">_Game mode</attribute>
+        <attribute name="action">win.game-mode</attribute>
       </item>
       <item>
         <attribute name="label" translatable="yes">_Lock all computers</attribute>
@@ -799,6 +799,11 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                             </child>
                                           </object>
                                         </child>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="shortcuts_group">
+                                        <property name="title" translatable="yes">Shortcuts</property>
                                       </object>
                                     </child>
                                     <child>

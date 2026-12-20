@@ -16,7 +16,8 @@ use toml;
 
 use mousehole_cli::CliArgs;
 use mousehole_ipc::{
-    DEFAULT_POINTER_SPEED, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, parse_fingerprint,
+    DEFAULT_POINTER_SPEED, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, Shortcut, ShortcutError,
+    ShortcutSettings, parse_fingerprint,
 };
 
 use input_event::scancode::{
@@ -61,6 +62,82 @@ struct ConfigToml {
     pointer_speed: Option<u16>,
     /// when the user chose `pointer_speed`, in milliseconds since the Unix epoch
     pointer_speed_changed_at: Option<u64>,
+    shortcuts: Option<TomlShortcuts>,
+}
+
+/// A shortcut in the file. An empty text turns it off, while a missing entry means the default.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ShortcutChoice(pub Option<Shortcut>);
+
+impl TryFrom<String> for ShortcutChoice {
+    type Error = ShortcutError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if text.trim().is_empty() {
+            return Ok(Self(None));
+        }
+        text.parse().map(|shortcut| Self(Some(shortcut)))
+    }
+}
+
+impl From<ShortcutChoice> for String {
+    fn from(choice: ShortcutChoice) -> Self {
+        choice.0.map(String::from).unwrap_or_default()
+    }
+}
+
+/// [`ShortcutSettings`] in the file
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct TomlShortcuts {
+    enabled: Option<bool>,
+    home: Option<ShortcutChoice>,
+    home_changed_at: Option<u64>,
+    game_mode: Option<ShortcutChoice>,
+    left: Option<ShortcutChoice>,
+    right: Option<ShortcutChoice>,
+    top: Option<ShortcutChoice>,
+    bottom: Option<ShortcutChoice>,
+}
+
+impl TomlShortcuts {
+    fn new(settings: &ShortcutSettings, home_changed_at: u64) -> Self {
+        let at = |pos| {
+            let shortcut = settings.positions.get(&pos).copied();
+            shortcut.map(|s| ShortcutChoice(Some(s)))
+        };
+        Self {
+            enabled: Some(settings.enabled),
+            home: Some(ShortcutChoice(settings.home)),
+            home_changed_at: (home_changed_at != 0).then_some(home_changed_at),
+            game_mode: Some(ShortcutChoice(settings.game_mode)),
+            left: at(Position::Left),
+            right: at(Position::Right),
+            top: at(Position::Top),
+            bottom: at(Position::Bottom),
+        }
+    }
+}
+
+impl From<&TomlShortcuts> for ShortcutSettings {
+    fn from(toml: &TomlShortcuts) -> Self {
+        let default = Self::default();
+        let positions = [
+            (Position::Left, toml.left),
+            (Position::Right, toml.right),
+            (Position::Top, toml.top),
+            (Position::Bottom, toml.bottom),
+        ];
+        Self {
+            enabled: toml.enabled.unwrap_or(default.enabled),
+            home: toml.home.map_or(default.home, |choice| choice.0),
+            game_mode: toml.game_mode.map_or(default.game_mode, |choice| choice.0),
+            positions: positions
+                .into_iter()
+                .filter_map(|(pos, choice)| Some((pos, choice?.0?)))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -78,6 +155,8 @@ struct TomlClient {
     enter_hook: Option<String>,
     leave_hook: Option<String>,
     fingerprint: Option<String>,
+    shortcut: Option<ShortcutChoice>,
+    shortcut_changed_at: Option<u64>,
 }
 
 impl ConfigToml {
@@ -313,6 +392,9 @@ pub struct ConfigClient {
     pub leave_hook: Option<String>,
     /// SHA-256 fingerprint of the certificate the client must have
     pub fingerprint: Option<String>,
+    /// `None` if neither the user nor Mousehole has chosen one yet
+    pub shortcut: Option<ShortcutChoice>,
+    pub shortcut_changed_at: u64,
 }
 
 /// The speed in use for a value from the file. Out of range, the nearest possible one is taken.
@@ -357,6 +439,8 @@ impl From<TomlClient> for ConfigClient {
             enter_hook,
             leave_hook,
             fingerprint,
+            shortcut: toml.shortcut,
+            shortcut_changed_at: toml.shortcut_changed_at.unwrap_or(0),
         }
     }
 }
@@ -391,6 +475,9 @@ impl From<ConfigClient> for TomlClient {
             enter_hook,
             leave_hook,
             fingerprint: client.fingerprint,
+            shortcut: client.shortcut,
+            shortcut_changed_at: (client.shortcut_changed_at != 0)
+                .then_some(client.shortcut_changed_at),
         }
     }
 }
@@ -735,6 +822,28 @@ impl Config {
             pointer_speed_to_toml(percent, changed_at);
     }
 
+    /// the shortcuts that do not belong to a client
+    pub fn shortcuts(&self) -> ShortcutSettings {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.shortcuts.as_ref())
+            .map(ShortcutSettings::from)
+            .unwrap_or_default()
+    }
+
+    /// when the shortcut for this computer was chosen, see
+    /// [`mousehole_ipc::ClientConfig::shortcut_changed_at`]
+    pub fn home_shortcut_changed_at(&self) -> u64 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.shortcuts.as_ref()?.home_changed_at)
+            .unwrap_or(0)
+    }
+
+    pub fn set_shortcuts(&mut self, settings: &ShortcutSettings, home_changed_at: u64) {
+        self.toml_mut().shortcuts = Some(TomlShortcuts::new(settings, home_changed_at));
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         self.toml_mut().clients = Some(clients.into_iter().map(|c| c.into()).collect::<Vec<_>>());
@@ -1043,5 +1152,32 @@ mod tests {
         assert_ne!(metadata.ino(), inode, "the file was written in place");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing is left");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_are_the_same_after_saving() {
+        let mut toml = ConfigToml::default();
+        let mut settings = ShortcutSettings {
+            game_mode: None,
+            home: Some("Ctrl+Alt+M".parse().unwrap()),
+            ..Default::default()
+        };
+        settings
+            .positions
+            .insert(Position::Left, "Ctrl+Alt+Left".parse().unwrap());
+        toml.shortcuts = Some(TomlShortcuts::new(&settings, 5));
+        let text = toml::to_string_pretty(&toml).unwrap();
+        assert!(text.contains("game_mode = \"\""), "{text}");
+        let read: ConfigToml = toml::from_str(&text).unwrap();
+        assert_eq!(ShortcutSettings::from(&read.shortcuts.unwrap()), settings);
+    }
+
+    #[test]
+    fn missing_shortcuts_are_the_defaults() {
+        let read: ConfigToml = toml::from_str("[shortcuts]\nhome = \"F13\"").unwrap();
+        let settings = ShortcutSettings::from(&read.shortcuts.unwrap());
+        assert_eq!(settings.home, Some("F13".parse().unwrap()));
+        assert_eq!(settings.game_mode, ShortcutSettings::default().game_mode);
+        assert!(settings.enabled);
     }
 }

@@ -1,4 +1,7 @@
-use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use super::{
+    Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError,
+    shortcuts::ShortcutFilter,
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -20,6 +23,8 @@ use core_graphics::{
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    scancode::Linux,
+    shortcut::{Modifiers, Shortcut},
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
@@ -31,10 +36,11 @@ use std::{
     sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
     thread::{self},
+    time::Instant,
 };
 use tokio::sync::{
     Mutex,
-    mpsc::{self, Receiver, Sender},
+    mpsc::{self, Receiver, Sender, UnboundedSender},
     oneshot,
 };
 
@@ -58,11 +64,18 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: XMods,
+    /// picks out the user's shortcuts
+    shortcuts: ShortcutFilter,
+    /// The codes of the keys whose press went to the programs on this computer. Their release
+    /// has to go there too, also if the input is captured by then.
+    local_keys: HashSet<i64>,
 }
 
 #[derive(Debug)]
 enum ProducerEvent {
     Release,
+    Enter(Position),
+    SetShortcuts(Vec<Shortcut>, UnboundedSender<Shortcut>),
     Create(Position),
     Destroy(Position),
     Grab(Position),
@@ -78,6 +91,8 @@ impl InputCaptureState {
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
+            shortcuts: Default::default(),
+            local_keys: Default::default(),
         };
         res.update_bounds()?;
         Ok(res)
@@ -165,9 +180,76 @@ impl InputCaptureState {
         CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
     }
 
+    /// Start to capture at the current place of the cursor. Returns whether that happened.
+    fn enter(&mut self, position: Position) -> Result<bool, CaptureError> {
+        // Without the release of a button, a program here would go on dragging.
+        let dragging = (0..3).any(|button| unsafe {
+            CGEventSourceButtonState(CGEventSourceStateID::CombinedSessionState as i32, button)
+        });
+        if self.current_pos.is_some() || dragging || !self.active_clients.contains(&position) {
+            return Ok(false);
+        }
+        let location = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+            .and_then(CGEvent::new)
+            .map_err(|()| CaptureError::CursorLocation)?
+            .location();
+        self.enter_position = Some(location);
+        self.hide_cursor()?;
+        self.current_pos = Some(position);
+        Ok(true)
+    }
+
+    /// Whether a keyboard event belongs to a shortcut.
+    fn is_shortcut(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
+        let pressed = match event_type {
+            CGEventType::KeyDown => true,
+            CGEventType::KeyUp => false,
+            _ => return false,
+        };
+        let Some(key) = map_key(event)
+            .ok()
+            .and_then(|key| Linux::try_from(key).ok())
+        else {
+            return false;
+        };
+        let held = held_modifiers(event.get_flags());
+        self.shortcuts.takes(key, pressed, held, Instant::now())
+    }
+
+    /// Follow which keys are down for the programs on this computer. Returns whether the event
+    /// is the release of one that they saw being pressed.
+    fn releases_local_key(&mut self, event_type: CGEventType, event: &CGEvent) -> bool {
+        let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+        let pressed = match event_type {
+            CGEventType::KeyDown => true,
+            CGEventType::KeyUp => false,
+            CGEventType::FlagsChanged => {
+                // Caps Lock has no release that we could follow
+                let Some(modifier) = map_key(event)
+                    .ok()
+                    .and_then(|key| Linux::try_from(key).ok())
+                    .and_then(Modifiers::of_key)
+                else {
+                    return false;
+                };
+                let held = held_modifiers(event.get_flags());
+                held.with(modifier) == held
+            }
+            _ => return false,
+        };
+        if !pressed {
+            return self.local_keys.remove(&code);
+        }
+        if self.current_pos.is_none() {
+            self.local_keys.insert(code);
+        }
+        false
+    }
+
     async fn handle_producer_event(
         &mut self,
         producer_event: ProducerEvent,
+        event_tx: &Sender<(Position, CaptureEvent)>,
     ) -> Result<(), CaptureError> {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
@@ -176,6 +258,15 @@ impl InputCaptureState {
                     self.show_cursor()?;
                     self.current_pos = None;
                 }
+            }
+            ProducerEvent::Enter(pos) => {
+                if self.enter(pos)? {
+                    // The event tap waits for `self`, so this comes before all input.
+                    let _ = event_tx.send((pos, CaptureEvent::Begin)).await;
+                }
+            }
+            ProducerEvent::SetShortcuts(shortcuts, pressed_tx) => {
+                self.shortcuts.set(shortcuts, pressed_tx);
             }
             ProducerEvent::Grab(pos) => {
                 if self.current_pos.is_none() {
@@ -225,6 +316,77 @@ impl InputCaptureState {
     }
 }
 
+fn map_key(ev: &CGEvent) -> Result<u32, CaptureError> {
+    let code = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+    match KeyMap::from_key_mapping(KeyMapping::Mac(code as u16)) {
+        Ok(k) => Ok(k.evdev as u32),
+        Err(()) => Err(CaptureError::KeyMapError(code)),
+    }
+}
+
+/// The modifier keys that are down according to the flags of an event.
+fn held_modifiers(flags: CGEventFlags) -> Modifiers {
+    // The bits for the left and right key are from IOKit's IOLLEvent.h.
+    const KEYS: [(CGEventFlags, [(u64, Modifiers); 2]); 4] = [
+        (
+            CGEventFlags::CGEventFlagControl,
+            [(0x1, Modifiers::LEFT_CTRL), (0x2000, Modifiers::RIGHT_CTRL)],
+        ),
+        (
+            CGEventFlags::CGEventFlagShift,
+            [(0x2, Modifiers::LEFT_SHIFT), (0x4, Modifiers::RIGHT_SHIFT)],
+        ),
+        (
+            CGEventFlags::CGEventFlagCommand,
+            [(0x8, Modifiers::LEFT_META), (0x10, Modifiers::RIGHT_META)],
+        ),
+        (
+            CGEventFlags::CGEventFlagAlternate,
+            [(0x20, Modifiers::LEFT_ALT), (0x40, Modifiers::RIGHT_ALT)],
+        ),
+    ];
+    let mut held = Modifiers::none();
+    for (either, sides) in KEYS {
+        if !flags.contains(either) {
+            continue;
+        }
+        let before = held;
+        for (bit, modifier) in sides {
+            if flags.bits() & bit != 0 {
+                held = held.with(modifier);
+            }
+        }
+        if held == before {
+            // events made by a program can lack the side
+            held = held.with(sides[0].1);
+        }
+    }
+    held
+}
+
+/// The modifiers of the flags as `(depressed, locked)`.
+fn x_modifiers(flags: CGEventFlags) -> (XMods, XMods) {
+    let mut depressed = XMods::empty();
+    let mut locked = XMods::empty();
+    if flags.contains(CGEventFlags::CGEventFlagShift) {
+        depressed |= XMods::ShiftMask;
+    }
+    if flags.contains(CGEventFlags::CGEventFlagControl) {
+        depressed |= XMods::ControlMask;
+    }
+    if flags.contains(CGEventFlags::CGEventFlagAlternate) {
+        depressed |= XMods::Mod1Mask;
+    }
+    if flags.contains(CGEventFlags::CGEventFlagCommand) {
+        depressed |= XMods::Mod4Mask;
+    }
+    if flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
+        depressed |= XMods::LockMask;
+        locked |= XMods::LockMask;
+    }
+    (depressed, locked)
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
@@ -236,14 +398,6 @@ fn get_events(
             time: 0,
             dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
             dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
-        }
-    }
-
-    fn map_key(ev: &CGEvent) -> Result<u32, CaptureError> {
-        let code = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
-        match KeyMap::from_key_mapping(KeyMapping::Mac(code as u16)) {
-            Ok(k) => Ok(k.evdev as u32),
-            Err(()) => Err(CaptureError::KeyMapError(code)),
         }
     }
 
@@ -265,26 +419,7 @@ fn get_events(
             })));
         }
         CGEventType::FlagsChanged => {
-            let mut depressed = XMods::empty();
-            let mut mods_locked = XMods::empty();
-            let cg_flags = ev.get_flags();
-
-            if cg_flags.contains(CGEventFlags::CGEventFlagShift) {
-                depressed |= XMods::ShiftMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagControl) {
-                depressed |= XMods::ControlMask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlternate) {
-                depressed |= XMods::Mod1Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagCommand) {
-                depressed |= XMods::Mod4Mask;
-            }
-            if cg_flags.contains(CGEventFlags::CGEventFlagAlphaShift) {
-                depressed |= XMods::LockMask;
-                mods_locked |= XMods::LockMask;
-            }
+            let (depressed, mods_locked) = x_modifiers(ev.get_flags());
 
             // check if pressed or released
             let state = if depressed > *modifier_state { 1 } else { 0 };
@@ -521,6 +656,12 @@ fn create_event_tap<'a>(
             return CallbackResult::Keep;
         }
 
+        if state.is_shortcut(event_type, cg_ev) {
+            cg_ev.set_type(CGEventType::Null);
+            return CallbackResult::Drop;
+        }
+        let releases_local_key = state.releases_local_key(event_type, cg_ev);
+
         // Are we in a client?
         if let Some(current_pos) = state.current_pos {
             capture_position = Some(current_pos);
@@ -556,6 +697,10 @@ fn create_event_tap<'a>(
                     .blocking_send(ProducerEvent::Grab(new_pos))
                     .expect("Failed to send notification");
             }
+        } else if matches!(event_type, CGEventType::FlagsChanged) {
+            // `get_events` tells a press from a release by what was down before. After a
+            // shortcut, the first event of a capture is the release of its modifiers.
+            state.modifier_state = x_modifiers(cg_ev.get_flags()).0;
         }
 
         if let Some(pos) = capture_position {
@@ -564,6 +709,9 @@ fn create_event_tap<'a>(
                 // may already be closed when the InputCapture instance is dropped.
                 let _ = event_tx.blocking_send((pos, *e));
             });
+            if releases_local_key {
+                return CallbackResult::Keep;
+            }
             // Returning Drop should stop the event from being processed
             // but core fundation still returns the event
             cg_ev.set_type(CGEventType::Null);
@@ -701,6 +849,7 @@ impl MacOSInputCapture {
         log::info!("Enabling CGEvent tap");
         let event_tap_thread_state = state.clone();
         let event_tap_notify = notify_tx.clone();
+        let begin_tx = event_tx.clone();
         thread::spawn(move || {
             event_tap_thread(
                 event_tap_thread_state,
@@ -722,7 +871,7 @@ impl MacOSInputCapture {
                             break;
                         };
                         let mut state = state.lock().await;
-                        state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
+                        state.handle_producer_event(producer_event, &begin_tx).await.unwrap_or_else(|e| {
                             log::error!("Failed to handle producer event: {e}");
                         })
                     }
@@ -810,6 +959,27 @@ impl Capture for MacOSInputCapture {
         Ok(())
     }
 
+    async fn enter(&mut self, pos: Position) -> Result<bool, CaptureError> {
+        let notify_tx = self.notify_tx.clone();
+        tokio::task::spawn_local(async move {
+            let _ = notify_tx.send(ProducerEvent::Enter(pos)).await;
+        });
+        Ok(true)
+    }
+
+    async fn set_shortcuts(
+        &mut self,
+        shortcuts: Vec<Shortcut>,
+        pressed_tx: UnboundedSender<Shortcut>,
+    ) -> Result<bool, CaptureError> {
+        let notify_tx = self.notify_tx.clone();
+        tokio::task::spawn_local(async move {
+            let event = ProducerEvent::SetShortcuts(shortcuts, pressed_tx);
+            let _ = notify_tx.send(event).await;
+        });
+        Ok(true)
+    }
+
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
     }
@@ -845,6 +1015,8 @@ extern "C" {
         seconds: CFTimeInterval,
     );
     fn CGPreflightListenEventAccess() -> bool;
+    /// Whether a mouse button is down. The first argument is a `CGEventSourceStateID`.
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     /// Re-enable an event tap that was disabled by a
     /// `kCGEventTapDisabledByTimeout` event. The Apple-documented
     /// recovery path: see Quartz Event Services Reference. The `tap`
@@ -913,5 +1085,24 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_tell_left_from_right() {
+        let control = CGEventFlags::CGEventFlagControl.bits();
+        let option = CGEventFlags::CGEventFlagAlternate.bits();
+        let held = |bits| held_modifiers(CGEventFlags::from_bits_retain(bits));
+        assert_eq!(
+            held(control | 0x1 | option | 0x40),
+            Modifiers::LEFT_CTRL.with(Modifiers::RIGHT_ALT)
+        );
+        // a program that presses Control need not say which one
+        assert_eq!(held(control), Modifiers::LEFT_CTRL);
+        assert_eq!(held(0), Modifiers::none());
     }
 }

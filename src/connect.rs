@@ -5,7 +5,7 @@ use crate::config::local_commit;
 use crate::crypto;
 use crate::listen::VerifyPeerCertificateFn;
 use local_channel::mpsc::{Receiver, Sender, channel};
-use mousehole_ipc::{ClientHandle, DEFAULT_PORT};
+use mousehole_ipc::{ClientHandle, DEFAULT_PORT, DeviceLostReason};
 use mousehole_proto::{MAX_EVENT_SIZE, ProtoEvent, ProtocolError};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -274,7 +274,7 @@ struct Shared {
     connecting: Rc<RefCell<HashSet<ClientHandle>>>,
     event_tx: Sender<(ClientHandle, ProtoEvent)>,
     failure_tx: Sender<ConnectFailure>,
-    /// receives a client whenever its `alive` flag changes
+    /// receives a client whenever its `alive` or `game_mode` flag changes
     alive_tx: Sender<ClientHandle>,
 }
 
@@ -323,6 +323,21 @@ impl ClientConnections {
     pub(crate) fn known_unusable(&self, handle: ClientHandle) -> bool {
         let clients = &self.shared.client_manager;
         clients.active_addr(handle).is_some() && clients.alive(handle) == Some(false)
+    }
+
+    /// Why a client takes no input although it is connected.
+    pub(crate) fn refusal(&self, handle: ClientHandle) -> DeviceLostReason {
+        if self.shared.client_manager.game_mode(handle) {
+            DeviceLostReason::GameMode
+        } else {
+            DeviceLostReason::EmulationUnavailable
+        }
+    }
+
+    /// Whether the client is connected and accepts input.
+    pub(crate) fn ready(&self, handle: ClientHandle) -> bool {
+        let clients = &self.shared.client_manager;
+        clients.active_addr(handle).is_some() && clients.alive(handle) == Some(true)
     }
 
     /// By how much movement for the client has to be multiplied, see
@@ -453,8 +468,17 @@ impl Shared {
                 }
                 ProtoEvent::Pong(alive) => {
                     self.client_manager.set_active_addr(handle, Some(addr));
+                    if alive {
+                        // in case the message that it has ended was lost
+                        self.set_game_mode(handle, false);
+                    }
                     self.set_alive(handle, Some(alive));
                     answered.set(true);
+                }
+                ProtoEvent::GameMode(on) => {
+                    if self.is_in_use(handle, conn).await {
+                        self.set_game_mode(handle, on);
+                    }
                 }
                 ProtoEvent::Hello { commit } => {
                     self.client_manager.set_peer_commit(handle, Some(commit));
@@ -508,6 +532,7 @@ impl Shared {
         }
         self.client_manager.set_active_addr(handle, None);
         self.client_manager.set_peer_commit(handle, None);
+        self.set_game_mode(handle, false);
         self.set_alive(handle, None);
     }
 
@@ -516,6 +541,12 @@ impl Shared {
             .read()
             .expect("lock")
             .contains_key(fingerprint)
+    }
+
+    fn set_game_mode(&self, handle: ClientHandle, on: bool) {
+        if self.client_manager.set_game_mode(handle, on) {
+            let _ = self.alive_tx.send(handle);
+        }
     }
 
     fn set_alive(&self, handle: ClientHandle, alive: Option<bool>) {

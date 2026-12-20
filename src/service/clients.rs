@@ -21,6 +21,7 @@ impl Service {
 
     pub(super) fn add_client(&mut self) {
         let handle = self.client_manager.add_client();
+        self.assign_client_shortcuts();
         log::info!("added client {handle}");
         let (c, s) = self.client_manager.get_state(handle).unwrap();
         self.notify_frontend(FrontendEvent::Created(handle, c, s));
@@ -35,6 +36,7 @@ impl Service {
             .unwrap_or(false)
         {
             self.capture.destroy(handle);
+            self.update_shortcuts();
         }
         self.notify_frontend(FrontendEvent::Deleted(handle));
     }
@@ -51,6 +53,7 @@ impl Service {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
             self.capture.destroy(handle);
+            self.update_shortcuts();
             self.stop_share_peer(handle);
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
@@ -76,6 +79,7 @@ impl Service {
 
         if self.client_manager.activate_client(handle) {
             self.capture.create(handle, pos, CaptureType::Default);
+            self.update_shortcuts();
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
 

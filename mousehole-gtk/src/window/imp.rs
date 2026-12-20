@@ -8,14 +8,18 @@ use glib::subclass::InitializingObject;
 use gtk::glib::clone;
 use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, glib};
 
-use mousehole_ipc::{DEFAULT_PORT, FrontendRequestWriter};
+use mousehole_ipc::{
+    ClientHandle, DEFAULT_PORT, FrontendRequestWriter, Shortcut, ShortcutSettings,
+};
 
-use super::{pairing_dialogs::OpenDialog, speed_offer::ClientSpeed};
+use super::{pairing_dialogs::OpenDialog, shortcuts::ShortcutRows, speed_offer::ClientSpeed};
 use crate::{layout_grid::LayoutGrid, pointer_speed_row::PointerSpeedRow};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/window.ui")]
 pub struct Window {
+    #[template_child]
+    pub shortcuts_group: TemplateChild<PreferencesGroup>,
     #[template_child]
     pub return_hint_group: TemplateChild<PreferencesGroup>,
     #[template_child]
@@ -94,6 +98,9 @@ pub struct Window {
     pub layout_grid: RefCell<Option<LayoutGrid>>,
     /// What decides whether a speed is offered, by client.
     pub speeds: RefCell<std::collections::BTreeMap<mousehole_ipc::ClientHandle, ClientSpeed>>,
+    pub shortcut_settings: RefCell<ShortcutSettings>,
+    pub client_shortcuts: RefCell<HashMap<ClientHandle, Option<Shortcut>>>,
+    pub shortcut_rows: RefCell<Option<ShortcutRows>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
     /// Rows of the computers found on the network, by fingerprint.
     pub discovered_rows: RefCell<HashMap<String, ActionRow>>,
@@ -322,6 +329,7 @@ impl ObjectImpl for Window {
         obj.setup_sidebar();
         obj.setup_send_help();
         obj.setup_clients();
+        obj.setup_shortcuts();
         obj.setup_authorized();
         obj.rebuild_received_list();
         obj.connect_is_active_notify(|window| {

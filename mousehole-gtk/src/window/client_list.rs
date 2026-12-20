@@ -119,10 +119,11 @@ impl Window {
 
     /// Rebuild the arrangement grid. Needed after every change to the name, the position
     /// or the number of clients.
-    fn refresh_layout(&self) {
+    pub(super) fn refresh_layout(&self) {
         let Some(grid) = self.imp().layout_grid.borrow().clone() else {
             return;
         };
+        let shortcuts = self.imp().client_shortcuts.borrow().clone();
         let clients: Vec<LayoutClient> = self
             .clients()
             .iter::<ClientObject>()
@@ -134,12 +135,16 @@ impl Window {
                     .unwrap_or_else(|| "Unnamed computer".to_string()),
                 pos: client.position().parse().unwrap_or_default(),
                 connected: self.imp().connected.borrow().contains(&client.handle()),
+                shortcut: self.layout_label(shortcuts.get(&client.handle()).copied().flatten()),
             })
             .collect();
         grid.set_clients(&clients);
+        let own_shortcut = self.imp().shortcut_settings.borrow().home;
+        grid.set_own_shortcut(self.layout_label(own_shortcut).as_deref());
+        self.refresh_shortcuts();
     }
 
-    fn clients(&self) -> gio::ListStore {
+    pub(super) fn clients(&self) -> gio::ListStore {
         self.imp()
             .clients
             .borrow()
@@ -192,6 +197,7 @@ impl Window {
         state: ClientState,
     ) {
         self.note_chosen_speed(handle, &client);
+        self.note_shortcut(handle, &client);
         let offered_state = state.clone();
         let (connected, controllable) = (state.data_connected, state.alive);
         let (speed, suggested_speed) = (client.pointer_speed, state.suggested_pointer_speed);
@@ -199,6 +205,7 @@ impl Window {
             .append(&ClientObject::new(handle, client, state));
         if let Some(row) = self.row_by_handle(handle) {
             row.set_connection_state(connected);
+            row.set_game_mode(offered_state.game_mode);
             row.set_controllable_state(controllable);
             row.set_pointer_speed(speed);
             row.set_suggested_pointer_speed(suggested_speed);
@@ -216,9 +223,17 @@ impl Window {
         };
         self.clients().remove(idx);
         self.forget_speed(handle);
+        self.imp().client_shortcuts.borrow_mut().remove(&handle);
         self.track_connected(handle, false);
         self.update_client_placeholder();
         self.refresh_layout();
+    }
+
+    fn note_shortcut(&self, handle: ClientHandle, client: &ClientConfig) {
+        self.imp()
+            .client_shortcuts
+            .borrow_mut()
+            .insert(handle, client.shortcut);
     }
 
     pub(super) fn update_client_config(&self, handle: ClientHandle, client: ClientConfig) {
@@ -227,6 +242,7 @@ impl Window {
             return;
         };
         self.note_chosen_speed(handle, &client);
+        self.note_shortcut(handle, &client);
         row.set_hostname(client.hostname);
         row.set_port(client.port);
         row.set_position(client.pos);
@@ -243,6 +259,7 @@ impl Window {
         self.note_suggested_speed(handle, &state);
         row.set_active(state.active);
         row.set_connection_state(state.data_connected);
+        row.set_game_mode(state.game_mode);
         row.set_controllable_state(state.alive);
         row.set_suggested_pointer_speed(state.suggested_pointer_speed);
         self.track_connected(handle, state.data_connected);

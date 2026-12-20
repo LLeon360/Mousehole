@@ -1,6 +1,6 @@
 //! The icon that Mousehole keeps in the menu bar (macOS), the notification area (Windows)
 //! or the system tray (Linux), and what it shows while this keyboard and mouse control
-//! another computer.
+//! another computer, or while game mode is on.
 //!
 //! Each system has its own file because the three work differently and share no code. This
 //! file is the only place that chooses between them, so the rest of the program calls
@@ -50,6 +50,27 @@ pub fn setup(app: &adw::Application, window: &Window) {
 /// Tell the icon which computer is controlled, or that none is.
 pub fn set_remote(remote: ControlTarget) {
     system::set_remote(remote);
+}
+
+/// Show at the icon whether game mode is on. `shortcut` turns it off, if there is one.
+pub fn set_game_mode(on: bool, shortcut: Option<String>) {
+    system::set_game_mode(on.then_some(GameMode { shortcut }));
+}
+
+/// Game mode, while it is on.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct GameMode {
+    /// What turns it off.
+    shortcut: Option<String>,
+}
+
+impl GameMode {
+    fn text(&self) -> String {
+        match &self.shortcut {
+            Some(shortcut) => format!("Game mode is on. Press {shortcut} to turn it off."),
+            None => "Game mode is on".to_string(),
+        }
+    }
 }
 
 /// Show a text next to the icon for a few seconds. Only where [`USES_NOTIFICATIONS`] is false.

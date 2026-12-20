@@ -26,10 +26,11 @@ pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, is_servic
 pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
 pub use error::{ConnectionError, IpcError, IpcListenerCreationError};
 pub use fingerprint::parse_fingerprint;
+pub use input_event::shortcut::{Shortcut, ShortcutError};
 pub use listen::AsyncFrontendListener;
 pub use messages::{
     DeviceLostReason, FileOffer, FileOfferExpiredReason, FrontendEvent, FrontendRequest, ShelfItem,
-    Status,
+    ShortcutSettings, Status,
 };
 #[cfg(unix)]
 pub use paths::default_socket_path;

@@ -56,11 +56,10 @@ impl Service {
             return;
         }
         self.switching_enabled = enabled;
-        log::info!(
-            "edge switching {}",
-            if enabled { "resumed" } else { "suspended" }
-        );
+        log::info!("game mode is {}", if enabled { "off" } else { "on" });
         self.capture.set_switching_enabled(enabled);
+        self.emulation.set_game_mode(!enabled);
+        self.update_shortcuts();
         self.notify_frontend(FrontendEvent::SwitchingEnabled(enabled));
     }
 
@@ -128,12 +127,14 @@ impl Service {
             .active_control
             .filter(|_| self.config.show_control_indicator());
         let release_bind = active_client.map(|_| {
-            // `return_bind` is the easier one to press, but optional
+            // `release_bind` always works, but is the hardest one to press
             let return_bind = self.config.return_bind();
-            if return_bind.is_empty() {
-                format_bind(&self.config.release_bind())
-            } else {
+            if !return_bind.is_empty() {
                 format_bind(&return_bind)
+            } else if let Some(shortcut) = self.home_shortcut() {
+                shortcut.to_string()
+            } else {
+                format_bind(&self.config.release_bind())
             }
         });
         self.notify_frontend(FrontendEvent::ControlStatus {

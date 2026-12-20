@@ -4,8 +4,9 @@ use event_thread::EventThread;
 use futures::Stream;
 use std::pin::Pin;
 
+use input_event::shortcut::Shortcut;
 use std::task::ready;
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{Receiver, UnboundedSender, channel};
 
 use super::{Capture, CaptureError, CaptureEvent, Position};
 
@@ -32,6 +33,20 @@ impl Capture for WindowsInputCapture {
     async fn release(&mut self) -> Result<(), CaptureError> {
         self.event_thread.release_capture();
         Ok(())
+    }
+
+    async fn enter(&mut self, pos: Position) -> Result<bool, CaptureError> {
+        self.event_thread.enter(pos);
+        Ok(true)
+    }
+
+    async fn set_shortcuts(
+        &mut self,
+        shortcuts: Vec<Shortcut>,
+        pressed_tx: UnboundedSender<Shortcut>,
+    ) -> Result<bool, CaptureError> {
+        self.event_thread.set_shortcuts(shortcuts, pressed_tx);
+        Ok(true)
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {

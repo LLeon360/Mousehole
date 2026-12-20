@@ -42,6 +42,7 @@ pub struct ClientRow {
     /// What the daemon last reported, for the words under the name.
     pub connected: Cell<bool>,
     pub controllable: Cell<Option<bool>>,
+    pub game_mode: Cell<bool>,
 }
 
 #[glib::object_subclass]
@@ -290,7 +291,7 @@ impl ClientRow {
                 "dim-label",
                 "Not ready to be controlled. If it is not connected yet, moving the mouse to \
                  it connects. If it is connected, it can't accept input right now: it may be \
-                 asleep, or Mousehole may lack the permission to control it.",
+                 asleep or in game mode, or Mousehole may lack the permission to control it.",
             )
         };
         let indicator = &self.controllable_indicator;
