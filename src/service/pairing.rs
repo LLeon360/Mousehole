@@ -70,6 +70,7 @@ impl Service {
             hostname: Some(name),
             port,
             pos: Position::default(),
+            pos_changed_at: 0,
             active: false,
             enter_hook: None,
             leave_hook: None,

@@ -51,3 +51,26 @@ separator.sidebar-divider {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
 }
+
+/* A computer that cannot be reached now. */
+.layout-chip.offline {
+    opacity: 0.55;
+    border: 1px dashed alpha(currentColor, 0.4);
+}
+
+/* The guided tour. The outline's shadow dims everything around the widget it highlights. */
+.tour-ring {
+    border: 3px solid @accent_color;
+    border-radius: 14px;
+    box-shadow: 0 0 0 4000px alpha(black, 0.6);
+}
+
+/* For steps that point at nothing in this window. */
+.tour-scrim {
+    background-color: alpha(black, 0.6);
+}
+
+.tour-card {
+    padding: 16px;
+    box-shadow: 0 6px 24px alpha(black, 0.35);
+}

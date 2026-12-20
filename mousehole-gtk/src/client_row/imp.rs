@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -34,6 +34,9 @@ pub struct ClientRow {
     hostname_edit: PendingEdit,
     port_edit: PendingEdit,
     pub client_object: RefCell<Option<ClientObject>>,
+    /// What the daemon last reported, for the words under the name.
+    pub connected: Cell<bool>,
+    pub controllable: Cell<Option<bool>>,
 }
 
 #[glib::object_subclass]
@@ -257,11 +260,14 @@ impl ClientRow {
     }
 
     pub(super) fn set_connection_state(&self, connected: bool) {
+        self.connected.set(connected);
         let class = if connected { "success" } else { "warning" };
         self.dns_button.set_css_classes(&[class]);
     }
 
-    pub(super) fn set_controllable_state(&self, controllable: bool) {
+    pub(super) fn set_controllable_state(&self, controllable: Option<bool>) {
+        self.controllable.set(controllable);
+        let controllable = controllable == Some(true);
         let (class, tooltip) = if controllable {
             ("success", "This computer accepts keyboard and mouse input")
         } else {

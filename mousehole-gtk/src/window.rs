@@ -15,6 +15,7 @@ mod pairing_dialogs;
 mod received_files;
 mod send_files;
 mod shelf;
+mod tour;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -41,6 +42,7 @@ impl Window {
         window.setup_switching_action();
         window.setup_lock_all_action();
         window.setup_about_action();
+        window.setup_tour();
         window
     }
 

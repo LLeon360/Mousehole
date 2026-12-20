@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::task::{JoinSet, spawn_local};
 
 use crate::channel::Connection;
-use crate::protocol::{self, DataMsg, EdgePosition, FrameError};
+use crate::protocol::{self, DataMsg, FrameError};
 
 /// Two computers that dial each other at the same time get two connections. For this long after
 /// the first one, a second one may replace it. Later ones are dropped, so that repeated dials do
@@ -198,13 +198,12 @@ impl Peers {
     }
 
     /// Returns false if the connection turned out to be broken.
-    pub fn send_position(&self, fingerprint: &str, position: EdgePosition) -> bool {
+    pub fn send_position(&self, fingerprint: &str, msg: DataMsg) -> bool {
         let Some(peer) = self.by_fingerprint.get(fingerprint) else {
-            log::debug!("reciprocal-position: peer {fingerprint} not connected");
+            log::debug!("position: peer {fingerprint} not connected");
             return true;
         };
-        let msg = Arc::new(DataMsg::ReciprocalPosition(position));
-        peer.try_send(fingerprint, msg)
+        peer.try_send(fingerprint, Arc::new(msg))
     }
 
     /// Send clipboard content to all peers and return those whose connection turned out to be

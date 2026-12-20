@@ -28,8 +28,12 @@ impl Service {
         match event {
             ShareEvent::PeerConnected { fingerprint, addr } => {
                 log::info!("data connection opened: {fingerprint} ({addr})");
-                self.share_peers.insert(fingerprint, addr.ip());
+                self.share_peers.insert(fingerprint.clone(), addr.ip());
                 self.update_data_connected();
+                // the layout may have changed on either side while the two were apart
+                if let Some(handle) = self.client_of_share_peer(&fingerprint) {
+                    self.send_position_claim(handle);
+                }
             }
             ShareEvent::PeerDisconnected(fp) => {
                 log::info!("data connection closed: {fp}");
@@ -85,6 +89,11 @@ impl Service {
                 self.shelf = items.collect();
                 self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
             }
+            ShareEvent::PositionClaimReceived {
+                fingerprint,
+                pos,
+                changed_at,
+            } => self.apply_position_claim(&fingerprint, pos, changed_at),
             ShareEvent::ReciprocalPositionReceived { fingerprint, pos } => {
                 self.apply_position_from_peer(&fingerprint, pos);
             }

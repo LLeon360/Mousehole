@@ -234,7 +234,17 @@ scripts/copy-macos-dylib.sh "target/release/bundle/osx/Mousehole.app/Contents/Ma
 
 Move `Mousehole.app` to the Applications folder. It is not signed by a registered developer. If macOS
 refuses to open an app that you built or copied, allow it under Privacy & Security in the system
-settings. After you build a new version, macOS may ask for the Accessibility permission again.
+settings.
+
+> [!WARNING]
+> **Every new build loses the Accessibility permission, and macOS does not tell you.** The build is
+> signed ad hoc, so macOS identifies it by its exact hash, and each rebuild has a different one. The
+> Mousehole entry under Privacy & Security → Accessibility stays switched on but belongs to the old
+> build. The new build then shows "Input capture is off" and reports to the other computers that it
+> cannot take input (they show "not accepting input"). Switching the entry off and on does not
+> help. Remove it with the minus button, add the new `Mousehole.app` again, and restart Mousehole.
+> If you rebuild often, sign every build with the same certificate: macOS then recognises the app by
+> its name and certificate instead of its hash, and the permission survives rebuilds.
 
 </details>
 

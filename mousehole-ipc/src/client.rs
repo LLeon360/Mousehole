@@ -78,6 +78,9 @@ pub struct ClientConfig {
     pub port: u16,
     /// position of the client relative to this computer's screen
     pub pos: Position,
+    /// When the user last chose `pos`, in milliseconds since the Unix epoch, or 0 if never.
+    /// Two computers that disagree on their layout keep the newer choice.
+    pub pos_changed_at: u64,
     /// shell command to run when the pointer enters the client
     pub cmd: Option<String>,
     /// shell command to run when the pointer leaves the client
@@ -94,6 +97,7 @@ impl Default for ClientConfig {
             hostname: Default::default(),
             fix_ips: Default::default(),
             pos: Default::default(),
+            pos_changed_at: 0,
             cmd: None,
             leave_cmd: None,
             fingerprint: None,

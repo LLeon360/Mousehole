@@ -19,6 +19,7 @@ mod macos_privacy;
 mod macos_status_item;
 mod pairing;
 mod theme;
+mod tour;
 #[cfg(target_os = "linux")]
 mod tray;
 mod window;

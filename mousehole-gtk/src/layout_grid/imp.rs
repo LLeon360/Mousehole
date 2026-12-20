@@ -172,6 +172,13 @@ impl LayoutGrid {
                  press an arrow key.",
             )
             .build();
+        if !client.connected {
+            chip.add_css_class("offline");
+            chip.set_tooltip_text(Some(
+                "Not connected now. Drag to an edge, or click and then click an edge. With the \
+                 keyboard, press an arrow key.",
+            ));
+        }
 
         let handle = client.handle;
 

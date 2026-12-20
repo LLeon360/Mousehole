@@ -101,26 +101,65 @@ impl ClientRow {
     /// Show whether there is a connection for the clipboard and files.
     pub fn set_connection_state(&self, connected: bool) {
         self.imp().set_connection_state(connected);
+        self.refresh_version_status();
     }
 
     /// Show whether the computer accepts keyboard and mouse input. It may be connected and
     /// still not accept any, for example while it is asleep.
-    pub fn set_controllable_state(&self, controllable: bool) {
+    pub fn set_controllable_state(&self, controllable: Option<bool>) {
         self.imp().set_controllable_state(controllable);
+        self.refresh_version_status();
     }
 
-    /// Say so if the other computer runs a different version.
+    /// Whether the computer said it accepts input, or `None` if it has not answered yet.
+    pub fn controllable(&self) -> Option<bool> {
+        self.imp().controllable.get()
+    }
+
+    /// Write under the name what state the computer is in and what to do about it, and say
+    /// so if it runs a different version.
     pub fn refresh_version_status(&self) {
-        let note = version_note(self.imp().client().peer_commit(), crate::local_commit());
+        let imp = self.imp();
+        let (word, detail) = status_text(imp.connected.get(), imp.controllable.get());
+        let note = version_note(imp.client().peer_commit(), crate::local_commit());
         if note.is_some() {
             self.add_css_class("peer-mismatch");
         } else {
             self.remove_css_class("peer-mismatch");
         }
-        self.set_subtitle(&note.unwrap_or_default());
+        let mut markup = format!("<b>{word}</b> · {}", glib::markup_escape_text(detail));
+        if let Some(note) = note {
+            markup.push_str(&format!("\n{}", glib::markup_escape_text(&note)));
+        }
+        self.set_subtitle(&markup);
     }
 }
 
+/// The bold word and the sentence after it. `controllable` is whether the other computer
+/// said it can replay input, which is `None` until it has answered.
+pub(crate) fn status_text(
+    connected: bool,
+    controllable: Option<bool>,
+) -> (&'static str, &'static str) {
+    match (connected, controllable) {
+        (false, _) => (
+            "Offline",
+            "Not reachable. Check that Mousehole is open there, that both computers authorized \
+             each other, and that they are on the same network.",
+        ),
+        (true, Some(true)) => ("Ready", "You can control this computer."),
+        (true, Some(false)) => (
+            "Connected, but it will not take input",
+            "It may be asleep, or Mousehole may lack permission there. On a Mac, turn on \
+             Mousehole under Privacy & Security > Accessibility. If it is already on, it belongs \
+             to an older build: remove it with the minus button and add Mousehole again.",
+        ),
+        (true, None) => (
+            "Connected",
+            "Not tried yet. Move the mouse to the screen edge to start controlling it.",
+        ),
+    }
+}
 fn version_note(peer: Option<String>, local: Option<String>) -> Option<String> {
     let (peer, local) = (peer?, local?);
     (peer != local).then(|| {
@@ -135,6 +174,14 @@ fn version_note(peer: Option<String>, local: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::client_object::commit_to_string;
+
+    #[test]
+    fn status_names_what_is_missing() {
+        assert_eq!(status_text(false, Some(true)).0, "Offline");
+        assert_eq!(status_text(true, Some(true)).0, "Ready");
+        assert!(status_text(true, Some(false)).1.contains("Accessibility"));
+        assert_eq!(status_text(true, None).0, "Connected");
+    }
 
     #[test]
     fn only_known_and_different_versions_are_mentioned() {

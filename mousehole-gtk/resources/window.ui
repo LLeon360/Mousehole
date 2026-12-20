@@ -58,6 +58,10 @@
     </section>
     <section>
       <item>
+        <attribute name="label" translatable="yes">_Take the tour</attribute>
+        <attribute name="action">win.take-tour</attribute>
+      </item>
+      <item>
         <attribute name="label" translatable="yes">_About Mousehole</attribute>
         <attribute name="action">win.about</attribute>
       </item>

@@ -49,6 +49,15 @@ pub enum DataMsg {
     ReciprocalPosition(EdgePosition),
     /// Asks the peer to lock its session.
     LockAll,
+    /// Where the sender wants the receiver to place it, and when the sender's user chose that.
+    /// Sent when a computer is moved and whenever two computers connect, so that a move made
+    /// while they were apart still reaches the other one. The receiver keeps the newer choice
+    /// and answers with its own if that is the newer one.
+    PositionClaim {
+        edge: EdgePosition,
+        /// milliseconds since the Unix epoch on the sender's clock, 0 if not known
+        changed_at: u64,
+    },
 }
 
 /// An RGBA image with 8 bits per channel.
@@ -200,6 +209,10 @@ mod tests {
             DataMsg::LockAll,
         ];
         messages.extend(ALL_EDGES.map(DataMsg::ReciprocalPosition));
+        messages.extend(ALL_EDGES.map(|edge| DataMsg::PositionClaim {
+            edge,
+            changed_at: 1_700_000_000_000,
+        }));
 
         let (mut a, mut b) = tokio::io::duplex(1024 * 1024);
         for msg in messages {
@@ -233,6 +246,10 @@ mod tests {
             DataMsg::Pong,
             DataMsg::ReciprocalPosition(EdgePosition::Left),
             DataMsg::LockAll,
+            DataMsg::PositionClaim {
+                edge: EdgePosition::Left,
+                changed_at: 0,
+            },
         ];
         for (tag, msg) in expected.iter().enumerate() {
             let bytes = bincode::serialize(msg).unwrap();
@@ -312,6 +329,13 @@ mod tests {
         );
         for (edge, number) in ALL_EDGES.into_iter().zip(0..) {
             assert_encoding(DataMsg::ReciprocalPosition(edge), &[&tag(8), &tag(number)]);
+            assert_encoding(
+                DataMsg::PositionClaim {
+                    edge,
+                    changed_at: 5,
+                },
+                &[&tag(10), &tag(number), &5u64.to_le_bytes()],
+            );
         }
     }
 

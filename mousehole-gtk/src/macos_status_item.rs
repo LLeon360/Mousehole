@@ -148,7 +148,9 @@ unsafe fn load_menubar_template() -> Option<Id> {
 }
 
 unsafe fn load_app_icon() -> Option<Id> {
-    load_resource_image(c"icon", c"icns", MENUBAR_ICON_SIZE)
+    // The bundle names its icon after the app (CFBundleIconFile), not "icon".
+    load_resource_image(c"Mousehole", c"icns", MENUBAR_ICON_SIZE)
+        .or_else(|| load_resource_image(c"icon", c"icns", MENUBAR_ICON_SIZE))
 }
 
 unsafe fn load_resource_image(name: &CStr, ext: &CStr, size_pt: c_double) -> Option<Id> {
@@ -156,12 +158,23 @@ unsafe fn load_resource_image(name: &CStr, ext: &CStr, size_pt: c_double) -> Opt
     if bundle.is_null() {
         return None;
     }
-    let path = msg_send_id_id_id(
+    let mut path = msg_send_id_id_id(
         bundle,
         sel(c"pathForResource:ofType:"),
         nsstring(name),
         nsstring(ext),
     );
+    if path.is_null() {
+        // `cargo bundle` keeps the `target/` prefix of the `resources` entries in Cargo.toml,
+        // so the menu bar PNG ends up in Resources/target/.
+        path = msg_send_id_id_id_id(
+            bundle,
+            sel(c"pathForResource:ofType:inDirectory:"),
+            nsstring(name),
+            nsstring(ext),
+            nsstring(c"target"),
+        );
+    }
     if path.is_null() {
         return None;
     }
@@ -619,6 +632,8 @@ extern "C" {
     fn msg_send_id_id_sel_id(receiver: Id, selector: Sel, a: Id, b: Sel, c: Id) -> Id;
     #[link_name = "objc_msgSend"]
     fn msg_send_id_id_id(receiver: Id, selector: Sel, a: Id, b: Id) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn msg_send_id_id_id_id(receiver: Id, selector: Sel, a: Id, b: Id, c: Id) -> Id;
     #[link_name = "objc_msgSend"]
     fn msg_send_id_id(receiver: Id, selector: Sel, a: Id) -> Id;
     #[link_name = "objc_msgSend"]

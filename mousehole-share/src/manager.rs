@@ -59,6 +59,13 @@ pub enum ShareEvent {
     },
     /// the reply to [`ShareManager::list_file_offers`]
     FileOffers(Vec<HeldOffer>),
+    /// A peer said where it wants to sit on our screen and when its user chose that. Unlike
+    /// [`Self::ReciprocalPositionReceived`], it may be older than our own choice.
+    PositionClaimReceived {
+        fingerprint: String,
+        pos: EdgePosition,
+        changed_at: u64,
+    },
     /// a batch from [`ShareEvent::IncomingFilesPending`] can no longer be accepted
     FileOfferExpired {
         fingerprint: String,
@@ -128,6 +135,7 @@ pub enum ShareCmd {
     PinShelfItem(u64, bool),
     ClearShelf,
     SendReciprocalPosition(String, EdgePosition),
+    SendPositionClaim(String, EdgePosition, u64),
     Shutdown,
 }
 
@@ -286,6 +294,13 @@ impl ShareManager {
     /// connected does not learn about it later.
     pub fn send_reciprocal_position(&self, fingerprint: String, pos: EdgePosition) {
         self.send(ShareCmd::SendReciprocalPosition(fingerprint, pos));
+    }
+
+    /// Tell a connected peer where this computer wants to sit on its screen, and when that was
+    /// chosen. Does nothing for a peer that is not connected: the claim is sent again when it
+    /// connects.
+    pub fn send_position_claim(&self, fingerprint: String, pos: EdgePosition, changed_at: u64) {
+        self.send(ShareCmd::SendPositionClaim(fingerprint, pos, changed_at));
     }
 
     /// Wait for the next event. Never returns after [`Self::terminate`].

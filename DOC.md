@@ -142,6 +142,24 @@ As long as there is no certificate in its folder, Mousehole copies the configura
 certificate of an existing Lan Mouse installation at startup, except for files that are already
 there. Because the certificate stays the same, other computers still recognize this one.
 
+### The guided tour
+
+The window explains itself through a tour: a dimmed layer over the real window that outlines one
+widget at a time and shows a card with text next to it. It exists because a new user could not tell
+from the window alone whether the setup worked. The other computer could show a green icon, which
+only meant that the data connection (clipboard, files) was up, while that computer still refused
+input. The tour therefore points at the status line of each computer and says what each state means.
+
+It starts by itself the first time the window is shown and can be replayed with "Take the tour" in the
+main menu. The first run is remembered in the file `gtk-tour-seen` in the configuration directory,
+next to `gtk-theme`; the daemon does not read either. The layer does not take mouse input, so the user
+can press Pair while the tour points at it. A step that waits for something (the pairing dialog, the
+confirmation, a computer that is Ready, the macOS permission) moves on when the window reports it, and
+every step also has Next. Steps whose widget is not on screen are skipped.
+
+The steps, when they apply and when they end are in `mousehole-gtk/src/tour.rs`, with tests. The
+overlay and the card are in `mousehole-gtk/src/window/tour.rs`.
+
 ## The input connection
 
 ### Who connects to whom
@@ -215,6 +233,9 @@ matters more than any feature, so control returns in all of these cases:
 - The user presses the release shortcut (`release_bind`, by default the left Ctrl, Shift, Super and
   Alt keys together). It is checked on the controlling computer before anything is sent, so it works
   whatever state the other computer or the network is in. `return_bind` can add an easier shortcut.
+  On Windows the keyboard hook also checks the default four keys itself (`input-capture/src/emergency_chord.rs`),
+  whatever `release_bind` says. The main loop reads the keys from a queue, so if it is stuck, only
+  the hook can still end the capture.
 - The other computer sends `Leave`.
 - No `Ack` arrives within a second.
 - The connection is lost. Each outgoing connection sends a `Ping` every half second and is closed
@@ -403,10 +424,17 @@ removals are separate on each computer.
 ### Positions
 
 If A has B on its right, B must have A on its left, or the pointer comes back in the wrong place.
-When the user moves a client to another edge, the daemon tells that computer the opposite edge, and
-the computer moves its entry for this one to match. It does not report the change back, because the
-two would otherwise keep answering each other. A computer that is not connected at that moment does
-not learn about the change later.
+
+The two computers agree through `DataMsg::PositionClaim`. Each
+client stores `pos_changed_at`, the time the user last chose its position. A claim is sent when the
+user moves a computer and whenever two computers connect. The receiver keeps the newer choice,
+answers with its own if that is newer, and leaves it alone if another computer already uses the
+edge. Equal times, which happen for settings from before the field existed, are decided in favour of
+the computer with the smaller certificate fingerprint on both sides. The clocks of the two computers
+are compared, so a clock that is off by minutes can make an older choice win. The older
+`ReciprocalPosition` is still sent and understood for builds without claims. A computer that does not
+have the other as a client ignores its claims, so the layout is only synchronized when both list each
+other.
 
 ### Locking
 

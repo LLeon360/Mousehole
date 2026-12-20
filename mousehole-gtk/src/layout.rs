@@ -29,6 +29,8 @@ pub struct LayoutClient {
     pub handle: ClientHandle,
     pub label: String,
     pub pos: Position,
+    /// Whether the computer is reachable now. The grid draws other ones dimmed.
+    pub connected: bool,
 }
 
 /// Group clients by their edge, in the order of [`EDGES`]. Clients on the same edge keep
@@ -50,6 +52,7 @@ mod tests {
             handle,
             label: label.to_owned(),
             pos,
+            connected: true,
         }
     }
 

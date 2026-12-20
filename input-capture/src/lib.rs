@@ -13,6 +13,8 @@ use input_event::{Event, KeyboardEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
+#[cfg(any(windows, test))]
+mod emergency_chord;
 pub mod error;
 
 #[cfg(libei)]

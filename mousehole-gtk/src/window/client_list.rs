@@ -129,6 +129,7 @@ impl Window {
                     .display_name()
                     .unwrap_or_else(|| "Unnamed computer".to_string()),
                 pos: client.position().parse().unwrap_or_default(),
+                connected: self.imp().connected.borrow().contains(&client.handle()),
             })
             .collect();
         grid.set_clients(&clients);
@@ -186,14 +187,13 @@ impl Window {
         client: ClientConfig,
         state: ClientState,
     ) {
-        let (connected, controllable) = (state.data_connected, state.alive == Some(true));
+        let (connected, controllable) = (state.data_connected, state.alive);
         self.clients()
             .append(&ClientObject::new(handle, client, state));
         if let Some(row) = self.row_by_handle(handle) {
             row.set_connection_state(connected);
             row.set_controllable_state(controllable);
         }
-        #[cfg(target_os = "macos")]
         self.track_connected(handle, connected);
         self.update_client_placeholder();
         self.refresh_layout();
@@ -205,7 +205,6 @@ impl Window {
             return;
         };
         self.clients().remove(idx);
-        #[cfg(target_os = "macos")]
         self.track_connected(handle, false);
         self.update_client_placeholder();
         self.refresh_layout();
@@ -230,9 +229,9 @@ impl Window {
         };
         row.set_active(state.active);
         row.set_connection_state(state.data_connected);
-        row.set_controllable_state(state.alive == Some(true));
-        #[cfg(target_os = "macos")]
+        row.set_controllable_state(state.alive);
         self.track_connected(handle, state.data_connected);
+        self.refresh_layout();
 
         client.set_resolving(state.resolving);
         client.set_ips(
@@ -247,7 +246,6 @@ impl Window {
     }
 
     /// Remember which clients are connected, for files dropped on the menu bar icon.
-    #[cfg(target_os = "macos")]
     fn track_connected(&self, handle: ClientHandle, connected: bool) {
         let mut set = self.imp().connected.borrow_mut();
         if connected {

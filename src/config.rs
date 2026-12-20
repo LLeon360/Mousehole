@@ -64,6 +64,8 @@ struct TomlClient {
     ips: Option<Vec<IpAddr>>,
     port: Option<u16>,
     position: Option<Position>,
+    /// when the user chose `position`, in milliseconds since the Unix epoch
+    position_changed_at: Option<u64>,
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
@@ -284,6 +286,7 @@ pub struct ConfigClient {
     pub hostname: Option<String>,
     pub port: u16,
     pub pos: Position,
+    pub pos_changed_at: u64,
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
@@ -304,11 +307,13 @@ impl From<TomlClient> for ConfigClient {
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
         let pos = toml.position.unwrap_or_default();
+        let pos_changed_at = toml.position_changed_at.unwrap_or(0);
         Self {
             ips,
             hostname,
             port,
             pos,
+            pos_changed_at,
             active,
             enter_hook,
             leave_hook,
@@ -329,6 +334,7 @@ impl From<ConfigClient> for TomlClient {
             Some(client.port)
         };
         let position = Some(client.pos);
+        let position_changed_at = (client.pos_changed_at != 0).then_some(client.pos_changed_at);
         let activate_on_startup = if client.active { Some(true) } else { None };
         let enter_hook = client.enter_hook;
         let leave_hook = client.leave_hook;
@@ -337,6 +343,7 @@ impl From<ConfigClient> for TomlClient {
             ips,
             port,
             position,
+            position_changed_at,
             activate_on_startup,
             enter_hook,
             leave_hook,

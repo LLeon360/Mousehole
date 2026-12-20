@@ -33,6 +33,7 @@ use input_event::{
 };
 
 use super::{CaptureEvent, Position, display_util};
+use crate::emergency_chord::Chord;
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -121,6 +122,8 @@ thread_local! {
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// keys of the emergency chord that are down while a client is captured
+    static EMERGENCY_CHORD: Cell<Chord> = const { Cell::new(Chord::new()) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
@@ -300,6 +303,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
+    EMERGENCY_CHORD.set(Chord::default());
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
         display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
     });
@@ -351,8 +355,22 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return LRESULT(1);
     };
 
+    // The main loop ends the capture when it sees the release shortcut. If it is stuck, this
+    // is the only way left to get the keyboard and mouse back.
+    let mut emergency = false;
+    if let KeyboardEvent::Key { key, state, .. } = key_event {
+        let mut chord = EMERGENCY_CHORD.get();
+        emergency = chord.update(key, state);
+        EMERGENCY_CHORD.set(chord);
+    }
+
     if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
         log::warn!("e: {e}");
+    }
+
+    if emergency {
+        log::warn!("emergency release: Ctrl+Shift+Win+Alt is held, ending capture");
+        ACTIVE_CLIENT.take();
     }
 
     /* don't pass event to applications */

@@ -25,6 +25,7 @@ impl Service {
                 hostname: c.hostname,
                 port: c.port,
                 pos: c.pos,
+                pos_changed_at: c.pos_changed_at,
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,

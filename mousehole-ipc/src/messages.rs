@@ -309,6 +309,7 @@ mod tests {
             fix_ips: vec![addr.ip()],
             port: 5000,
             pos: Position::Top,
+            pos_changed_at: 1_700_000_000_000,
             cmd: Some("first line\nsecond \"line\"".into()),
             leave_cmd: None,
             fingerprint: Some("ab:cd".into()),

@@ -62,7 +62,11 @@ impl Window {
             set_button_content_label(button, "Relaunch");
         } else {
             row.set_title("Input capture is off");
-            row.set_subtitle("Mousehole needs the Accessibility permission");
+            row.set_subtitle(
+                "Mousehole needs the Accessibility permission. If it is already switched on in \
+                 the system settings, it belongs to an older build: remove it there and add \
+                 Mousehole again.",
+            );
             set_button_content_label(button, "Grant");
         }
     }

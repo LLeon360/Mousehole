@@ -32,6 +32,7 @@ impl ClientManager {
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
             pos: config_client.pos,
+            pos_changed_at: config_client.pos_changed_at,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
             fingerprint: config_client.fingerprint,
@@ -253,6 +254,21 @@ impl ClientManager {
             }
             _ => {}
         };
+    }
+
+    /// When the user last chose the position of the client, see [`ClientConfig::pos_changed_at`].
+    pub(crate) fn get_pos_changed_at(&self, handle: ClientHandle) -> Option<u64> {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .map(|(c, _)| c.pos_changed_at)
+    }
+
+    /// Note that the position was chosen at `changed_at`, without changing it.
+    pub(crate) fn set_pos_changed_at(&self, handle: ClientHandle, changed_at: u64) {
+        if let Some((c, _)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            c.pos_changed_at = changed_at;
+        }
     }
 
     /// update the position of the client

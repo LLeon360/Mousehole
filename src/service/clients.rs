@@ -116,30 +116,100 @@ impl Service {
         if !self.move_client(handle, pos) {
             return false;
         }
+        self.client_manager.set_pos_changed_at(handle, now_millis());
         // the peer then places us at its opposite edge, so that both screens fit together
         if let Some(fp) = self.share_peer(handle) {
+            // builds from before the claim know only this message
             self.share
                 .send_reciprocal_position(fp, to_edge_pos(pos).opposite());
         }
+        self.send_position_claim(handle);
         true
     }
 
-    /// A peer was moved to another edge of our screen by its own user. Telling it about the
-    /// change in turn would keep both computers answering each other.
+    /// Tell the computer behind `handle` where this one has to sit on its screen. It keeps its
+    /// own choice if that is newer and answers with it. Nothing is sent if it is not connected;
+    /// the claim is sent again when it connects.
+    pub(super) fn send_position_claim(&mut self, handle: ClientHandle) {
+        let (Some(fp), Some(pos), Some(changed_at)) = (
+            self.share_peer(handle),
+            self.client_manager.get_pos(handle),
+            self.client_manager.get_pos_changed_at(handle),
+        ) else {
+            return;
+        };
+        self.share
+            .send_position_claim(fp, to_edge_pos(pos).opposite(), changed_at);
+    }
+
+    /// A peer was moved to another edge of our screen by its own user, with a build from before
+    /// position claims. Telling it about the change in turn would keep both computers answering
+    /// each other.
     pub(super) fn apply_position_from_peer(&mut self, fingerprint: &str, pos: EdgePosition) {
-        let Some(handle) = self
-            .share_peers
-            .get(fingerprint)
-            .and_then(|&ip| self.client_manager.client_of_peer(fingerprint, ip))
-        else {
+        let Some(handle) = self.client_of_share_peer(fingerprint) else {
             log::debug!("received a position from {fingerprint}, which is not a client");
             return;
         };
         let pos = from_edge_pos(pos);
         if self.move_client(handle, pos) {
             log::info!("peer {fingerprint} set its position to {pos}");
+            self.client_manager.set_pos_changed_at(handle, now_millis());
             self.save_config();
         }
+    }
+
+    /// A peer said where it wants to sit on our screen. Both computers keep the newer of the
+    /// two choices, so that a move made while they were apart is carried over when they connect.
+    pub(super) fn apply_position_claim(
+        &mut self,
+        fingerprint: &str,
+        edge: EdgePosition,
+        changed_at: u64,
+    ) {
+        let Some(handle) = self.client_of_share_peer(fingerprint) else {
+            log::debug!("received a position claim from {fingerprint}, which is not a client");
+            return;
+        };
+        let (Some(ours), Some(our_changed_at)) = (
+            self.client_manager.get_pos(handle),
+            self.client_manager.get_pos_changed_at(handle),
+        ) else {
+            return;
+        };
+        let claimed = from_edge_pos(edge);
+        let we_win_ties = self.public_key_fingerprint.as_str() < fingerprint;
+        match judge_claim(ours, our_changed_at, claimed, changed_at, we_win_ties) {
+            Claim::Agree => {}
+            Claim::Assert => {
+                log::info!("peer {fingerprint} has an older position, sending ours ({ours})");
+                self.send_position_claim(handle);
+            }
+            Claim::Adopt => {
+                // An edge already used by another computer is left alone. Taking it would turn
+                // that one off without the user having done anything on this computer.
+                if self
+                    .client_manager
+                    .client_at(claimed)
+                    .is_some_and(|c| c != handle)
+                {
+                    log::warn!(
+                        "peer {fingerprint} wants to be at {claimed}, which another computer uses"
+                    );
+                    return;
+                }
+                if self.move_client(handle, claimed) {
+                    log::info!("peer {fingerprint} sits at {claimed}, as it chose last");
+                }
+                self.client_manager.set_pos_changed_at(handle, changed_at);
+                self.save_config();
+            }
+        }
+    }
+
+    pub(super) fn client_of_share_peer(&self, fingerprint: &str) -> Option<ClientHandle> {
+        self.share_peers
+            .get(fingerprint)
+            .and_then(|&ip| self.client_manager.client_of_peer(fingerprint, ip))
     }
 
     fn move_client(&mut self, handle: ClientHandle, pos: Position) -> bool {
@@ -213,6 +283,44 @@ impl Service {
     }
 }
 
+/// What to do with the position that a peer claims for itself.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    /// both computers already agree
+    Agree,
+    /// the peer chose later: do as it says
+    Adopt,
+    /// we chose later: tell the peer
+    Assert,
+}
+
+/// Decides between two layouts that differ by when the user last chose them. A tie, which
+/// happens for settings that never recorded a time, goes to one of the two computers, the same
+/// one on both sides, so that they do not keep answering each other.
+fn judge_claim(
+    ours: Position,
+    our_changed_at: u64,
+    claimed: Position,
+    claimed_at: u64,
+    we_win_ties: bool,
+) -> Claim {
+    if ours == claimed {
+        return Claim::Agree;
+    }
+    match claimed_at.cmp(&our_changed_at) {
+        std::cmp::Ordering::Greater => Claim::Adopt,
+        std::cmp::Ordering::Less => Claim::Assert,
+        std::cmp::Ordering::Equal if we_win_ties => Claim::Assert,
+        std::cmp::Ordering::Equal => Claim::Adopt,
+    }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 fn to_edge_pos(pos: Position) -> EdgePosition {
     match pos {
         Position::Left => EdgePosition::Left,
@@ -234,6 +342,17 @@ fn from_edge_pos(pos: EdgePosition) -> Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newer_layout_wins_and_ties_are_settled_the_same_way_on_both_sides() {
+        use Position::{Left, Right};
+        assert_eq!(judge_claim(Left, 5, Left, 9, true), Claim::Agree);
+        assert_eq!(judge_claim(Left, 5, Right, 9, true), Claim::Adopt);
+        assert_eq!(judge_claim(Left, 9, Right, 5, false), Claim::Assert);
+        // neither side has a time: exactly one of the two gives way
+        assert_eq!(judge_claim(Left, 0, Right, 0, true), Claim::Assert);
+        assert_eq!(judge_claim(Right, 0, Left, 0, false), Claim::Adopt);
+    }
 
     #[test]
     fn edge_positions_are_converted_both_ways() {

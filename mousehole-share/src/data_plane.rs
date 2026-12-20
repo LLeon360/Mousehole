@@ -187,7 +187,14 @@ impl DataPlane {
                 self.shelf_changed(changed);
             }
             ShareCmd::SendReciprocalPosition(fingerprint, position) => {
-                if !self.peers.send_position(&fingerprint, position) {
+                let msg = DataMsg::ReciprocalPosition(position);
+                if !self.peers.send_position(&fingerprint, msg) {
+                    self.disconnect(&fingerprint).await;
+                }
+            }
+            ShareCmd::SendPositionClaim(fingerprint, edge, changed_at) => {
+                let msg = DataMsg::PositionClaim { edge, changed_at };
+                if !self.peers.send_position(&fingerprint, msg) {
                     self.disconnect(&fingerprint).await;
                 }
             }
@@ -250,6 +257,13 @@ impl DataPlane {
             DataMsg::Pong => {}
             DataMsg::ReciprocalPosition(pos) => {
                 self.emit(ShareEvent::ReciprocalPositionReceived { fingerprint, pos });
+            }
+            DataMsg::PositionClaim { edge, changed_at } => {
+                self.emit(ShareEvent::PositionClaimReceived {
+                    fingerprint,
+                    pos: edge,
+                    changed_at,
+                });
             }
             DataMsg::LockAll => {
                 log::info!("lock-all: peer {fingerprint} requested session lock");

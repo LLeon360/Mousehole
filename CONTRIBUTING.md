@@ -173,6 +173,7 @@ Authorize both computers again for these steps, and open a text editor on B.
 | Cross to B again and press the release shortcut (by default the left Ctrl, Shift, Super and Alt keys). | Control returns to A at once. Typing on the keyboard of B produces normal letters, so no modifier key is stuck there. |
 | Hold a letter key while controlling B, and press the release shortcut without letting go of it. | B does not go on typing the letter. |
 | Move B to another edge under "Arrangement" on A. B must have A as a client for this; add it with "Add". | The pointer crosses at the new edge. On B, A has moved to the opposite edge. |
+| Move B to another edge on A while B is closed, then open B. | Once they are connected, B shows A at the opposite edge, without anything being done on B. |
 | Choose "Suspend switching" in the menu of A and move the pointer against the edge. Turn it off again. | The pointer stays on A while switching is suspended, and crosses afterwards. |
 
 ### When something goes wrong

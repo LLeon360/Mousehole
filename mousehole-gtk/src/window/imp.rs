@@ -77,8 +77,8 @@ pub struct Window {
     pub discovered_rows: RefCell<HashMap<String, ActionRow>>,
     /// The names they announce, by fingerprint.
     pub discovered_names: RefCell<HashMap<String, String>>,
-    /// The clients that files can be sent to.
-    #[cfg(target_os = "macos")]
+    /// The clients that are connected: files dropped on the menu bar icon go to them, and the
+    /// arrangement grid dims the others.
     pub connected: RefCell<std::collections::HashSet<mousehole_ipc::ClientHandle>>,
 
     /// The fingerprint of this computer's certificate. Empty until the daemon sends it.
