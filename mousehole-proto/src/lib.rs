@@ -52,13 +52,16 @@ impl Display for Position {
     }
 }
 
-/// main mousehole protocol event type
+/// A message of the input connection.
 #[derive(Clone, Copy, Debug)]
 pub enum ProtoEvent {
     /// notify a client that the cursor entered its region at the given position.
     /// Answered with [`ProtoEvent::Ack`]; input is only sent after that.
     Enter(Position),
-    /// notify a client that the cursor left its region, answered with [`ProtoEvent::Ack`].
+    /// The pointer goes back. The controlling computer sends this when it stops controlling the
+    /// other one, which answers with [`ProtoEvent::Ack`]. The controlled computer sends it when
+    /// the pointer reaches the edge it came from; that is not acknowledged, but the controlling
+    /// computer sends its own `Leave` in response.
     /// The serial is not used and always 0.
     Leave(u32),
     /// acknowledge an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event.
@@ -315,60 +318,89 @@ encode_impl!(f64);
 mod tests {
     use super::*;
 
-    /// Computers running different versions must understand each other, so neither the number
-    /// of a message nor its length may change.
+    /// Computers running different versions must understand each other, so the encoding of a
+    /// message may never change. The first byte is its number.
     #[test]
-    fn messages_keep_their_number_and_length() {
+    fn messages_keep_their_encoding() {
         let pointer = |event| ProtoEvent::Input(InputEvent::Pointer(event));
         let keyboard = |event| ProtoEvent::Input(InputEvent::Keyboard(event));
-        let messages = [
-            pointer(PointerEvent::Motion {
-                time: 1,
-                dx: -1.5,
-                dy: 2.25,
-            }),
-            pointer(PointerEvent::Button {
-                time: 1,
-                button: 0x110,
-                state: 1,
-            }),
-            pointer(PointerEvent::Axis {
-                time: 1,
-                axis: 1,
-                value: -3.5,
-            }),
-            pointer(PointerEvent::AxisDiscrete120 {
-                axis: 1,
-                value: -120,
-            }),
-            keyboard(KeyboardEvent::Key {
-                time: 1,
-                key: 30,
-                state: 1,
-            }),
-            keyboard(KeyboardEvent::Modifiers {
-                depressed: 1,
-                latched: 2,
-                locked: 3,
-                group: 4,
-            }),
-            ProtoEvent::Ping,
-            ProtoEvent::Pong(true),
-            ProtoEvent::Enter(Position::Bottom),
-            ProtoEvent::Leave(5),
-            ProtoEvent::Ack(6),
-            ProtoEvent::Hello {
-                commit: *b"c3b5d20f",
-            },
+        let messages: [(ProtoEvent, &[u8]); 12] = [
+            (
+                pointer(PointerEvent::Motion {
+                    time: 0x01020304,
+                    dx: -1.5,
+                    dy: 2.25,
+                }),
+                &[
+                    0, 1, 2, 3, 4, // time
+                    0xbf, 0xf8, 0, 0, 0, 0, 0, 0, // dx
+                    0x40, 0x02, 0, 0, 0, 0, 0, 0, // dy
+                ],
+            ),
+            (
+                pointer(PointerEvent::Button {
+                    time: 1,
+                    button: 0x110,
+                    state: 2,
+                }),
+                &[1, 0, 0, 0, 1, 0, 0, 1, 0x10, 0, 0, 0, 2],
+            ),
+            (
+                pointer(PointerEvent::Axis {
+                    time: 2,
+                    axis: 1,
+                    value: -3.5,
+                }),
+                &[2, 0, 0, 0, 2, 1, 0xc0, 0x0c, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                pointer(PointerEvent::AxisDiscrete120 {
+                    axis: 1,
+                    value: -120,
+                }),
+                &[3, 1, 0xff, 0xff, 0xff, 0x88],
+            ),
+            (
+                keyboard(KeyboardEvent::Key {
+                    time: 1,
+                    key: 30,
+                    state: 2,
+                }),
+                &[4, 0, 0, 0, 1, 0, 0, 0, 30, 2],
+            ),
+            (
+                keyboard(KeyboardEvent::Modifiers {
+                    depressed: 1,
+                    latched: 2,
+                    locked: 3,
+                    group: 4,
+                }),
+                &[5, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4],
+            ),
+            (ProtoEvent::Ping, &[6]),
+            (ProtoEvent::Pong(true), &[7, 1]),
+            (ProtoEvent::Enter(Position::Bottom), &[8, 3]),
+            (ProtoEvent::Leave(5), &[9, 0, 0, 0, 5]),
+            (ProtoEvent::Ack(6), &[10, 0, 0, 0, 6]),
+            (
+                ProtoEvent::Hello {
+                    commit: *b"c3b5d20f",
+                },
+                b"\x0bc3b5d20f",
+            ),
         ];
-        let lengths = [21, 13, 14, 6, 10, 17, 1, 2, 2, 5, 5, 9];
-        assert_eq!(messages.len(), lengths.len());
-        for (number, (message, length)) in messages.into_iter().zip(lengths).enumerate() {
-            let (buf, encoded_length): ([u8; MAX_EVENT_SIZE], usize) = message.into();
-            assert_eq!(usize::from(buf[0]), number, "{message:?}");
-            assert_eq!(encoded_length, length, "{message:?}");
+        for (message, bytes) in messages {
+            let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = message.into();
+            assert_eq!(&buf[..len], bytes, "{message:?}");
             let decoded = ProtoEvent::try_from(buf).unwrap();
             assert_eq!(format!("{decoded:?}"), format!("{message:?}"));
         }
+        let positions = [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ];
+        assert_eq!(positions.map(u8::from), [0, 1, 2, 3]);
     }
 }

@@ -17,16 +17,9 @@ use std::path::PathBuf;
 
 /// Directory for received files: `Mousehole` in the user's download directory.
 pub fn received_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_DOWNLOAD_DIR")
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join("Downloads")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("Mousehole")
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
+    dirs::download_dir()
+        // Linux without a desktop has no such setting
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Mousehole")
 }

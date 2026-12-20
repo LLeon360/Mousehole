@@ -1,6 +1,6 @@
 //! The theme chosen in the main menu: the light or dark style of libadwaita, or one of the
-//! color themes in `resources/themes`. Only the window uses it, so it is kept in a file of
-//! its own (`gtk-theme` in the config directory) instead of the daemon's config.
+//! color themes in `resources/themes`. It is saved in `gtk-theme` in the config directory.
+//! The daemon has no use for it and does not read that file.
 
 use std::{cell::RefCell, fs, path::PathBuf};
 

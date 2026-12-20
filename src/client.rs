@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
@@ -34,6 +34,7 @@ impl ClientManager {
             pos: config_client.pos,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
+            fingerprint: config_client.fingerprint,
         };
         let state = ClientState {
             active: config_client.active,
@@ -108,12 +109,32 @@ impl ClientManager {
             .map(|p| p as ClientHandle)
     }
 
-    /// find a client by its ip address, whether it is active or not
-    pub fn handle_for_ip(&self, ip: IpAddr) -> Option<ClientHandle> {
-        self.clients
-            .borrow()
+    /// The client that a computer connected for clipboard and files belongs to, whether it is
+    /// active or not.
+    pub(crate) fn client_of_peer(&self, fingerprint: &str, ip: IpAddr) -> Option<ClientHandle> {
+        let clients = self.clients.borrow();
+        let paired = clients
             .iter()
-            .find_map(|(k, (_, s))| s.ips.contains(&ip).then_some(k as ClientHandle))
+            .find(|(_, (c, _))| c.fingerprint.as_deref() == Some(fingerprint));
+        paired
+            .or_else(|| {
+                clients
+                    .iter()
+                    .find(|(_, (c, s))| is_peer(c, s, fingerprint, ip))
+            })
+            .map(|(k, _)| k as ClientHandle)
+    }
+
+    /// The fingerprint of the client among the computers connected for clipboard and files, given
+    /// with their addresses.
+    pub(crate) fn peer_of_client(
+        &self,
+        handle: ClientHandle,
+        peers: &HashMap<String, IpAddr>,
+    ) -> Option<String> {
+        let clients = self.clients.borrow();
+        let (c, s) = clients.get(handle as usize)?;
+        connected_peer(c, s, peers).cloned()
     }
 
     /// get the client at the given position
@@ -228,7 +249,7 @@ impl ClientManager {
         match self.clients.borrow_mut().get_mut(handle as usize) {
             Some((c, s)) if c.port != port => {
                 c.port = port;
-                s.active_addr = s.active_addr.map(|a| SocketAddr::new(a.ip(), port));
+                forget_connection(s);
             }
             _ => {}
         };
@@ -319,14 +340,22 @@ impl ClientManager {
             .is_some_and(|(c, s)| c.port == addr.port() && s.ips.contains(&addr.ip()))
     }
 
+    /// The certificate the client must have, if it was added by pairing.
+    pub(crate) fn fingerprint(&self, handle: ClientHandle) -> Option<String> {
+        self.clients
+            .borrow()
+            .get(handle as usize)
+            .and_then(|(c, _)| c.fingerprint.clone())
+    }
+
     pub(crate) fn set_active_addr(&self, handle: ClientHandle, addr: Option<SocketAddr>) {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             s.active_addr = addr;
         }
     }
 
-    /// set whether the client can emulate input, returns whether that changed
-    pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) -> bool {
+    /// Set whether the client can replay input (`None` if unknown). Returns whether that changed.
+    pub(crate) fn set_alive(&self, handle: ClientHandle, alive: Option<bool>) -> bool {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             let changed = s.alive != alive;
             s.alive = alive;
@@ -336,12 +365,15 @@ impl ClientManager {
         }
     }
 
-    /// Update which clients have a data-plane connection, given the addresses of all connected
-    /// peers. Returns the clients for which this changed.
-    pub(crate) fn update_data_connected(&self, peers: &HashSet<IpAddr>) -> Vec<ClientHandle> {
+    /// Update which clients have a data connection, given all connected peers with their
+    /// addresses. Returns the clients for which this changed.
+    pub(crate) fn update_data_connected(
+        &self,
+        peers: &HashMap<String, IpAddr>,
+    ) -> Vec<ClientHandle> {
         let mut changed = vec![];
-        for (k, (_, s)) in self.clients.borrow_mut().iter_mut() {
-            let connected = !s.ips.is_disjoint(peers);
+        for (k, (c, s)) in self.clients.borrow_mut().iter_mut() {
+            let connected = connected_peer(c, s, peers).is_some();
             if s.data_connected != connected {
                 s.data_connected = connected;
                 changed.push(k as ClientHandle);
@@ -371,12 +403,11 @@ impl ClientManager {
             .unwrap_or(false)
     }
 
-    pub(crate) fn alive(&self, handle: ClientHandle) -> bool {
+    pub(crate) fn alive(&self, handle: ClientHandle) -> Option<bool> {
         self.clients
             .borrow()
             .get(handle as usize)
-            .map(|(_, s)| s.alive)
-            .unwrap_or(false)
+            .and_then(|(_, s)| s.alive)
     }
 
     pub(crate) fn get_port(&self, handle: ClientHandle) -> Option<u16> {
@@ -394,11 +425,31 @@ impl ClientManager {
     }
 }
 
+/// Whether a computer connected for clipboard and files is this client. A paired client is known
+/// by its certificate, any other only by its addresses.
+fn is_peer(config: &ClientConfig, state: &ClientState, fingerprint: &str, ip: IpAddr) -> bool {
+    match &config.fingerprint {
+        Some(expected) => expected == fingerprint,
+        None => state.ips.contains(&ip),
+    }
+}
+
+fn connected_peer<'a>(
+    config: &ClientConfig,
+    state: &ClientState,
+    peers: &'a HashMap<String, IpAddr>,
+) -> Option<&'a String> {
+    peers
+        .iter()
+        .find(|(fingerprint, ip)| is_peer(config, state, fingerprint, **ip))
+        .map(|(fingerprint, _)| fingerprint)
+}
+
 /// The client has another address now, so nothing that was reported through the connection to the
 /// old one applies any more.
 fn forget_connection(state: &mut ClientState) {
     state.active_addr = None;
-    state.alive = false;
+    state.alive = None;
     state.peer_commit = None;
 }
 
@@ -414,14 +465,14 @@ mod tests {
     fn set_alive_reports_changes() {
         let clients = ClientManager::default();
         let handle = clients.add_client();
-        assert!(!clients.set_alive(handle, false));
-        assert!(clients.set_alive(handle, true));
-        assert!(clients.alive(handle));
-        assert!(!clients.set_alive(handle, true));
-        assert!(clients.set_alive(handle, false));
-        assert!(!clients.alive(handle));
+        assert!(!clients.set_alive(handle, None));
+        assert!(clients.set_alive(handle, Some(true)));
+        assert_eq!(clients.alive(handle), Some(true));
+        assert!(!clients.set_alive(handle, Some(true)));
+        assert!(clients.set_alive(handle, Some(false)));
+        assert_eq!(clients.alive(handle), Some(false));
 
-        assert!(!clients.set_alive(handle + 1, true), "unknown client");
+        assert!(!clients.set_alive(handle + 1, Some(true)), "unknown client");
     }
 
     #[test]
@@ -448,13 +499,60 @@ mod tests {
         clients.set_fix_ips(handle, vec![ip(1), ip(2)]);
         let addr = SocketAddr::new(ip(1), 4242);
         clients.set_active_addr(handle, Some(addr));
-        clients.set_alive(handle, true);
+        clients.set_alive(handle, Some(true));
 
         clients.set_fix_ips(handle, vec![ip(1)]);
         assert_eq!(clients.active_addr(handle), Some(addr));
         clients.set_fix_ips(handle, vec![ip(2)]);
         assert_eq!(clients.active_addr(handle), None);
-        assert!(!clients.alive(handle));
+        assert_eq!(clients.alive(handle), None);
+    }
+
+    /// The old connection stays open until the client answers the next ping. Until then nothing
+    /// may take it for the connection to the new port.
+    #[test]
+    fn changing_the_port_forgets_the_connection() {
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        clients.set_fix_ips(handle, vec![ip(1)]);
+        let addr = SocketAddr::new(ip(1), mousehole_ipc::DEFAULT_PORT);
+        clients.set_active_addr(handle, Some(addr));
+        clients.set_alive(handle, Some(true));
+
+        clients.set_port(handle, addr.port());
+        assert_eq!(clients.active_addr(handle), Some(addr));
+        clients.set_port(handle, 5000);
+        assert_eq!(clients.active_addr(handle), None);
+        assert_eq!(clients.alive(handle), None);
+    }
+
+    #[test]
+    fn paired_client_is_known_by_its_certificate() {
+        let clients = ClientManager::default();
+        let by_hand = clients.add_client();
+        clients.set_fix_ips(by_hand, vec![ip(1)]);
+        let paired = clients.add_client();
+        let config = ClientConfig {
+            fingerprint: Some("b".into()),
+            fix_ips: vec![ip(1)],
+            ..Default::default()
+        };
+        clients.set_config(paired, config);
+        clients.set_fix_ips(paired, vec![ip(1)]);
+
+        // another computer at its address is not taken for it
+        let peers = HashMap::from([("a".to_owned(), ip(1))]);
+        assert_eq!(clients.peer_of_client(paired, &peers), None);
+        assert_eq!(clients.peer_of_client(by_hand, &peers), Some("a".into()));
+        assert_eq!(clients.client_of_peer("a", ip(1)), Some(by_hand));
+        assert_eq!(clients.update_data_connected(&peers), vec![by_hand]);
+
+        // it is found at an address that is not known yet
+        let peers = HashMap::from([("a".to_owned(), ip(1)), ("b".to_owned(), ip(9))]);
+        assert_eq!(clients.peer_of_client(paired, &peers), Some("b".into()));
+        assert_eq!(clients.client_of_peer("b", ip(9)), Some(paired));
+        assert_eq!(clients.client_of_peer("b", ip(1)), Some(paired));
+        assert_eq!(clients.update_data_connected(&peers), vec![paired]);
     }
 
     #[test]
@@ -462,7 +560,7 @@ mod tests {
         let clients = ClientManager::default();
         let handle = clients.add_client();
         let connected = |peers: &[IpAddr]| {
-            let peers = peers.iter().copied().collect();
+            let peers = peers.iter().map(|ip| (ip.to_string(), *ip)).collect();
             let changed = clients.update_data_connected(&peers) == vec![handle];
             (changed, clients.get_state(handle).unwrap().1.data_connected)
         };

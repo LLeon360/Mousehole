@@ -142,11 +142,12 @@ impl Discovery {
                         .get_property_val_str(TXT_NAME)
                         .unwrap_or_else(|| info.get_hostname())
                         .to_string();
-                    let addrs: Vec<IpAddr> = info
+                    let mut addrs: Vec<IpAddr> = info
                         .get_addresses()
                         .iter()
                         .map(|ip| ip.to_ip_addr())
                         .collect();
+                    addrs.sort(); // IPv4 first, which is easier to recognize
                     let port = info.get_port();
                     self.fullname_to_fp
                         .insert(info.get_fullname().to_string(), fingerprint.clone());

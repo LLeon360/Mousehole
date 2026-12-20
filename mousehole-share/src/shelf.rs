@@ -1,6 +1,4 @@
 //! The clipboard shelf: a short list of items the user pushed to share between computers.
-//!
-//! Unlike a clipboard history, it only holds what the user put there.
 
 use std::collections::VecDeque;
 
@@ -69,7 +67,6 @@ impl Shelf {
         }
     }
 
-    /// Entries, newest first.
     pub fn entries(&self) -> impl Iterator<Item = &ShelfEntry> {
         self.entries.iter()
     }

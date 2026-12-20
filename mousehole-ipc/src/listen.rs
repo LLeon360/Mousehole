@@ -7,6 +7,7 @@ use std::{
     io::ErrorKind,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -20,6 +21,10 @@ use tokio::net::{UnixListener as IpcListener, UnixStream as IpcStream};
 use crate::{
     FrontendEvent, FrontendRequest, IpcError, IpcListenerCreationError, messages::encode_line,
 };
+
+/// How long a frontend may take to accept an event. One that has stopped reading would otherwise
+/// block the daemon's event loop, and with it the way back from a controlled computer.
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Accepts frontends, yields their requests and broadcasts events to them.
 ///
@@ -58,14 +63,21 @@ impl AsyncFrontendListener {
         })
     }
 
-    /// Sends an event to every connected frontend and forgets those that are gone.
+    /// Sends an event to every connected frontend. Disconnects those that are gone or do not read
+    /// what they are sent.
     pub async fn broadcast(&mut self, notify: FrontendEvent) {
         let line = encode_line(&notify);
         let mut i = 0;
         while i < self.tx_streams.len() {
-            match self.tx_streams[i].write_all(line.as_bytes()).await {
-                Ok(()) => i += 1,
-                Err(_) => {
+            let stream = &mut self.tx_streams[i];
+            match tokio::time::timeout(SEND_TIMEOUT, stream.write_all(line.as_bytes())).await {
+                Ok(Ok(())) => i += 1,
+                result => {
+                    if result.is_err() {
+                        log::warn!("disconnecting a frontend that does not read its events");
+                    }
+                    // the other half of the stream keeps the socket open
+                    let _ = stream.shutdown().await;
                     self.tx_streams.swap_remove(i);
                 }
             }
@@ -178,7 +190,6 @@ impl Stream for RequestStream {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::io::AsyncReadExt;
 
     fn listener(name: &str) -> AsyncFrontendListener {
@@ -209,7 +220,7 @@ mod tests {
         let mut frontend = IpcStream::connect(&listener.socket_path).await.unwrap();
         listener.next().await;
 
-        let event = FrontendEvent::Error("x".repeat(4 << 20));
+        let event = FrontendEvent::FilesSendFailed("x".repeat(4 << 20));
         let expected = encode_line(&event);
         let mut received = vec![0; expected.len()];
         let (_, read) = tokio::join!(
@@ -218,6 +229,27 @@ mod tests {
         );
         read.expect("the whole event arrives").unwrap();
         assert!(received == expected.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_frontend_that_does_not_read_is_disconnected() {
+        let mut listener = listener("stuck");
+        let mut frontend = IpcStream::connect(&listener.socket_path).await.unwrap();
+        listener.next().await;
+
+        let event = FrontendEvent::FilesSendFailed("x".repeat(4 << 20));
+        tokio::time::timeout(SEND_TIMEOUT * 3, listener.broadcast(event))
+            .await
+            .expect("broadcast must not wait for the frontend");
+        assert!(listener.tx_streams.is_empty());
+
+        // what was sent before can still be read, then the connection ends
+        let mut received = Vec::new();
+        let read = frontend.read_to_end(&mut received);
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the connection is closed")
+            .unwrap();
     }
 
     #[tokio::test]

@@ -33,7 +33,6 @@ impl Window {
         self.rebuild_received_list();
     }
 
-    /// Show the received files, newest first, or a hint if there are none.
     pub(super) fn rebuild_received_list(&self) {
         let list = self.imp().received_list.get();
         clear_list(&list);
@@ -70,7 +69,7 @@ impl Window {
             path,
             move |_| {
                 window.request(FrontendRequest::CopyFilesToClipboard(vec![path.clone()]));
-                // The daemon does not report whether this worked, so do not say it did.
+                // The daemon does not report whether copying worked, so only say what to do next.
                 window.show_toast("Paste in your file manager to place the file");
             }
         ));

@@ -330,7 +330,7 @@ async fn run_inbound_probes(probes: firewall::InboundProbes) -> FirewallStatus {
 }
 
 /// The output of a command, or `None` if it could not run. Ignores the exit status, because
-/// `netsh ... show rule` fails when there is no matching rule, and that is an answer.
+/// PowerShell also reports a failure if there is no matching rule, and that is an answer.
 async fn probe_stdout(argv: &[String]) -> Option<String> {
     let flags = gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE;
     let subprocess = gio::Subprocess::newv(&os_args(argv), flags).ok()?;

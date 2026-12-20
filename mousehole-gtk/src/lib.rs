@@ -37,11 +37,8 @@ use window::Window;
 /// The commit this program was built from, set by [`run`].
 static LOCAL_COMMIT: OnceLock<[u8; 8]> = OnceLock::new();
 
-fn local_commit_str() -> String {
-    LOCAL_COMMIT
-        .get()
-        .and_then(|commit| client_object::peer_commit_to_string(Some(*commit)))
-        .unwrap_or_else(|| "????????".to_string())
+fn local_commit() -> Option<String> {
+    client_object::commit_to_string(LOCAL_COMMIT.get().copied())
 }
 
 #[derive(Error, Debug)]

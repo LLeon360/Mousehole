@@ -25,7 +25,7 @@ impl ClientObject {
                     .collect::<Vec<_>>(),
             )
             .property("resolving", state.resolving)
-            .property("peer-commit", peer_commit_to_string(state.peer_commit))
+            .property("peer-commit", commit_to_string(state.peer_commit))
             .build()
     }
 
@@ -35,9 +35,11 @@ impl ClientObject {
     }
 }
 
-/// The commit the other computer's Mousehole was built from, which is sent as ASCII.
-pub fn peer_commit_to_string(commit: Option<[u8; 8]>) -> Option<String> {
-    commit.and_then(|c| std::str::from_utf8(&c).ok().map(str::to_string))
+/// The commit a Mousehole was built from, which computers send each other as ASCII. `None` if it
+/// is not known. A build outside of a git repository sends only question marks.
+pub fn commit_to_string(commit: Option<[u8; 8]>) -> Option<String> {
+    let commit = String::from_utf8(commit?.to_vec()).ok()?;
+    (!commit.starts_with('?')).then_some(commit)
 }
 
 #[derive(Default)]

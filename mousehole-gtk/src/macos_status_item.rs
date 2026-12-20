@@ -51,7 +51,6 @@ thread_local! {
 }
 
 pub fn setup(app: &adw::Application, window: &Window) {
-    log::debug!("macos_status_item::setup entered");
     STATUS_ITEM.with(|item| {
         let already_initialized = item.borrow().is_some();
         if already_initialized {
@@ -113,8 +112,6 @@ pub fn setup(app: &adw::Application, window: &Window) {
             let popover = build_drop_popover();
 
             install_reopen_handler(delegate);
-
-            log::debug!("macos_status_item ready at {status_item:p}");
 
             item.replace(Some(StatusItem {
                 app: app.downgrade(),

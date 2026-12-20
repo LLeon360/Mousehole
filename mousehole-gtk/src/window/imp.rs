@@ -10,7 +10,8 @@ use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, gli
 
 use mousehole_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 
-use crate::{authorization_window::AuthorizationWindow, layout_grid::LayoutGrid};
+use super::pairing_dialogs::OpenDialog;
+use crate::layout_grid::LayoutGrid;
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/window.ui")]
@@ -82,9 +83,8 @@ pub struct Window {
 
     /// The fingerprint of this computer's certificate. Empty until the daemon sends it.
     pub own_fingerprint: RefCell<String>,
-    /// The open pairing dialog and the fingerprint it is about.
-    pub pairing_window: RefCell<Option<(gtk::Window, String)>>,
-    pub authorization_window: RefCell<Option<AuthorizationWindow>>,
+    /// The open dialog about authorizing a computer.
+    pub pairing_dialog: RefCell<Option<OpenDialog>>,
 
     /// Files received since the window was opened, newest last.
     pub received_files: RefCell<Vec<PathBuf>>,

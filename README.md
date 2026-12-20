@@ -1,489 +1,288 @@
-# Lan Mouse
+<p align="center">
+  <img src="assets/mousehole-banner.png" alt="Mousehole" width="100%">
+</p>
 
-[![CI](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml) [![Cachix](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml) [![Release](https://github.com/feschber/lan-mouse/actions/workflows/release.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/release.yml)
+# Mousehole
 
-[![crates.io](https://img.shields.io/crates/v/lan-mouse.svg)](https://crates.io/crates/lan-mouse)  [![license](https://img.shields.io/crates/l/lan-mouse.svg)](https://github.com/feschber/lan-mouse/blob/main/Cargo.toml)
+Mousehole lets you use one keyboard and mouse for several computers on your desk. Move the pointer
+past the edge of the screen, and you control the computer next to it. The clipboard goes with you,
+and you can send files from one computer to another.
 
-Lan Mouse is a *cross-platform* mouse and keyboard sharing software similar to universal-control on Apple devices.
-It allows for using multiple PCs via a single set of mouse and keyboard.
-This is also known as a Software KVM switch.
+It runs on Linux, Windows and macOS, in any combination. Everything stays on your local network and
+is encrypted. There is no account and no server.
 
-Goal of this project is to be an open-source alternative to proprietary tools like [Synergy 2/3](https://symless.com/synergy), [Share Mouse](https://www.sharemouse.com/de/)
-and other open source tools like [Deskflow](https://github.com/deskflow/deskflow) or [Input Leap](https://github.com/input-leap) (Synergy fork).
+<p align="center">
+  <img src="screenshots/connections.png" alt="The Mousehole window, with a second computer placed to the right of this one" width="720">
+</p>
 
-Focus lies on performance, ease of use and a maintainable implementation that can be expanded to support additional backends for e.g. Android, iOS, ... in the future.
+- **Keyboard and mouse:** cross to another computer at any edge of the screen, or suspend that while
+  you play a full-screen game.
+- **Clipboard:** text and images that you copy on one computer can be pasted on the others. You can
+  also send the clipboard only when you ask for it.
+- **Files:** drop files on a computer under **Connections**, and paste them in the file manager of that
+  computer. They are also saved in `Mousehole` in its download folder.
+- **Shelf:** keep several copied items that all your computers can use.
+- **Pairing:** computers find each other on the network and are paired with a 6-digit code.
 
-***blazingly fast™*** because it's written in rust.
+> [!NOTE]
+> This is the first release of Mousehole. Linux, Windows and macOS all need more testing on different
+> computers. If something does not work, please open an issue.
 
-- _Now with a gtk frontend_
+## Install
 
-<picture>
-    <source media="(prefers-color-scheme: dark)" srcset="/screenshots/dark.png?raw=true">
-    <source media="(prefers-color-scheme: light)" srcset="/screenshots/light.png?raw=true">
-    <img alt="Screenshot of Lan-Mouse" srcset="/screenshots/dark.png">
-</picture>
-
-
-## Encryption
-
-Lan Mouse encrypts all network traffic using the DTLS implementation provided by [WebRTC.rs](https://github.com/webrtc-rs/webrtc).
-There are currently no mitigations in place for timing side-channel attacks.
-
-## OS Support
-
-Most current desktop environments and operating systems are fully supported, this includes
-- GNOME >= 45
-- KDE Plasma >= 6.1
-- Most wlroots based compositors, including Sway (>= 1.8), Hyprland and Wayfire
-- Windows
-- MacOS
-
-
-### Caveats / Known Issues
-
-> [!Important]
-> - **X11** currently only has support for input emulation, i.e. can only be used on the receiving end.
->
-> - **Sway / wlroots**: Wlroots based compositors without libei support on the receiving end currently do not handle modifier events on the client side.
-> This results in CTRL / SHIFT / ALT / SUPER keys not working with a sending device that is NOT using the `layer-shell` backend
->
-> - **Wayfire**: If you are using [Wayfire](https://github.com/WayfireWM/wayfire), make sure to use a recent version (must be newer than October 23rd) and **add `shortcuts-inhibit` to the list of plugins in your wayfire config!**
-> Otherwise input capture will not work.
->
-> - **Windows**: The mouse cursor will be invisible when sending input to a Windows system if
-> there is no real mouse connected to the machine.
-
-For more detailed information about os support see [Detailed OS Support](#detailed-os-support)
-
-### Android & IOS
-
-A proof of concept for an Android / IOS Application by [rohitsangwan01](https://github.com/rohitsangwan01) can be found [here](https://github.com/rohitsangwan01/lan-mouse-mobile).
-It can be used as a remote control for any device supported by Lan Mouse.
-
-## Installation
-
-<details>
-    <summary>Arch Linux</summary>
-
-Lan Mouse can be installed from the [official repositories](https://archlinux.org/packages/extra/x86_64/lan-mouse/):
+There are no ready-made packages yet, so you have to build Mousehole yourself. First install the
+libraries for your system, see [Building from source](#building-from-source). Then run:
 
 ```sh
-pacman -S lan-mouse
-```
-
-The prerelease version (following `main`) is available on the AUR:
-
-```sh
-paru -S lan-mouse-git
-```
-</details>
-
-
-<details>
-    <summary>Nix (OS)</summary>
-
-- nixpkgs: [search.nixos.org](https://search.nixos.org/packages?channel=unstable&show=lan-mouse&from=0&size=50&sort=relevance&type=packages&query=lan-mouse)
-- flake: [README.md](./nix/README.md)
-</details>
-
-<details>
-    <summary>Fedora</summary>
-You can install Lan Mouse from the [Terra Repository](https://terra.fyralabs.com).
-
-
-After enabling Terra:
-
-```sh
-dnf install lan-mouse
-```
-</details>
-
-<details>
-    <summary>MacOS</summary>
-
-- Download the package for your Mac (Intel or ARM) from the releases page
-- Unzip it
-- Remove the quarantine with `xattr -rd com.apple.quarantine "Lan Mouse.app"`
-- Launch the app
-- Use the menu bar item to open the settings window or quit Lan Mouse. Bundled macOS builds run as a menu bar app and do not keep a Dock icon visible.
-- Grant accessibility permissions in System Preferences
-
-</details>
-
-<details>
-    <summary>Windows</summary>
-
-Lan Mouse can be installed from the [winget community repositories](https://github.com/microsoft/winget-pkgs/tree/master/manifests/f/feschber/LanMouse):
-
-```sh
-winget install lan-mouse
-```
-
-</details>
-
-<details>
-    <summary>Manual Installation</summary>
-
-First make sure to [install the necessary dependencies](#installing-dependencies-for-development--compiling-from-source).
-
-Precompiled release binaries for Windows, MacOS and Linux are available in the [releases section](https://github.com/feschber/lan-mouse/releases).
-For Windows, the depenedencies are included in the .zip file, for other operating systems see [Installing Dependencies](#installing-dependencies-for-development--compiling-from-source).
-
-Alternatively, the `lan-mouse` binary can be compiled from source (see below).
-
-### Installing desktop file, app icon and firewall rules (optional)
-```sh
-# install lan-mouse (replace path/to/ with the correct path)
-sudo cp path/to/lan-mouse /usr/local/bin/
-
-# install app icon
-sudo mkdir -p /usr/local/share/icons/hicolor/scalable/apps
-sudo cp lan-mouse-gtk/resources/de.feschber.LanMouse.svg /usr/local/share/icons/hicolor/scalable/apps
-
-# update icon cache
-gtk-update-icon-cache /usr/local/share/icons/hicolor/
-
-# install desktop entry
-sudo mkdir -p /usr/local/share/applications
-sudo cp de.feschber.LanMouse.desktop /usr/local/share/applications
-
-# when using firewalld: install firewall rule
-sudo cp firewall/lan-mouse.xml /etc/firewalld/services
-# -> enable the service in firewalld settings
-```
-
-Instead of downloading from the releases, the `lan-mouse` binary
-can be easily compiled via cargo or nix:
-
-### Compiling and installing manually:
-```sh
-# compile in release mode
+git clone https://github.com/LLeon360/Mousehole
+cd Mousehole
 cargo build --release
-
-# install lan-mouse
-sudo cp target/release/lan-mouse /usr/local/bin/
 ```
 
-### Compiling and installing via cargo:
+The program is then `target/release/mousehole` (`mousehole.exe` on Windows). On macOS, build the app
+bundle instead, because macOS remembers permissions for an app and not for a file in a build folder.
+
+Install the same version on all your computers.
+
+Closing the window also stops Mousehole on Linux and Windows. On macOS it keeps running behind its icon
+in the menu bar. To share without a window, start `mousehole daemon` instead, or on Linux the
+[service](#start-with-the-desktop-on-linux). The window then connects to the one that is running.
+
+### If you have used Lan Mouse
+
+Quit it first, because both programs use port 4242. The first time Mousehole starts, it copies the
+settings and the certificate of Lan Mouse, so your computers and authorizations stay. Lan Mouse's own
+files are not changed.
+
+With Mousehole, both computers have to authorize each other. If only the controlled computer had
+authorized the other one so far, crossing to it does nothing at first, and a message offers to
+authorize it.
+
+## Connect two computers
+
+1. Start Mousehole on both computers. Each should list the other under **Nearby computers**. If not,
+   see [Firewall](#firewall).
+2. On one computer, choose **Pair** next to the other one. It shows a 6-digit code.
+3. On the other computer, select the same code. Then choose **Confirm** on the first one. Now each
+   computer has authorized the other.
+4. Under **Arrangement**, drag the other computer to the edge of the screen where it sits.
+5. Under **Connections**, turn on its switch, and move the pointer past that edge. The first time, the
+   pointer stays, because Mousehole only connects then. Move it against the edge again to cross.
+
+To control the first computer from the second one as well, choose **Add** on the second one and enter
+the hostname of the first.
+
+Move the pointer back over the same edge to return. If that does not work, press the left Ctrl,
+Shift, Super (Windows or Command) and Alt keys together. This brings control back even if the other
+computer has crashed.
+
+If a computer is not listed as nearby, choose **Add** and enter its hostname or IP address. If its name
+is not found, add `.local` to it, which Macs usually need. Then choose **Authorize** on both computers,
+each time with the fingerprint from the Settings page of the other one.
+
+On macOS, Mousehole needs the Accessibility permission to read and control the keyboard and mouse. It
+asks for it when it starts. Newer versions of macOS also ask whether Mousehole may find devices on the
+local network. Without that, it cannot connect.
+
+## Security
+
+A computer that you authorize can do everything that you can do at your own keyboard. Only authorize
+computers that you trust as much as the one in front of you. You can withdraw the authorization at
+any time under **Authorized computers**, which also ends open connections.
+
+Every computer has its own certificate, and all connections are encrypted (DTLS and TLS). A connection
+is only made if both computers have authorized the certificate of the other one.
+
+The 6-digit code protects you from pairing with the wrong computer. It does not protect you from a
+skilled attacker who is on the same network at that moment and has prepared for it. If you do not
+trust the network, choose **Compare fingerprints** when you pair.
+
+With automatic clipboard synchronization, everything you copy is sent to the connected computers,
+passwords included. To turn it off, run `mousehole cli clipboard-sync manual`.
+
+## Firewall
+
+Both computers must accept connections on port 4242, over UDP for the keyboard and mouse and over TCP
+for the clipboard and files. A firewall that blocks them is the most common reason why two computers
+do not connect.
+
+- **Windows** blocks them at first. The window then shows a message with a button that adds the rules
+  for you and asks for administrator rights. The rules only apply to networks that are marked as
+  private. If the settings of Windows call your home network public, change that first.
+- **macOS** asks whether Mousehole may accept connections, if the firewall is turned on.
+- **Linux** depends on the distribution. The **Set up…** button on the Settings page knows firewalld
+  and ufw.
+
+`mousehole cli doctor` prints the commands for your system, so that you can run them yourself.
+
+## Command line
+
+Most things can also be done with `mousehole cli`. Pairing with a code needs the window, so here each
+computer authorizes the fingerprint of the other one:
+
 ```sh
-# will end up in ~/.cargo/bin
-cargo install lan-mouse
+mousehole daemon                                 # run Mousehole without a window
+
+# on both computers
+mousehole cli fingerprint                        # prints what the other computer has to authorize
+mousehole cli authorize-key laptop <fingerprint of the other computer>
+
+# on the computer whose keyboard and mouse you use
+mousehole cli add-client --hostname laptop       # prints an id, such as 0
+mousehole cli set-position 0 right
+mousehole cli activate 0
+
+mousehole cli send-files photo.jpg notes.txt     # to all connected computers
+mousehole cli lock-all                           # lock this screen and theirs
 ```
 
-### Compiling and installing via nix:
+If `mousehole` is not found, give the path of the program. This is `target\release\mousehole.exe` on
+Windows after building, and `/Applications/Mousehole.app/Contents/MacOS/mousehole` on macOS.
+
+`mousehole cli help` lists all commands, and `mousehole cli help <command>` explains one of them.
+
+## Configuration
+
+Mousehole saves its settings in `config.toml`:
+
+- Linux and macOS: `~/.config/mousehole/`
+- Windows: `%LOCALAPPDATA%\mousehole\`
+
+The window changes the port, the computers and the authorizations. The other options are set in the
+file, for example other keys for returning control (`release_bind`, `return_bind`), a confirmation
+before files are accepted (`accept_files`), and commands that run when the pointer enters or leaves a
+computer. The example [`config.toml`](config.toml) explains every option.
+
+## Supported systems
+
+| System | Control other computers | Be controlled |
+| --- | --- | --- |
+| Windows | yes | yes |
+| macOS | yes | yes |
+| GNOME 45 or newer (Wayland) | yes | yes |
+| KDE Plasma 6.1 or newer (Wayland) | yes | yes |
+| Sway, Hyprland, Wayfire and other wlroots desktops | yes | yes |
+| X11 | no | yes, but the pointer only returns with the keyboard shortcut |
+
+Known problems:
+
+- **Windows:** the pointer is invisible while the computer is being controlled if no mouse is
+  connected to it.
+- **macOS:** locking all computers may only turn off the display of a Mac. It is locked if the system
+  settings require the password immediately after that.
+- **wlroots desktops:** Ctrl, Shift, Alt and Super do not work if the computer that controls them uses
+  another way to read its keyboard than the `layer-shell` backend.
+- **Wayfire:** add `shortcuts-inhibit` to the list of plugins in its configuration.
+
+Mousehole chooses suitable backends for the desktop on its own. To select others, see
+`capture_backend` and `emulation_backend` in [`config.toml`](config.toml).
+
+## Building from source
+
+You need [Rust](https://www.rust-lang.org/tools/install) 1.88 or newer, which is newer than the one in
+most Linux distributions, and these libraries. On Linux, received files can only
+be pasted if `wl-copy` (Wayland) or `xclip` (X11) is installed, so the commands install both.
+
+<details>
+<summary>Ubuntu 24.04, Debian 13, or newer</summary>
+
 ```sh
-# you can find the executable in result/bin/lan-mouse
-nix-build
+sudo apt install build-essential pkg-config libadwaita-1-dev libgtk-4-dev libx11-dev libxtst-dev wl-clipboard xclip
 ```
-### Conditional compilation
-Support for other platforms is omitted automatically based on the active
-rust toolchain.
 
-Additionally, available backends and frontends can be configured manually via
-[cargo features](https://doc.rust-lang.org/cargo/reference/features.html).
-
-E.g. if only support for sway is needed, the following command produces
-an executable with support for only the `layer-shell` capture backend
-and `wlroots` emulation backend:
-```sh
-cargo build --no-default-features --features layer_shell_capture,wlroots_emulation
-```
-For a detailed list of available features, checkout the [Cargo.toml](./Cargo.toml)
 </details>
 
-
-
-## Development
-
-### Git pre-commit hook
-
-This repository includes a local git hooks directory `.githooks/` with a `pre-commit` script that enforces formatting, lints, and tests before allowing a commit.  It is optional to enable it, but it will prevent you from committing code with failing unit tests or that needs clippy/fmt fixes. To enable the hook locally:
-
-1. Make the hook executable:
-
-```sh
-chmod +x .githooks/pre-commit
-```
-
-2. Point git to the hooks directory (one-time per clone):
-
-```sh
-git config core.hooksPath .githooks
-```
-
-The `pre-commit` script runs `cargo fmt --all` (and fails if files were modified), `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace --all-features`.
-
-### Dependencies & Compiling from Source
 <details>
-    <summary>MacOS</summary>
+<summary>Fedora</summary>
 
 ```sh
-# Install dependencies
-brew install libadwaita pkg-config imagemagick
+sudo dnf install gcc pkgconf libadwaita-devel gtk4-devel libX11-devel libXtst-devel wl-clipboard xclip
+```
+
+</details>
+
+<details>
+<summary>Arch Linux</summary>
+
+```sh
+sudo pacman -S base-devel libadwaita gtk4 libx11 libxtst wl-clipboard xclip
+```
+
+</details>
+
+<details>
+<summary>Nix</summary>
+
+`nix develop` opens a shell with everything in it, and `nix-build` builds the package. There is also a
+Home Manager module, see [nix/README.md](nix/README.md).
+
+</details>
+
+<details>
+<summary>macOS</summary>
+
+```sh
+brew install libadwaita adwaita-icon-theme pkg-config imagemagick librsvg
 cargo install cargo-bundle
-# Create the macOS icon file
-scripts/makeicns.sh
-# Create the .app bundle
-cargo bundle
-# Copy all dynamic libraries into the bundle, and update the bundle to find them there
-scripts/copy-macos-dylib.sh
+scripts/makeicns.sh            # creates the icon
+cargo bundle --release         # creates target/release/bundle/osx/Mousehole.app
+scripts/copy-macos-dylib.sh "target/release/bundle/osx/Mousehole.app/Contents/MacOS/mousehole"
 ```
+
+Move `Mousehole.app` to the Applications folder. It is not signed by a registered developer. If macOS
+refuses to open an app that you built or copied, allow it under Privacy & Security in the system
+settings. After you build a new version, macOS may ask for the Accessibility permission again.
+
 </details>
 
 <details>
-    <summary>Ubuntu and derivatives</summary>
+<summary>Windows</summary>
 
-```sh
-sudo apt install libadwaita-1-dev libgtk-4-dev libx11-dev libxtst-dev
-```
-</details>
+Install the Visual Studio Build Tools with the C++ workload, and then GTK and libadwaita as described
+in the [gtk-rs book](https://gtk-rs.org/gtk4-rs/stable/latest/book/installation_windows.html).
+The quickest way is to unpack `GTK4_Gvsbuild_…_x64.zip` from the
+[releases of gvsbuild](https://github.com/wingtk/gvsbuild/releases) to `C:\gtk-build\gtk\x64\release`.
+You can also build both with gvsbuild, which takes much longer:
 
-<details>
-    <summary>Arch and derivatives</summary>
-
-```sh
-sudo pacman -S libadwaita gtk libx11 libxtst
-```
-</details>
-
-<details>
-    <summary>Fedora and derivatives</summary>
-
-```sh
-sudo dnf install libadwaita-devel libXtst-devel libX11-devel
-```
-</details>
-<details>
-    <summary>Nix</summary>
-
-```sh
-nix-shell .
-```
-</details>
-<details>
-    <summary>Nix (flake)</summary>
-
-```sh
-nix develop
-```
-</details>
-
-<details>
-    <summary>Windows</summary>
-
-- First install [Rust](https://www.rust-lang.org/tools/install).
-
-- Then follow the instructions at [gtk-rs.org](https://gtk-rs.org/gtk4-rs/stable/latest/book/installation_windows.html)
-
-*TLDR:*
-
-Build gtk from source
-
-- The following commands should be run in an **admin power shell** instance:
-```sh
-# install chocolatey
-Set-ExecutionPolicy Bypass -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-
-# install gvsbuild dependencies
-choco install python git msys2 visualstudio2022-workload-vctools
-```
-
-- The following commands should be run in a **regular power shell** instance:
-
-```sh
-# install gvsbuild with python
-python -m pip install --user pipx
-python -m pipx ensurepath
-```
-
-- Relaunch your powershell instance so the changes in the environment are reflected.
-```sh
-pipx install gvsbuild
-
-# build gtk + libadwaita
+```powershell
 gvsbuild build gtk4 libadwaita librsvg adwaita-icon-theme
 ```
 
-- **Make sure to add the directory** `C:\gtk-build\gtk\x64\release\bin`
-[**to the `PATH` environment variable**]((https://learn.microsoft.com/en-us/previous-versions/office/developer/sharepoint-2010/ee537574(v=office.14))). Otherwise the project will fail to build.
+Add `C:\gtk-build\gtk\x64\release\bin` to your `PATH`. You can also leave out the window and
+control Mousehole from the command line instead, see [CONTRIBUTING.md](CONTRIBUTING.md#building).
 
-To avoid building GTK from source, it is possible to disable
-the gtk frontend (see conditional compilation).
 </details>
 
-## Usage
-<details>
-    <summary>Gtk Frontend</summary>
+### Start with the desktop on Linux
 
-By default the gtk frontend will open when running `lan-mouse`.
+Copy the program, the icon and the menu entry:
 
-To connect a device you want to control, simply click the `Add` button and enter the hostname
-of the device.
-
-On the *remote* device, authorize your *local* device for incoming traffic using the `Authorize` button
-under the "Incoming Connections" section.
-The fingerprint for authorization can be found under the general section of your *local* device.
-It is of the form "aa:bb:cc:..."
-
-Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
-
-If the device still can not be entered, make sure you have UDP port `4242` (or the one selected) opened up in your firewall.
-</details>
-
-<details>
-    <summary>Command Line Interface</summary>
-
-The cli interface can be accessed by passing `cli` as a commandline argument.
-Use
 ```sh
-lan-mouse cli help
+sudo install -Dm755 target/release/mousehole /usr/local/bin/mousehole
+sudo install -Dm644 dev.leonliu.Mousehole.desktop -t /usr/local/share/applications
+sudo install -Dm644 mousehole-gtk/resources/dev.leonliu.Mousehole.svg -t /usr/local/share/icons/hicolor/scalable/apps
 ```
- to list the available commands and
-```sh
-lan-mouse cli <cmd> help
-```
-for information on how to use a specific command.
 
-</details>
-
-<details>
-    <summary>Daemon Mode</summary>
-
-Lan Mouse can be launched in daemon mode to keep it running in the background (e.g. for use in a systemd-service).
-
-To do so, use the `daemon` subcommand:
+To run Mousehole in the background after you log in, use the systemd service. It expects the program
+in `/usr/bin`, so change `ExecStart` in the copied file first:
 
 ```sh
-lan-mouse daemon
-```
-</details>
-
-## Systemd Service
-
-In order to start lan-mouse with a graphical session automatically,
-the [systemd-service](service/lan-mouse.service) can be used:
-
-Copy the file to `~/.config/systemd/user/` and enable the service:
-
-```sh
-cp service/lan-mouse.service ~/.config/systemd/user
+install -Dm644 service/mousehole.service -t ~/.config/systemd/user
+sed -i 's|/usr/bin/mousehole|/usr/local/bin/mousehole|' ~/.config/systemd/user/mousehole.service
 systemctl --user daemon-reload
-systemctl --user enable --now lan-mouse.service
-```
-> [!Important]
-> Make sure to point `ExecStart=/usr/bin/lan-mouse daemon` to the actual `lan-mouse` binary (in case it is not under `/usr/bin`, e.g. when installed manually.
-
-
-## Configuration
-To automatically load clients on startup, the file `$XDG_CONFIG_HOME/lan-mouse/config.toml` is parsed.
-`$XDG_CONFIG_HOME` defaults to `~/.config/`.
-
-To create this file you can copy the following example config:
-
-### Example config
-> [!TIP]
-> key symbols in the release bind are named according
-> to their names in [input-event/src/scancode.rs#L172](input-event/src/scancode.rs#L176).
-> This is bound to change
-
-```toml
-# example configuration
-
-# configure release bind
-release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
-
-# optional port (defaults to 4242)
-port = 4242
-
-# list of authorized tls certificate fingerprints that
-# are accepted for incoming traffic
-[authorized_fingerprints]
-"bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
-
-# define a client on the right side with host name "iridium"
-[[clients]]
-# position (left | right | top | bottom)
-position = "right"
-# hostname
-hostname = "iridium"
-# activate this client immediately when lan-mouse is started
-activate_on_startup = true
-# optional list of (known) ip addresses
-ips = ["192.168.178.156"]
-
-# define a client on the left side with IP address 192.168.178.189
-[[clients]]
-position = "left"
-# The hostname is optional: When no hostname is specified,
-# at least one ip address needs to be specified.
-hostname = "thorium"
-# ips for ethernet and wifi
-ips = ["192.168.178.189", "192.168.178.172"]
-# optional port
-port = 4242
+systemctl --user enable --now mousehole.service
 ```
 
-Where `left` can be either `left`, `right`, `top` or `bottom`.
+## Contributing
 
-## Roadmap
-- [x] Graphical frontend (gtk + libadwaita)
-- [x] respect xdg-config-home for config file location.
-- [x] IP Address switching
-- [x] Liveness tracking Automatically ungrab mouse when client unreachable
-- [x] Liveness tracking: Automatically release keys, when server offline
-- [x] MacOS KeyCode Translation
-- [x] Libei Input Capture
-- [x] MacOS Input Capture
-- [x] Windows Input Capture
-- [x] Encryption
-- [ ] X11 Input Capture
-- [ ] Latency measurement and visualization
-- [ ] Bandwidth usage measurement and visualization
-- [ ] Clipboard support
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test and change Mousehole, and
+[DOC.md](DOC.md) explains how it works. Reports about systems that work or do not work are very
+welcome.
 
+## Acknowledgements
 
-## Detailed OS Support
-
-In order to use a device for sending events, an **input-capture** backend is required, while receiving events requires
-a supported **input-emulation** *and* **input-capture** backend.
-
-A suitable backend is chosen automatically based on the active desktop environment / compositor.
-
-The following sections detail the emulation and capture backends provided by lan-mouse and their support in desktop environments / operating systems.
-
-### Input Emulation Support
-
-| Desktop / Backend         | wlroots                  | libei                    | remote-desktop portal    | windows                  |   macos                                | x11                |
-|---------------------------|--------------------------|--------------------------|--------------------------|--------------------------|----------------------------------------|--------------------|
-| Wayland (wlroots)         | :heavy_check_mark:       |                          |                          |                          |                                        |                    |
-| Wayland (KDE)             |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |
-| Wayland (Gnome)           |                          | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |                    |
-| Windows                   |                          |                          |                          | :heavy_check_mark:       |                                        |                    |
-| MacOS                     |                          |                          |                          |                          |   :heavy_check_mark:                   |                    |
-| X11                       |                          |                          |                          |                          |                                        | :heavy_check_mark: |
-
-- `wlroots`: This backend makes use of the [wlr-virtual-pointer-unstable-v1](https://wayland.app/protocols/wlr-virtual-pointer-unstable-v1) and [virtual-keyboard-unstable-v1](https://wayland.app/protocols/virtual-keyboard-unstable-v1) protocols and is supported by most wlroots based compositors.
-- `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
-- `xdp`: This backend uses the [freedesktop remote-desktop-portal](https://flatpak.github.io/xdg-desktop-portal/#gdbus-org.freedesktop.portal.RemoteDesktop) and is supported on GNOME and Plasma.
-- `x11`: Backend for X11 sessions.
-- `windows`: Backend for Windows.
-- `macos`: Backend for MacOS.
-
-
-
-### Input Capture Support
-
-| Desktop / Backend         | layer-shell              | libei                    | windows                  |   macos                                | x11 |
-|---------------------------|--------------------------|--------------------------|--------------------------|----------------------------------------|-----|
-| Wayland (wlroots)         | :heavy_check_mark:       |                          |                          |                                        |     |
-| Wayland (KDE)             | :heavy_check_mark:       | :heavy_check_mark:       |                          |                                        |     |
-| Wayland (Gnome)           |                          | :heavy_check_mark:       |                          |                                        |     |
-| Windows                   |                          |                          | :heavy_check_mark:       |                                        |     |
-| MacOS                     |                          |                          |                          |   :heavy_check_mark:                   |     |
-| X11                       |                          |                          |                          |                                        | WIP |
-
-- `layer-shell`: This backend creates a single pixel wide window on the edges of Displays to capture the cursor using the [layer-shell protocol](https://wayland.app/protocols/wlr-layer-shell-unstable-v1).
-- `libei`: This backend uses [libei](https://gitlab.freedesktop.org/libinput/libei) and is supported by GNOME >= 45 or KDE Plasma >= 6.1.
-- `windows`: Backend for input capture on Windows.
-- `macos`: Backend for input capture on MacOS.
-- `x11`: TODO (not yet supported)
+Mousehole is a fork of [Lan Mouse](https://github.com/feschber/lan-mouse). The core of it, sharing a
+keyboard and mouse between Windows, macOS and Linux over an encrypted connection, is the work of the
+Lan Mouse maintainers and contributors. Mousehole adds clipboard sharing, file sending including drag
+and drop, shortcut translation between Mac and PC, a redesigned window and tray icon, and other
+personal quality of life features.

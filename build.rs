@@ -1,10 +1,12 @@
 use shadow_rs::ShadowBuilder;
+use std::{path::Path, process::Command};
 
 fn main() {
     ShadowBuilder::builder()
         .deny_const(Default::default())
         .build()
         .expect("shadow build");
+    rerun_after_commit();
 
     let unix = cfg!(unix);
     let macos = cfg!(target_os = "macos");
@@ -57,5 +59,19 @@ fn main() {
     }
     if x11_emulation {
         println!("cargo::rustc-cfg=x11_emulation");
+    }
+}
+
+/// The version contains the commit, which two computers compare to warn about different versions.
+/// Cargo alone would not update it if only another crate of the workspace has changed.
+fn rerun_after_commit() {
+    let git = Command::new("git")
+        .args(["rev-parse", "--git-path", "logs/HEAD"])
+        .output();
+    // there is no git repository when building from a source archive
+    let Ok(output) = git else { return };
+    let head_log = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if output.status.success() && Path::new(&head_log).exists() {
+        println!("cargo::rerun-if-changed={head_log}");
     }
 }

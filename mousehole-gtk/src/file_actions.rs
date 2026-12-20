@@ -67,8 +67,8 @@ pub fn open(path: &Path) -> std::io::Result<()> {
         // quotes prevent that, and a Windows file name cannot contain a quote to end them.
         // `start` takes its first quoted argument as a window title, hence the empty one.
         //
-        // `cmd` expands `%VAR%` even inside quotes, so a file with such a name does not
-        // open. `ShellExecuteW` would not have this problem.
+        // TODO: use `ShellExecuteW`. `cmd` expands `%VAR%` even inside quotes, so a file with
+        // such a name does not open.
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", "start", ""])
             .raw_arg(format!("\"{}\"", path.display()));

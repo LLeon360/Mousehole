@@ -65,9 +65,7 @@ extern "C" {
 }
 
 pub fn accessibility_granted() -> bool {
-    let raw = unsafe { AXIsProcessTrusted() };
-    log::debug!("AXIsProcessTrusted() = {raw}");
-    raw != 0
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 pub enum AccessibilityChange {
@@ -87,11 +85,11 @@ where
     F: FnMut(AccessibilityChange) + 'static,
 {
     let mut last = accessibility_granted();
-    log::info!("watching Accessibility state (initial = {last})");
+    log::info!("Accessibility permission granted: {last}");
     glib::timeout_add_seconds_local(1, move || {
         let current = accessibility_granted();
         if current != last {
-            log::info!("Accessibility state flip: {last} -> {current}");
+            log::info!("Accessibility permission changed, granted: {current}");
             on_change(if current {
                 AccessibilityChange::Granted
             } else {
@@ -181,15 +179,13 @@ fn relaunch_command_with_opener(opener: &Path, bundle: &Path, read_end: UnixStre
 /// `tccutil reset ListenEvent`. Trying to create an event tap does it reliably, even when the
 /// attempt fails.
 unsafe fn ensure_listed_in_input_monitoring() {
-    let req = CGRequestListenEventAccess();
-    log::debug!("CGRequestListenEventAccess() = {req}");
+    CGRequestListenEventAccess();
     let cb = input_monitoring_noop_tap_callback as *const c_void;
     // A session tap (1) needs only Input Monitoring. A HID tap (0) needs Accessibility as
     // well, and asking for one would show a second Accessibility prompt.
     // The other arguments: kCGHeadInsertEventTap = 0, kCGEventTapOptionListenOnly = 1, and a
     // mask of kCGEventKeyDown = 1 << 10.
     let tap = CGEventTapCreate(1, 0, 1, 1 << 10, cb, std::ptr::null());
-    log::debug!("CGEventTapCreate(kCGSessionEventTap) -> {tap:?}");
     if !tap.is_null() {
         CFRelease(tap);
     }
@@ -220,8 +216,8 @@ pub fn request_permissions() {
 
 fn request_permissions_once() {
     if !accessibility_granted() {
-        // Only this prompt. Registering for the other two permissions without Accessibility
-        // can show a second Accessibility prompt on top, so that waits for the next launch.
+        // Registering for Input Monitoring without this permission can show a second
+        // Accessibility prompt on top, so that waits for the next launch.
         log::info!("asking for the Accessibility permission");
         unsafe {
             let key = kAXTrustedCheckOptionPrompt;

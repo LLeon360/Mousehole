@@ -39,6 +39,7 @@ impl Window {
 
         let toast = wrapping_toast(&msg);
         toast.set_timeout(0); // stay until dismissed
+        toast.set_priority(adw::ToastPriority::High);
         self.add_toast(toast.clone());
         self.imp().control_toast.replace(Some(toast));
 

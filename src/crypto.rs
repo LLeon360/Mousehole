@@ -176,7 +176,7 @@ fn cert_chain_and_key(
     (chain, key)
 }
 
-/// The TLS settings for accepting data-plane connections.
+/// The TLS settings for accepting data connections.
 pub fn rustls_server_config(
     cert: &Certificate,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
@@ -196,7 +196,7 @@ pub fn rustls_server_config(
     Ok(Arc::new(config))
 }
 
-/// The TLS settings for making data-plane connections.
+/// The TLS settings for making data connections.
 pub fn rustls_client_config(
     cert: &Certificate,
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,

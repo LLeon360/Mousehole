@@ -41,7 +41,6 @@ enum AppError {
 }
 
 fn main() {
-    // init logging
     let env = Env::default().filter_or("MOUSEHOLE_LOG_LEVEL", "info");
     env_logger::init_from_env(env);
 
@@ -55,8 +54,8 @@ fn run() -> Result<(), AppError> {
     let config = config::Config::new()?;
     match config.command() {
         Some(command) => match command {
-            Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
-            Command::TestCapture(args) => run_async(capture_test::run(config, args))?,
+            Command::TestEmulation => run_async(emulation_test::run(config))?,
+            Command::TestCapture => run_async(capture_test::run(config))?,
             Command::Cli(cli_args) => run_async(mousehole_cli::run(cli_args))?,
             Command::Daemon => {
                 // if daemon is specified we run the service
@@ -97,7 +96,7 @@ fn run() -> Result<(), AppError> {
             }
             #[cfg(not(feature = "gtk"))]
             {
-                // run daemon if gtk is diabled
+                // there is no window in this build
                 match run_async(run_service(config)) {
                     Err(AppError::Service(ServiceError::IpcListen(
                         IpcListenerCreationError::AlreadyRunning,

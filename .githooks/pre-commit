@@ -10,7 +10,7 @@ echo "Running cargo fmt (auto-format)..."
 cargo fmt --all
 if ! git diff --quiet --exit-code; then
   echo "" >&2
-  echo "ERROR: cargo fmt modified files. Review changes, stage them, and commit again." >&2
+  echo "ERROR: These files have changes that are not staged, possibly from cargo fmt. Review and stage them, then commit again." >&2
   git --no-pager diff --name-only
   exit 1
 fi

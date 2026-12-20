@@ -41,6 +41,11 @@ impl Window {
         // The daemon declines after a while and then sends `FileOfferExpired`.
         toast.set_timeout(0);
         toast.set_button_label(Some("Accept"));
+        // A second question waits for the answer to the first one. If it took its place, a click
+        // on "Accept" could land on the wrong one.
+        if self.imp().file_offer_toasts.borrow().is_empty() {
+            toast.set_priority(adw::ToastPriority::High);
+        }
 
         let action_id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
         let action_name = format!("accept-files-{action_id}");

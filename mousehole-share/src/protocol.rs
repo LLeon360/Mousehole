@@ -1,4 +1,4 @@
-//! Messages exchanged over a data-plane connection.
+//! Messages exchanged over a data connection.
 //!
 //! Each message is a `u32` big-endian length followed by a `bincode`-encoded [`DataMsg`].
 
@@ -255,6 +255,64 @@ mod tests {
         let shelf = bincode::serialize(&shelf).unwrap();
         let tags = [5u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
         assert_eq!(shelf, [tags, fields].concat());
+    }
+
+    /// Integers are little endian, and texts and lists start with a length of 8 bytes.
+    #[test]
+    fn other_encodings_are_stable() {
+        fn assert_encoding(msg: DataMsg, parts: &[&[u8]]) {
+            assert_eq!(bincode::serialize(&msg).unwrap(), parts.concat(), "{msg:?}");
+        }
+        let (tag, length) = (u32::to_le_bytes, u64::to_le_bytes);
+        let batch = 0x0807_0605_0403_0201_u64;
+
+        assert_encoding(
+            DataMsg::ClipboardText("ab".into()),
+            &[&tag(0), &length(2), b"ab"],
+        );
+        let files = vec![FileMeta {
+            name: "a.txt".into(),
+            size: 3,
+        }];
+        assert_encoding(
+            DataMsg::FileOffer { batch, files },
+            &[
+                &tag(2),
+                &batch.to_le_bytes(),
+                &length(1),
+                &length(5),
+                b"a.txt",
+                &3u64.to_le_bytes(),
+            ],
+        );
+        assert_encoding(
+            DataMsg::FileChunk {
+                batch,
+                index: 9,
+                bytes: vec![1, 2],
+            },
+            &[
+                &tag(3),
+                &batch.to_le_bytes(),
+                &9u32.to_le_bytes(),
+                &length(2),
+                &[1, 2],
+            ],
+        );
+        assert_encoding(
+            DataMsg::FileEnd {
+                batch,
+                hashes: vec![[7; 32]],
+            },
+            &[&tag(4), &batch.to_le_bytes(), &length(1), &[7; 32]],
+        );
+        assert_encoding(
+            DataMsg::ShelfItem(ShelfContent::Text("ab".into())),
+            &[&tag(5), &tag(0), &length(2), b"ab"],
+        );
+        for (edge, number) in ALL_EDGES.into_iter().zip(0..) {
+            assert_encoding(DataMsg::ReciprocalPosition(edge), &[&tag(8), &tag(number)]);
+        }
     }
 
     #[tokio::test]

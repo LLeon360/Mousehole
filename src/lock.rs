@@ -38,7 +38,7 @@ pub fn lock_session() {
     for (program, args) in LOCK_COMMANDS {
         match std::process::Command::new(program).args(*args).status() {
             Ok(status) if status.success() => {
-                log::info!("lock-all: locked session via `{program}`");
+                log::info!("lock-all: `{program}` succeeded");
                 return;
             }
             // `loginctl` fails if there is no logind session

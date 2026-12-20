@@ -1,10 +1,7 @@
 //! The command line and the configuration file.
 
-use crate::capture_test::TestCaptureArgs;
 use crate::crypto;
-use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
-use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,10 +14,9 @@ use std::path::{Path, PathBuf};
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
-use toml_edit::{self, DocumentMut};
 
 use mousehole_cli::CliArgs;
-use mousehole_ipc::{DEFAULT_PORT, Position};
+use mousehole_ipc::{DEFAULT_PORT, Position, parse_fingerprint};
 
 use input_event::scancode::{
     self,
@@ -71,6 +67,7 @@ struct TomlClient {
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
+    fingerprint: Option<String>,
 }
 
 impl ConfigToml {
@@ -80,58 +77,63 @@ impl ConfigToml {
     }
 }
 
+// The doc comments on the arguments are the text of `mousehole help`.
 #[derive(Parser, Debug)]
 #[command(author, version=build::CLAP_LONG_VERSION, about, long_about = None)]
 struct Args {
-    /// the listen port for mousehole
+    /// The port to listen on, and the one clients are expected to use [default: 4242]
     #[arg(short, long)]
     port: Option<u16>,
 
-    /// non-default config file location
+    /// Use this configuration file instead of the one in the configuration folder of the user
     #[arg(short, long)]
     config: Option<PathBuf>,
 
-    /// capture backend override
+    /// How to capture the keyboard and mouse of this computer [default: the first that works]
     #[arg(long)]
     capture_backend: Option<CaptureBackend>,
 
-    /// emulation backend override
+    /// How to play the input of other computers on this one [default: the first that works]
     #[arg(long)]
     emulation_backend: Option<EmulationBackend>,
 
-    /// path to non-default certificate location
+    /// Use the certificate and private key in this file, which is created if it does not exist
     #[arg(long)]
     cert_path: Option<PathBuf>,
 
-    /// whether to auto-accept incoming files or prompt before accepting them
+    /// What to do with files that another computer sends [default: auto]
     #[arg(long)]
     accept_files: Option<AcceptFiles>,
 
-    /// subcommands
     #[command(subcommand)]
     command: Option<Command>,
 }
 
 #[derive(Subcommand, Clone, Debug, Eq, PartialEq)]
 pub enum Command {
-    /// test input emulation
-    TestEmulation(TestEmulationArgs),
-    /// test input capture
-    TestCapture(TestCaptureArgs),
+    /// Move the pointer in a figure of eight, to test the emulation of input
+    ///
+    /// Continues until you press Ctrl+C.
+    TestEmulation,
+    /// Print the captured input, to test the capture of input
+    ///
+    /// Move the pointer to an edge of the screen to begin. The keyboard and mouse are then
+    /// captured until you press Escape. Press Ctrl+C in the terminal to stop the test.
+    TestCapture,
     /// Control Mousehole from the command line
     Cli(CliArgs),
-    /// run in daemon mode
+    /// Run in the background without opening a window
     Daemon,
 }
 
 /// What to do with files received from an authorized peer.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 pub enum AcceptFiles {
-    /// save received files right away
+    /// Save them right away
     #[default]
     #[serde(rename = "auto")]
     Auto,
-    /// ask before saving received files
+    /// Ask before saving them
     #[serde(rename = "prompt")]
     Prompt,
 }
@@ -152,6 +154,7 @@ pub enum CaptureBackend {
     Windows,
     #[cfg(target_os = "macos")]
     #[serde(rename = "macos")]
+    #[value(name = "macos")]
     MacOs,
     #[serde(rename = "dummy")]
     Dummy,
@@ -212,6 +215,7 @@ pub enum EmulationBackend {
     Windows,
     #[cfg(target_os = "macos")]
     #[serde(rename = "macos")]
+    #[value(name = "macos")]
     MacOs,
     #[serde(rename = "dummy")]
     Dummy,
@@ -267,7 +271,7 @@ pub struct Config {
     config_path: PathBuf,
     /// path to config directory (parent of above)
     config_dir: PathBuf,
-    /// the (optional) toml config and it's path
+    /// the (optional) content of the config file
     config_toml: Option<ConfigToml>,
     // filesystem watcher
     watcher: notify::RecommendedWatcher,
@@ -283,6 +287,8 @@ pub struct ConfigClient {
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
+    /// SHA-256 fingerprint of the certificate the client must have
+    pub fingerprint: Option<String>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -290,6 +296,10 @@ impl From<TomlClient> for ConfigClient {
         let active = toml.activate_on_startup.unwrap_or(false);
         let enter_hook = toml.enter_hook;
         let leave_hook = toml.leave_hook;
+        // an invalid one matches no certificate, which is safer than accepting any
+        let fingerprint = toml
+            .fingerprint
+            .map(|fp| parse_fingerprint(&fp).unwrap_or(fp));
         let hostname = toml.hostname;
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
@@ -302,6 +312,7 @@ impl From<TomlClient> for ConfigClient {
             active,
             enter_hook,
             leave_hook,
+            fingerprint,
         }
     }
 }
@@ -329,6 +340,7 @@ impl From<ConfigClient> for TomlClient {
             activate_on_startup,
             enter_hook,
             leave_hook,
+            fingerprint: client.fingerprint,
         }
     }
 }
@@ -345,43 +357,96 @@ pub enum ConfigError {
     Watcher(#[from] notify::Error),
 }
 
-/// Folder used by Lan Mouse, and by Mousehole before it had its own.
+/// Folder used by Lan Mouse.
 const LEGACY_CONFIG_DIR: &str = "lan-mouse";
 
-/// Files taken over from [`LEGACY_CONFIG_DIR`], with their names here. Keeping the
-/// certificate means other computers still recognise this one after the move.
+/// Files taken over from [`LEGACY_CONFIG_DIR`], with their names here. The certificate is among
+/// them so that other computers still recognise this one. It is copied last, because its presence
+/// marks the import as complete.
 const LEGACY_FILES: [(&str, &str); 3] = [
     ("config.toml", CONFIG_FILE_NAME),
-    ("lan-mouse.pem", CERT_FILE_NAME),
     ("gtk-theme", "gtk-theme"),
+    ("lan-mouse.pem", CERT_FILE_NAME),
 ];
 
-/// Copy an existing configuration into `dir` the first time Mousehole runs, leaving
-/// the original alone. Does nothing once `dir` exists.
+/// Copy the files of an existing Lan Mouse installation into `dir`. The originals, and files
+/// that `dir` already has, are left alone.
+///
+/// Whether there is anything to do depends on the certificate, because another program, such as a
+/// dotfile manager, may have created the folder before Mousehole first ran.
 fn import_legacy_config(legacy_dir: &Path, dir: &Path) -> Result<(), io::Error> {
-    if dir.exists() || !legacy_dir.join("config.toml").exists() {
+    if dir.join(CERT_FILE_NAME).exists() {
         return Ok(());
     }
-    // Fill a temporary folder and rename it, so that an interrupted copy cannot
-    // leave a half-filled folder that later runs would accept.
-    let partial = dir.with_extension("import");
-    if partial.exists() {
-        fs::remove_dir_all(&partial)?;
-    }
-    fs::create_dir_all(&partial)?;
-    for (from, to) in LEGACY_FILES {
-        let from = legacy_dir.join(from);
-        if from.exists() {
-            fs::copy(from, partial.join(to))?;
+    for (from, name) in LEGACY_FILES {
+        let (from, to) = (legacy_dir.join(from), dir.join(name));
+        if !from.exists() || to.exists() {
+            continue;
         }
+        fs::create_dir_all(dir)?;
+        // renamed when it is complete, so that an interrupted copy is never used
+        let partial = dir.join(format!("{name}.import"));
+        if partial.exists() {
+            fs::remove_file(&partial)?; // a copied certificate is read-only
+        }
+        fs::copy(&from, &partial)?;
+        if name == CERT_FILE_NAME {
+            crypto::restrict_key_file_permissions(&partial)?;
+        }
+        fs::rename(&partial, &to)?;
+        log::info!("imported {from:?} as {to:?}");
     }
-    let cert = partial.join(CERT_FILE_NAME);
-    if cert.exists() {
-        crypto::restrict_key_file_permissions(&cert)?;
-    }
-    fs::rename(&partial, dir)?;
-    log::info!("imported the configuration in {legacy_dir:?} into {dir:?}");
     Ok(())
+}
+
+/// Saving a setting overwrites the configuration file. If it cannot be read, for example because
+/// of a typo, the clients and authorized computers in it would be lost.
+fn keep_unreadable_config(path: &Path) {
+    let error = match ConfigToml::new(path) {
+        Ok(_) => return,
+        Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => e,
+    };
+    let copy = path.with_extension("toml.invalid");
+    match fs::copy(path, &copy) {
+        Ok(_) => log::warn!("{path:?} is overwritten, a copy was saved as {copy:?}: {error}"),
+        Err(e) => log::warn!("could not save a copy of {path:?}: {e}"),
+    }
+}
+
+/// Replace the contents of a file so that it is complete at any time, even if the program is
+/// stopped or the disk is full.
+fn replace_file(path: &Path, contents: &str) -> io::Result<()> {
+    // A symbolic link stays, and the file it points to is replaced.
+    let path = &fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let permissions = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => Some(file.metadata()?.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        // A read-only file stays as it is. On Unix, the rename below would replace it.
+        Err(e) => return Err(e),
+    };
+    let temporary = &path.with_extension("toml.tmp");
+    let write = |path: &Path| {
+        let mut file = File::create(path)?;
+        if let Some(permissions) = &permissions {
+            file.set_permissions(permissions.clone())?;
+        }
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    };
+    let result = match write(temporary) {
+        // Some files cannot be replaced, for example one that another program has open on Windows
+        // or that is mounted into a container.
+        Ok(()) => fs::rename(temporary, path).or_else(|e| {
+            log::debug!("cannot replace {path:?}: {e}");
+            write(path)
+        }),
+        // new files are not allowed in this folder
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => write(path),
+        Err(e) => Err(e),
+    };
+    let _ = fs::remove_file(temporary);
+    result
 }
 
 const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
@@ -453,14 +518,15 @@ impl Config {
     }
 
     fn watch(&mut self) -> Result<(), notify::Error> {
-        self.watcher
-            .watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
-        Ok(())
-    }
-
-    fn unwatch(&mut self) -> Result<(), notify::Error> {
-        self.watcher.unwatch(&self.config_dir)?;
-        Ok(())
+        let mode = notify::RecursiveMode::NonRecursive;
+        self.watcher.watch(&self.config_dir, mode)?;
+        // changes behind a symbolic link are not seen in the folder of the link
+        let target = fs::canonicalize(&self.config_path).ok();
+        let config_dir = fs::canonicalize(&self.config_dir).ok();
+        match target.as_deref().and_then(Path::parent) {
+            Some(dir) if config_dir.as_deref() != Some(dir) => self.watcher.watch(dir, mode),
+            _ => Ok(()),
+        }
     }
 
     /// Wait until the configuration file has new contents, which are then in use.
@@ -473,21 +539,33 @@ impl Config {
                     continue;
                 }
             };
-            if !event.paths.contains(&self.config_path)
-                || !matches!(
-                    event.kind,
-                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_))
-                )
-            {
+            if !self.may_have_changed(&event) {
                 continue;
             }
             match self.read_from_disk() {
                 Ok(true) => return,
                 Ok(false) => {}
                 // some editors remove the file and create it again when saving
-                Err(e) => log::warn!("{:?}: {e}", self.config_path),
+                Err(ConfigError::Io(e)) => log::debug!("{:?}: {e}", self.config_path),
+                Err(e) => log::warn!("{:?} is not used: {e}", self.config_path),
             }
         }
+    }
+
+    /// Whether the event can mean that the file has new contents. Systems report a change in
+    /// different ways, and many programs write another file and rename it, so every kind of event
+    /// counts that is not certain to be something else.
+    fn may_have_changed(&self, event: &notify::Event) -> bool {
+        if matches!(event.kind, EventKind::Access(_) | EventKind::Remove(_)) {
+            return false;
+        }
+        // Only the names are compared, since the folder may be reported by another path.
+        let target = fs::canonicalize(&self.config_path).ok();
+        let names = [
+            self.config_path.file_name(),
+            target.as_deref().and_then(Path::file_name),
+        ];
+        event.paths.iter().any(|p| names.contains(&p.file_name()))
     }
 
     /// the command to run
@@ -505,6 +583,9 @@ impl Config {
             .as_ref()
             .and_then(|c| c.authorized_fingerprints.clone())
             .unwrap_or_default()
+            .into_iter()
+            .map(|(fp, name)| (parse_fingerprint(&fp).unwrap_or(fp), name))
+            .collect()
     }
 
     /// path to certificate
@@ -578,7 +659,6 @@ impl Config {
             .unwrap_or(true)
     }
 
-    /// set whether local clipboard changes are sent to peers automatically
     pub fn set_clipboard_auto_sync(&mut self, auto: bool) {
         self.toml_mut().clipboard_auto_sync = Some(auto);
     }
@@ -601,7 +681,6 @@ impl Config {
         self.toml_mut().authorized_fingerprints = Some(fingerprints);
     }
 
-    /// set the listen port
     pub fn set_port(&mut self, port: u16) {
         self.toml_mut().port = Some(port);
     }
@@ -610,65 +689,34 @@ impl Config {
         self.config_toml.get_or_insert_default()
     }
 
-    fn read_from_disk(&mut self) -> Result<bool, io::Error> {
-        log::info!("reading config from {:?}", self.config_path);
-
-        let current_config = fs::read_to_string(&self.config_path)?;
-        let current_config = match current_config.parse::<DocumentMut>() {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("{:?} {e}", self.config_path());
-                return Ok(false);
-            }
-        };
-        let mut changed = false;
-        match toml_edit::de::from_document::<ConfigToml>(current_config) {
-            Ok(current_config) => {
-                changed = self
-                    .config_toml
-                    .as_ref()
-                    .is_none_or(|c| c != &current_config);
-                self.config_toml.replace(current_config);
-            }
-            Err(e) => log::warn!("{:?} {e}", self.config_path()),
-        };
+    /// Returns whether the file has other settings than those in use, and uses them if so.
+    fn read_from_disk(&mut self) -> Result<bool, ConfigError> {
+        let config = Some(ConfigToml::new(&self.config_path)?);
+        let changed = self.config_toml != config;
         if changed {
-            log::info!("config changed");
-        } else {
-            log::info!("config unchanged");
+            log::info!("{:?} has changed", self.config_path);
+            self.config_toml = config;
         }
         Ok(changed)
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
-        log::info!("writing config to {:?}", self.config_path);
+        log::debug!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
         let new_config = toml_edit::ser::to_string_pretty(&new_config).expect("config");
 
-        /*
-         * TODO merge with current config file to preserve comments
-         * => eventually we might want to split this up into clients configured
-         * via the config file and clients managed through the GUI / frontend.
-         * The latter should be saved to $XDG_DATA_HOME instead of $XDG_CONFIG_HOME,
-         * and clients configured through .config could be made permanent.
-         * For now we just override the config file.
-         */
+        // TODO: keep the comments that the user wrote in the file
 
-        let _ = self.unwatch();
-        /* write new config to file */
-        if let Some(p) = self.config_path().parent() {
-            fs::create_dir_all(p)?;
+        if !self.config_dir.exists() {
+            fs::create_dir_all(&self.config_dir)?;
+            if let Err(e) = self.watch() {
+                log::warn!("failed to watch {:?}: {e}", self.config_dir);
+            }
         }
-        {
-            let mut f = File::create(self.config_path())?;
-            f.write_all(new_config.as_bytes())?;
-            f.sync_all()?;
-        }
-
-        let _ = self.watch();
-
-        Ok(())
+        keep_unreadable_config(&self.config_path);
+        // This is reported as a change as well. `read_from_disk` then finds the settings in use.
+        replace_file(&self.config_path, &new_config)
     }
 }
 
@@ -685,7 +733,7 @@ mod tests {
         dir
     }
 
-    /// Files written by older versions contain settings that do not exist any more.
+    /// The file may come from Lan Mouse or another version, with settings that do not exist here.
     #[test]
     fn unknown_settings_are_ignored() {
         let config: ConfigToml = toml::from_str(
@@ -705,20 +753,31 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn only_new_contents_are_reported() {
-        let dir = scratch_dir("changed");
-        let config_path = dir.join(CONFIG_FILE_NAME);
+    /// A configuration in `dir` that does not watch the file. Events come from the sender.
+    fn test_config(
+        dir: &Path,
+    ) -> (
+        Config,
+        tokio::sync::mpsc::Sender<Result<notify::Event, notify::Error>>,
+    ) {
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
-        let mut config = Config {
+        let config = Config {
             args: Args::parse_from(["mousehole"]),
             cert_path: dir.join(CERT_FILE_NAME),
-            config_path: config_path.clone(),
-            config_dir: dir.clone(),
+            config_path: dir.join(CONFIG_FILE_NAME),
+            config_dir: dir.to_owned(),
             config_toml: None,
             watcher: notify::recommended_watcher(|_| {}).unwrap(),
             watch_rx,
         };
+        (config, tx)
+    }
+
+    #[tokio::test]
+    async fn only_new_contents_are_reported() {
+        let dir = scratch_dir("changed");
+        let (mut config, tx) = test_config(&dir);
+        let config_path = config.config_path.clone();
         let created = notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
             .add_path(config_path.clone());
 
@@ -738,6 +797,108 @@ mod tests {
 
         tx.try_send(Ok(created)).unwrap();
         assert!(poll!(pin!(config.changed())).is_pending());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With the real watcher: the ways in which other programs save a file.
+    #[tokio::test]
+    async fn edits_by_other_programs_are_noticed() {
+        let dir = scratch_dir("watch");
+        let (mut config, tx) = test_config(&dir);
+        let path = config.config_path.clone();
+        fs::write(&path, "").unwrap();
+        config.watcher = notify::recommended_watcher(move |event| {
+            let _ = tx.blocking_send(event);
+        })
+        .unwrap();
+        config.watch().unwrap();
+
+        let in_place = |text: &str| fs::write(&path, text).unwrap();
+        let rename = |text: &str| {
+            let other = dir.join("sedXYZ");
+            fs::write(&other, text).unwrap();
+            fs::rename(other, &path).unwrap();
+        };
+        for port in 1..=4 {
+            let text = format!("port = {port}");
+            if port % 2 == 0 {
+                rename(&text);
+            } else {
+                in_place(&text);
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), config.changed())
+                .await
+                .expect("the change was not noticed");
+            assert_eq!(config.port(), port);
+            // watching continues after a save, and the save itself is not taken for a change
+            config.set_clients(config.clients());
+            config.set_authorized_keys(Default::default());
+            config.write_back().unwrap();
+            let own = tokio::time::timeout(std::time::Duration::from_millis(300), config.changed());
+            assert!(own.await.is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clients_are_the_same_after_saving() {
+        let dir = scratch_dir("clients");
+        let (mut config, _tx) = test_config(&dir);
+        let fingerprint = vec!["ab"; 32].join(":");
+        let toml = format!(
+            "[[clients]]\nhostname = \"a\"\nfingerprint = \"{}\"\n\n[[clients]]\nhostname = \"b\"\n",
+            fingerprint.to_uppercase()
+        );
+        fs::write(&config.config_path, toml).unwrap();
+        assert!(config.read_from_disk().unwrap());
+        config.set_clients(config.clients());
+        config.write_back().unwrap();
+
+        config.config_toml = None;
+        assert!(config.read_from_disk().unwrap());
+        let fingerprints: Vec<_> = config
+            .clients()
+            .into_iter()
+            .map(|c| c.fingerprint)
+            .collect();
+        assert_eq!(fingerprints, [Some(fingerprint), None]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_file_is_kept_when_it_is_overwritten() {
+        let dir = scratch_dir("invalid");
+        let (mut config, _tx) = test_config(&dir);
+        let invalid = dir.join("config.toml.invalid");
+        config.write_back().unwrap();
+        config.write_back().unwrap();
+        assert!(!invalid.exists());
+
+        fs::write(&config.config_path, "port = [").unwrap();
+        config.write_back().unwrap();
+        assert_eq!(fs::read_to_string(&invalid).unwrap(), "port = [");
+        assert!(ConfigToml::new(&config.config_path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_links_and_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let dir = scratch_dir("replace");
+        let (link, target) = (dir.join("config.toml"), dir.join("dotfile.toml"));
+        fs::write(&target, "old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+        let inode = fs::metadata(&target).unwrap().ino();
+
+        replace_file(&link, "new").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let metadata = fs::metadata(&target).unwrap();
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        assert_ne!(metadata.ino(), inode, "the file was written in place");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing is left");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -763,6 +924,30 @@ mod tests {
             fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap(),
             "port = 5000"
         );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A tool that manages dotfiles may create the folder before Mousehole runs.
+    #[test]
+    fn imports_the_certificate_next_to_an_existing_config() {
+        let base = scratch_dir("import-cert");
+        let (legacy, dir) = (base.join("lan-mouse"), base.join("mousehole"));
+        fs::create_dir(&legacy).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(legacy.join("config.toml"), "port = 4343").unwrap();
+        fs::write(legacy.join("lan-mouse.pem"), "key").unwrap();
+        fs::write(dir.join(CONFIG_FILE_NAME), "port = 5000").unwrap();
+
+        import_legacy_config(&legacy, &dir).unwrap();
+        let read = |name| fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read(CONFIG_FILE_NAME), "port = 5000");
+        assert_eq!(read(CERT_FILE_NAME), "key");
+
+        // the certificate of this computer is never replaced
+        fs::remove_file(dir.join(CERT_FILE_NAME)).unwrap();
+        fs::write(dir.join(CERT_FILE_NAME), "own").unwrap();
+        import_legacy_config(&legacy, &dir).unwrap();
+        assert_eq!(read(CERT_FILE_NAME), "own");
         fs::remove_dir_all(base).unwrap();
     }
 

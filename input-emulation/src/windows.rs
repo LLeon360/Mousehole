@@ -6,6 +6,7 @@ use input_event::{
 
 use async_trait::async_trait;
 use std::ops::BitOrAssign;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::task::AbortHandle;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,6 +19,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+use windows::core::Error;
 
 use super::{Emulation, EmulationHandle};
 
@@ -121,13 +123,17 @@ impl WindowsEmulation {
     }
 }
 
+/// Windows refuses injected input while the session is locked or an elevation
+/// prompt is open. The event is dropped then, because retrying would block the
+/// daemon until the user returns.
 fn send_input_safe(input: INPUT) {
-    unsafe {
-        loop {
-            /* retval = number of successfully submitted events */
-            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 {
-                break;
-            }
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } > 0;
+    if REFUSED.swap(!sent, Ordering::Relaxed) == sent {
+        if sent {
+            log::info!("Windows accepts injected input again");
+        } else {
+            log::warn!("Windows refuses injected input: {}", Error::from_win32());
         }
     }
 }

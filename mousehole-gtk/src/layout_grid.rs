@@ -16,7 +16,6 @@ impl LayoutGrid {
         Object::builder().build()
     }
 
-    /// Show `clients` instead of the ones shown before.
     pub fn set_clients(&self, clients: &[LayoutClient]) {
         self.imp().set_clients(clients);
     }

@@ -1,6 +1,7 @@
 //! The main window. Each module below adds the methods for one part of it; `imp` holds
 //! the widgets from `window.ui` and the state the modules share.
 
+mod about;
 mod authorized_computers;
 mod client_list;
 mod control_status;
@@ -39,10 +40,10 @@ impl Window {
             .replace(conn);
         window.setup_switching_action();
         window.setup_lock_all_action();
+        window.setup_about_action();
         window
     }
 
-    /// Send a request to the daemon.
     fn request(&self, request: FrontendRequest) {
         let mut requester = self.imp().frontend_request_writer.borrow_mut();
         let requester = requester.as_mut().unwrap();
@@ -53,9 +54,9 @@ impl Window {
 
     /// Add the action behind the "Suspend switching" menu item.
     ///
-    /// The handler does not change the action's state itself. The daemon replies with
-    /// its own state and [`set_switching_enabled`](Self::set_switching_enabled) applies
-    /// it, so the menu never shows something the daemon did not accept.
+    /// The menu shows the state that the daemon reports, which
+    /// [`set_switching_enabled`](Self::set_switching_enabled) applies. The handler only
+    /// sends the request.
     fn setup_switching_action(&self) {
         let action =
             gio::SimpleAction::new_stateful("suspend-switching", None, &false.to_variant());
@@ -145,8 +146,17 @@ impl Window {
         self.request(FrontendRequest::ChangePort(port));
     }
 
+    /// Show a message for a few seconds.
     fn show_toast(&self, msg: &str) {
-        self.add_toast(wrapping_toast(msg));
+        let imp = self.imp();
+        let toast = wrapping_toast(msg);
+        // Only one toast is visible at a time. Behind one without a time limit, this one would
+        // wait until that is dismissed. With a high priority, it is shown at once and the other
+        // one comes back afterwards.
+        if imp.control_toast.borrow().is_some() || !imp.file_offer_toasts.borrow().is_empty() {
+            toast.set_priority(adw::ToastPriority::High);
+        }
+        self.add_toast(toast);
     }
 
     fn add_toast(&self, toast: adw::Toast) {

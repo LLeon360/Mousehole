@@ -2,8 +2,15 @@
 
 use super::Service;
 use crate::{config::ConfigClient, connect::spawn_pairing_probe, discovery::DiscoveryEvent};
-use mousehole_ipc::{FrontendEvent, Position};
+use mousehole_ipc::{FrontendEvent, Position, parse_fingerprint};
 use std::{collections::HashMap, net::IpAddr};
+
+/// A computer running Mousehole that was found on the network.
+pub(super) struct DiscoveredPeer {
+    name: String,
+    addrs: Vec<IpAddr>,
+    port: u16,
+}
 
 impl Service {
     pub(super) fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
@@ -14,24 +21,32 @@ impl Service {
                 addrs,
                 port,
             } => {
-                if self.is_authorized(&fingerprint) {
-                    // it was added before, and offering it again would create a second client
-                    log::debug!("discovered peer {name} ({fingerprint}) is already authorized");
-                    return;
-                }
                 log::info!("discovered peer {name} ({fingerprint}) at {addrs:?}:{port}");
-                self.notify_frontend(FrontendEvent::DiscoveredPeer {
-                    name,
-                    fingerprint,
-                    addrs,
-                    port,
-                });
+                self.discovered
+                    .insert(fingerprint.clone(), DiscoveredPeer { name, addrs, port });
+                self.notify_discovered_peer(fingerprint);
             }
             DiscoveryEvent::Lost { fingerprint } => {
                 log::info!("discovered peer lost: {fingerprint}");
-                self.notify_frontend(FrontendEvent::DiscoveredPeerLost { fingerprint });
+                self.discovered.remove(&fingerprint);
+                self.notify_discovered_peer(fingerprint);
             }
         }
+    }
+
+    /// Offer a computer for pairing, or withdraw the offer if it is gone or already authorized.
+    /// Pairing an authorized one again would create a second client for it.
+    fn notify_discovered_peer(&mut self, fingerprint: String) {
+        let event = match self.discovered.get(&fingerprint) {
+            Some(peer) if !self.is_authorized(&fingerprint) => FrontendEvent::DiscoveredPeer {
+                name: peer.name.clone(),
+                fingerprint,
+                addrs: peer.addrs.clone(),
+                port: peer.port,
+            },
+            _ => FrontendEvent::DiscoveredPeerLost { fingerprint },
+        };
+        self.notify_frontend(event);
     }
 
     /// Let a discovered peer see our certificate, so that it can show the pairing code.
@@ -49,7 +64,7 @@ impl Service {
         addrs: Vec<IpAddr>,
         port: u16,
     ) {
-        self.add_authorized_key(name.clone(), fingerprint);
+        self.add_authorized_key(name.clone(), fingerprint.clone());
         let handle = self.client_manager.add_with_config(ConfigClient {
             ips: addrs.into_iter().collect(),
             hostname: Some(name),
@@ -58,6 +73,7 @@ impl Service {
             active: false,
             enter_hook: None,
             leave_hook: None,
+            fingerprint: Some(parse_fingerprint(&fingerprint).unwrap_or(fingerprint)),
         });
         log::info!("added discovered client {handle}");
         let (c, s) = self.client_manager.get_state(handle).unwrap();
@@ -66,12 +82,17 @@ impl Service {
     }
 
     pub(super) fn add_authorized_key(&mut self, desc: String, fp: String) {
+        let Some(fp) = parse_fingerprint(&fp) else {
+            log::warn!("not authorizing {desc:?}: {fp:?} is not a SHA-256 fingerprint");
+            return;
+        };
         self.authorized_keys.write().expect("lock").insert(fp, desc);
         self.notify_authorized_keys();
     }
 
     pub(super) fn remove_authorized_key(&mut self, fp: String) {
-        self.reported_unauthorized.retain(|(_, f)| *f != fp);
+        let fp = parse_fingerprint(&fp).unwrap_or(fp);
+        self.reported_certificates.retain(|(_, f)| *f != fp);
         // the share manager relies on the key being gone before it disconnects
         self.authorized_keys.write().expect("lock").remove(&fp);
         self.share.disconnect_peer(fp);
@@ -91,9 +112,13 @@ impl Service {
         }
     }
 
+    /// Report the authorized computers, and those nearby that can still be paired.
     pub(super) fn notify_authorized_keys(&mut self) {
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        for fingerprint in self.discovered.keys().cloned().collect::<Vec<_>>() {
+            self.notify_discovered_peer(fingerprint);
+        }
     }
 
     fn is_authorized(&self, fingerprint: &str) -> bool {

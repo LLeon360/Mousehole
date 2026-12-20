@@ -6,3 +6,9 @@
   <string>Mousehole needs Input Monitoring access to capture keyboard and mouse input and forward it to remote machines on your network.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>Mousehole uses Apple Events to deliver synthesized keyboard and mouse events to the system.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Mousehole finds your other computers on the local network and connects to them.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_mousehole._udp</string>
+  </array>

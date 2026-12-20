@@ -18,8 +18,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// ALPN protocol name that says this build understands `DataMsg::Ping` and `DataMsg::Pong`.
 ///
-/// Builds that predate the heartbeat offer no ALPN protocol and cannot decode a `Ping`, so a peer
-/// is only pinged when both sides negotiated this name.
+/// Only a peer that negotiated this name is pinged. One that does not know the messages would
+/// never answer, and the connection would be closed as dead.
 pub const DATA_PLANE_ALPN: &[u8] = b"mh-dp/1";
 
 /// Without a limit, a peer that accepts the TCP connection and then goes silent would leave the

@@ -55,7 +55,7 @@
 		</child>
 		<child>
 			<object class="AdwActionRow">
-				<property name="title" translatable="yes">Send files to this computer</property>
+				<property name="title" translatable="yes">Send files</property>
 				<property name="subtitle" translatable="yes">Drop files here, send the files you copied, or choose them</property>
 				<child>
 					<object class="GtkButton">

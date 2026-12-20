@@ -3,6 +3,7 @@ name = "mousehole-proto"
 description = "Wire format of the Mousehole input connection"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true

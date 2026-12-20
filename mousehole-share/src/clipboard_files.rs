@@ -1,6 +1,6 @@
 //! Lists of files on the OS clipboard, as used by file managers for copy and paste.
 //!
-//! Only paths are exchanged with the clipboard, never file contents. The calls can block.
+//! The clipboard holds the paths of the files. The calls can block.
 
 use std::path::PathBuf;
 

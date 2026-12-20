@@ -10,6 +10,7 @@ use mousehole_proto::{Position, ProtoEvent};
 use std::{
     cell::Cell,
     collections::HashMap,
+    fmt::{self, Display, Formatter},
     net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -17,6 +18,7 @@ use std::{
 use tokio::{
     select,
     task::{JoinHandle, spawn_local},
+    time::MissedTickBehavior,
 };
 
 /// emulation handling events received from a listener
@@ -43,8 +45,13 @@ pub(crate) enum EmulationEvent {
         /// certificate fingerprint of the connection
         fingerprint: String,
     },
-    /// connection closed
+    /// the connection was closed, or the peer does not answer any more
     Disconnected {
+        addr: SocketAddr,
+        reason: DisconnectReason,
+    },
+    /// the peer has stopped controlling this computer, but is still connected
+    Left {
         addr: SocketAddr,
     },
     /// the port of the listener has changed
@@ -55,12 +62,94 @@ pub(crate) enum EmulationEvent {
     EmulationEnabled,
     /// capture should be released
     ReleaseNotify,
-    /// A peer told us which build it runs. [`crate::connect`] learns the same from the
-    /// connection in the other direction, which does not always exist.
+    /// A peer told us which build it runs. If we have no connection to the peer
+    /// ourselves, this is the only way to learn it.
     PeerHello {
         addr: SocketAddr,
         commit: [u8; 8],
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisconnectReason {
+    Closed,
+    Silent,
+}
+
+impl Display for DisconnectReason {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            DisconnectReason::Closed => write!(f, "the connection was closed"),
+            DisconnectReason::Silent => write!(f, "nothing was received for {PEER_TIMEOUT:?}"),
+        }
+    }
+}
+
+/// A peer that has sent nothing for this long is given up: the keys it holds are released, and the
+/// edge it came from does not lead back to it any more. It pings twice a second and closes the
+/// connection itself if it gets no answer ([`crate::connect::MAX_MISSED_PINGS`]). This has to be
+/// clearly longer, so that a peer that still sends input has not been given up here.
+const PEER_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// how often to check whether [`PEER_TIMEOUT`] has passed for a peer
+const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The connected computers.
+#[derive(Default)]
+struct Peers(HashMap<SocketAddr, Peer>);
+
+struct Peer {
+    last_seen: Instant,
+    /// the edge at which its pointer last entered this computer
+    entered_at: Option<Position>,
+    given_up: bool,
+}
+
+impl Peers {
+    /// A message has arrived.
+    fn seen(&mut self, addr: SocketAddr, now: Instant) {
+        self.0
+            .entry(addr)
+            .and_modify(|p| p.last_seen = now)
+            .or_insert(Peer {
+                last_seen: now,
+                entered_at: None,
+                given_up: false,
+            });
+    }
+
+    fn entered(&mut self, addr: SocketAddr, pos: Position) {
+        if let Some(peer) = self.0.get_mut(&addr) {
+            peer.entered_at = Some(pos);
+            peer.given_up = false;
+        }
+    }
+
+    /// Input has arrived. If the peer was given up, it is in control again without having sent
+    /// another `Enter`, and this returns the edge at which it had entered.
+    fn resumed(&mut self, addr: SocketAddr) -> Option<Position> {
+        let peer = self.0.get_mut(&addr)?;
+        std::mem::take(&mut peer.given_up)
+            .then_some(peer.entered_at)
+            .flatten()
+    }
+
+    /// Give up the peers that have been silent for too long, and return them.
+    fn give_up_silent(&mut self, now: Instant) -> Vec<SocketAddr> {
+        let mut silent = vec![];
+        for (&addr, peer) in &mut self.0 {
+            if !peer.given_up && now.duration_since(peer.last_seen) > PEER_TIMEOUT {
+                peer.given_up = true;
+                silent.push(addr);
+            }
+        }
+        silent
+    }
+
+    /// The connection was closed. Returns whether the peer had not been given up yet.
+    fn closed(&mut self, addr: SocketAddr) -> bool {
+        self.0.remove(&addr).is_some_and(|p| !p.given_up)
+    }
 }
 
 enum EmulationRequest {
@@ -80,6 +169,7 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            peers: Default::default(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -128,55 +218,35 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    peers: Peers,
 }
 
 impl ListenTask {
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        let mut last_response = HashMap::new();
+        let mut peer_check = tokio::time::interval(PEER_CHECK_INTERVAL);
+        peer_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
-                e = self.listener.next() => {match e {
-                    Some(ListenEvent::Msg { event, addr }) => {
-                        log::trace!("{event} <-<-<-<-<- {addr}");
-                        last_response.insert(addr, Instant::now());
-                        match event {
-                            ProtoEvent::Enter(pos) => {
-                                if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
-                                    log::info!("releasing capture: {addr} entered this device");
-                                    self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
-                                }
-                            }
-                            ProtoEvent::Leave(_) => {
-                                self.emulation_proxy.remove(addr);
-                                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                            }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.can_emulate())).await,
-                            ProtoEvent::Hello { commit } => {
-                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
-                                self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
-                            }
-                            _ => {}
-                        }
-                    }
+                e = self.listener.next() => match e {
+                    Some(ListenEvent::Msg { event, addr }) => self.handle_message(addr, event).await,
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
-                        self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
+                        self.notify(EmulationEvent::Connected { addr, fingerprint });
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
                         if rejected_connections.insert(fingerprint.clone(), Instant::now())
                             .is_none_or(|i| i.elapsed() >= Duration::from_secs(2)) {
-                                self.event_tx.send(EmulationEvent::ConnectionAttempt { fingerprint }).expect("channel closed");
+                                self.notify(EmulationEvent::ConnectionAttempt { fingerprint });
                             }
                     }
+                    Some(ListenEvent::Closed { addr }) => {
+                        if self.peers.closed(addr) {
+                            self.release_peer(addr, DisconnectReason::Closed);
+                        }
+                    }
                     None => break
-                }}
-                event = self.emulation_proxy.event() => {
-                    self.event_tx.send(event).expect("channel closed");
-                }
+                },
+                event = self.emulation_proxy.event() => self.notify(event),
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
@@ -185,26 +255,80 @@ impl ListenTask {
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
-                        self.event_tx.send(EmulationEvent::PortChanged(result)).expect("channel closed");
+                        self.notify(EmulationEvent::PortChanged(result));
                     }
                     EmulationRequest::Terminate => break,
                 },
-                _ = interval.tick() => {
-                    last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > Duration::from_secs(1) {
-                            log::warn!("releasing keys: {addr} not responding!");
-                            self.emulation_proxy.remove(addr);
-                            self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                _ = peer_check.tick() => {
+                    for addr in self.peers.give_up_silent(Instant::now()) {
+                        self.release_peer(addr, DisconnectReason::Silent);
+                    }
                 }
             }
         }
         self.listener.terminate().await;
         self.emulation_proxy.terminate().await;
+    }
+
+    async fn handle_message(&mut self, addr: SocketAddr, event: ProtoEvent) {
+        log::trace!("{event} <-<-<-<-<- {addr}");
+        self.peers.seen(addr, Instant::now());
+        match event {
+            ProtoEvent::Enter(pos) => {
+                if self.enter(addr, pos).await {
+                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                }
+            }
+            ProtoEvent::Leave(_) => {
+                self.emulation_proxy.remove(addr);
+                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                self.notify(EmulationEvent::Left { addr });
+            }
+            ProtoEvent::Input(event) => {
+                if let Some(pos) = self.peers.resumed(addr) {
+                    self.enter(addr, pos).await;
+                }
+                self.emulation_proxy.consume(event, addr);
+            }
+            ProtoEvent::Ping => {
+                let pong = ProtoEvent::Pong(self.emulation_proxy.can_emulate());
+                self.listener.reply(addr, pong).await;
+            }
+            ProtoEvent::Hello { commit } => {
+                let hello = ProtoEvent::Hello {
+                    commit: local_commit(),
+                };
+                self.listener.reply(addr, hello).await;
+                self.notify(EmulationEvent::PeerHello { addr, commit });
+            }
+            _ => {}
+        }
+    }
+
+    /// The pointer of a peer is on this computer now. Returns false if the peer is gone.
+    async fn enter(&mut self, addr: SocketAddr, pos: Position) -> bool {
+        let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await else {
+            return false;
+        };
+        log::info!("{addr} entered this computer from the {pos}");
+        self.peers.entered(addr, pos);
+        self.notify(EmulationEvent::ReleaseNotify);
+        self.notify(EmulationEvent::Entered {
+            addr,
+            pos: to_ipc_pos(pos),
+            fingerprint,
+        });
+        true
+    }
+
+    /// Release the keys of a peer that cannot do it itself any more.
+    fn release_peer(&self, addr: SocketAddr, reason: DisconnectReason) {
+        self.emulation_proxy.remove(addr);
+        self.notify(EmulationEvent::Disconnected { addr, reason });
+    }
+
+    fn notify(&self, event: EmulationEvent) {
+        self.event_tx.send(event).expect("channel closed");
     }
 }
 
@@ -455,5 +579,82 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        connect::{MAX_MISSED_PINGS, PING_INTERVAL},
+        testing::Pair,
+    };
+
+    #[test]
+    fn a_peer_is_given_up_later_than_it_gives_us_up() {
+        // the last answer can arrive just after a ping was counted
+        let peer_gives_up = PING_INTERVAL * (MAX_MISSED_PINGS + 1);
+        assert!(PEER_TIMEOUT >= peer_gives_up + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn input_after_a_long_silence_brings_the_peer_back() {
+        let addr = "127.0.0.1:4242".parse().unwrap();
+        let start = Instant::now();
+        let silent = start + PEER_TIMEOUT + Duration::from_millis(1);
+        let mut peers = Peers::default();
+        peers.seen(addr, start);
+        peers.entered(addr, Position::Left);
+        assert!(peers.resumed(addr).is_none());
+        assert!(peers.give_up_silent(start + PEER_TIMEOUT).is_empty());
+        assert_eq!(peers.give_up_silent(silent), [addr]);
+        assert!(peers.give_up_silent(silent).is_empty());
+
+        peers.seen(addr, silent);
+        assert!(matches!(peers.resumed(addr), Some(Position::Left)));
+        assert!(peers.resumed(addr).is_none());
+        assert!(peers.give_up_silent(silent).is_empty());
+        assert!(peers.closed(addr));
+        assert!(!peers.closed(addr));
+    }
+
+    /// A peer that closes its connection may still hold keys.
+    #[tokio::test]
+    async fn closing_the_connection_releases_the_peer_at_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let Pair {
+                    listener,
+                    conns,
+                    handle,
+                    clients,
+                    ..
+                } = Pair::connect().await;
+                let mut emulation = Emulation::new(Some(input_emulation::Backend::Dummy), listener);
+                conns
+                    .send(ProtoEvent::Enter(Position::Left), handle)
+                    .await
+                    .expect("send");
+                let mut entered = false;
+                let start = Instant::now();
+                loop {
+                    let event = tokio::time::timeout(Duration::from_secs(10), emulation.event());
+                    match event.await.expect("no event") {
+                        EmulationEvent::Entered { .. } => {
+                            entered = true;
+                            clients.remove_client(handle);
+                        }
+                        EmulationEvent::Disconnected { reason, .. } => {
+                            assert_eq!(reason, DisconnectReason::Closed);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(entered);
+                assert!(start.elapsed() < PEER_TIMEOUT);
+                emulation.terminate().await;
+            })
+            .await;
     }
 }

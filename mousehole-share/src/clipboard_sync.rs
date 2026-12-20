@@ -45,6 +45,10 @@ impl ClipboardSync {
         }
     }
 
+    pub fn mode(&self) -> ClipboardSyncMode {
+        self.mode
+    }
+
     pub fn set_mode(&mut self, mode: ClipboardSyncMode) {
         if self.mode != mode {
             log::info!("clipboard sync mode -> {mode:?}");
@@ -106,17 +110,17 @@ impl ClipboardSync {
         Some(ShelfContent::Image(image))
     }
 
-    /// Put text from a peer on the clipboard. Returns false if it was already there.
+    /// Put text from a peer on the clipboard. Returns false if it was already there or could not
+    /// be written.
     pub async fn receive_text(&mut self, text: String) -> bool {
         if self.last_synced.text == Some(hash_text(&text)) {
             return false;
         }
-        self.write(ShelfContent::Text(text)).await;
-        true
+        self.write(ShelfContent::Text(text)).await
     }
 
-    /// Put an image from a peer on the clipboard. Returns false if it was already there or is
-    /// malformed.
+    /// Put an image from a peer on the clipboard. Returns false if it was already there, is
+    /// malformed or could not be written.
     pub async fn receive_image(&mut self, image: Image) -> bool {
         if !image.is_well_formed() {
             log::warn!(
@@ -130,32 +134,40 @@ impl ClipboardSync {
         if self.last_synced.image == Some(hash_image(&image)) {
             return false;
         }
-        self.write(ShelfContent::Image(image)).await;
-        true
+        self.write(ShelfContent::Image(image)).await
     }
 
-    /// Put `content` on the clipboard without sending it to peers.
-    pub async fn write(&mut self, content: ShelfContent) {
-        let clipboard = self.clipboard.as_ref();
-        // the clipboard thread handles requests in order, so reading the other representation
-        // gives the state after the write
+    /// Put `content` on the clipboard without sending it to peers. Returns whether that worked.
+    pub async fn write(&mut self, content: ShelfContent) -> bool {
+        let Some(clipboard) = &self.clipboard else {
+            return false;
+        };
+        // After a failure the old content is still on the clipboard. Its hashes have to stay, or
+        // the next poll would take it for a new copy and send it to every peer.
         match content {
             ShelfContent::Text(text) => {
-                self.last_synced.text = Some(hash_text(&text));
-                if let Some(clipboard) = clipboard {
-                    clipboard.set_text(text);
-                    self.last_synced.image = image_hash(clipboard).await;
+                let hash = hash_text(&text);
+                if !clipboard.set_text(text).await {
+                    return false;
                 }
+                self.last_synced = ContentHashes {
+                    text: Some(hash),
+                    image: image_hash(clipboard).await,
+                };
             }
             ShelfContent::Image(image) => {
-                self.last_synced.image = Some(hash_image(&image));
-                if let Some(clipboard) = clipboard {
-                    clipboard.set_image(image);
-                    self.last_synced.text =
-                        non_empty_text(clipboard).await.as_deref().map(hash_text);
+                let hash = hash_image(&image);
+                if !clipboard.set_image(image).await {
+                    return false;
                 }
+                let text = non_empty_text(clipboard).await;
+                self.last_synced = ContentHashes {
+                    text: text.as_deref().map(hash_text),
+                    image: Some(hash),
+                };
             }
         }
+        true
     }
 }
 
@@ -243,6 +255,20 @@ mod tests {
         sync.receive_text("a".into()).await;
         assert_eq!(sync.poll().await, None);
         sync.receive_image(image(1)).await;
+        assert_eq!(sync.poll().await, None);
+    }
+
+    #[tokio::test]
+    async fn old_content_is_not_sent_after_a_failed_write() {
+        let clipboard = FakeClipboard::default();
+        let mut sync = sync(&clipboard);
+        clipboard.copy(Some("old"), None);
+        assert_eq!(sync.poll().await, text("old"));
+
+        clipboard.make_read_only();
+        assert!(!sync.receive_text("new".into()).await);
+        assert_eq!(sync.poll().await, None);
+        assert!(!sync.receive_image(image(1)).await);
         assert_eq!(sync.poll().await, None);
     }
 

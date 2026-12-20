@@ -1,3 +1,4 @@
+use mousehole_ipc::parse_fingerprint;
 use std::sync::OnceLock;
 
 use adw::prelude::*;
@@ -41,11 +42,11 @@ impl FingerprintWindow {
     #[template_callback]
     fn handle_confirm(&self, _button: Button) {
         let desc = self.description.text().as_str().trim().to_owned();
-        let fp = self.fingerprint.text().as_str().trim().to_owned();
-        if fp.is_empty() {
+        let Some(fp) = parse_fingerprint(&self.fingerprint.text()) else {
+            self.fingerprint.add_css_class("error");
             self.fingerprint.grab_focus();
             return;
-        }
+        };
         self.obj().emit_by_name("confirm-clicked", &[&desc, &fp])
     }
 }

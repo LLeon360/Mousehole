@@ -71,11 +71,10 @@ impl Display for Position {
 /// The settings of a client, as saved in the configuration file.
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
-    /// hostname of this client
     pub hostname: Option<String>,
     /// addresses entered by the user, used in addition to those found through DNS
     pub fix_ips: Vec<IpAddr>,
-    /// Stored separately because the client may have no known address yet.
+    /// port that Mousehole uses on the client
     pub port: u16,
     /// position of the client relative to this computer's screen
     pub pos: Position,
@@ -83,6 +82,9 @@ pub struct ClientConfig {
     pub cmd: Option<String>,
     /// shell command to run when the pointer leaves the client
     pub leave_cmd: Option<String>,
+    /// SHA-256 fingerprint of the certificate this client must have. Known if the client was
+    /// added by pairing. Without it, any authorized computer at its addresses is accepted.
+    pub fingerprint: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -94,6 +96,7 @@ impl Default for ClientConfig {
             pos: Default::default(),
             cmd: None,
             leave_cmd: None,
+            fingerprint: None,
         }
     }
 }
@@ -107,22 +110,19 @@ pub struct ClientState {
     /// This should generally be the socket address where data
     /// was last received from.
     pub active_addr: Option<SocketAddr>,
-    /// tracks whether or not the client is available for emulation
-    pub alive: bool,
-    /// ips from dns
+    /// whether the client can replay input; `None` until it has answered on the open connection
+    pub alive: Option<bool>,
     pub dns_ips: Vec<IpAddr>,
     /// all ip addresses associated with a particular client
     /// e.g. Laptops usually have at least an ethernet and a wifi port
     /// which have different ip addresses
     pub ips: HashSet<IpAddr>,
-    /// client has pressed keys
-    pub has_pressed_keys: bool,
     /// dns resolving in progress
     pub resolving: bool,
     /// Whether the TCP connection for the clipboard and files is up. This is what tells a user
     /// that the client can be reached; `active` and `ips` only describe its configuration.
     pub data_connected: bool,
     /// Short commit hash of the build the client runs, used to warn when the two computers run
-    /// different versions. `None` until the client has reported it; old builds never do.
+    /// different versions. `None` until the client has reported it.
     pub peer_commit: Option<[u8; 8]>,
 }

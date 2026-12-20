@@ -15,9 +15,9 @@ use crate::protocol::Image;
 
 enum Request {
     GetText(oneshot::Sender<Option<String>>),
-    SetText(String),
+    SetText(String, oneshot::Sender<bool>),
     GetImage(oneshot::Sender<Option<(Image, u64)>>),
-    SetImage(Image),
+    SetImage(Image, oneshot::Sender<bool>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -65,8 +65,12 @@ impl Clipboard {
         rx.await.ok().flatten()
     }
 
-    pub fn set_text(&self, text: String) {
-        let _ = self.requests.send(Request::SetText(text));
+    /// Returns whether the system accepted the text. It may refuse, for example on Windows while
+    /// another program has the clipboard open.
+    pub async fn set_text(&self, text: String) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.requests.send(Request::SetText(text, tx));
+        rx.await.unwrap_or(false)
     }
 
     /// The image on the clipboard and its [`hash_image`]. The clipboard thread computes the hash,
@@ -78,8 +82,11 @@ impl Clipboard {
         rx.await.ok().flatten()
     }
 
-    pub fn set_image(&self, image: Image) {
-        let _ = self.requests.send(Request::SetImage(image));
+    /// Returns whether the system accepted the image.
+    pub async fn set_image(&self, image: Image) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.requests.send(Request::SetImage(image, tx));
+        rx.await.unwrap_or(false)
     }
 }
 
@@ -88,10 +95,12 @@ fn handle_request(clipboard: &mut arboard::Clipboard, request: Request) {
         Request::GetText(reply) => {
             let _ = reply.send(clipboard.get_text().ok());
         }
-        Request::SetText(text) => {
-            if let Err(e) = clipboard.set_text(text) {
-                log::debug!("failed to set clipboard text: {e}");
+        Request::SetText(text, reply) => {
+            let result = clipboard.set_text(text);
+            if let Err(e) = &result {
+                log::warn!("failed to set clipboard text: {e}");
             }
+            let _ = reply.send(result.is_ok());
         }
         Request::GetImage(reply) => {
             let image = clipboard.get_image().ok().map(|i| Image {
@@ -101,15 +110,17 @@ fn handle_request(clipboard: &mut arboard::Clipboard, request: Request) {
             });
             let _ = reply.send(with_hash(image));
         }
-        Request::SetImage(image) => {
+        Request::SetImage(image, reply) => {
             let data = arboard::ImageData {
                 width: image.width as usize,
                 height: image.height as usize,
                 bytes: image.rgba.into(),
             };
-            if let Err(e) = clipboard.set_image(data) {
-                log::debug!("failed to set clipboard image: {e}");
+            let result = clipboard.set_image(data);
+            if let Err(e) = &result {
+                log::warn!("failed to set clipboard image: {e}");
             }
+            let _ = reply.send(result.is_ok());
         }
     }
 }
@@ -148,15 +159,29 @@ pub mod fake {
     struct Contents {
         text: Option<String>,
         image: Option<Image>,
+        read_only: bool,
     }
 
     impl FakeClipboard {
         /// What a user copying something does: replace all representations.
         pub fn copy(&self, text: Option<&str>, image: Option<Image>) {
-            *self.0.lock().unwrap() = Contents {
-                text: text.map(str::to_owned),
-                image,
-            };
+            let mut contents = self.0.lock().unwrap();
+            contents.text = text.map(str::to_owned);
+            contents.image = image;
+        }
+
+        /// Refuse everything Mousehole writes, as Windows does while another program has the
+        /// clipboard open.
+        pub fn make_read_only(&self) {
+            self.0.lock().unwrap().read_only = true;
+        }
+
+        fn write(&self, text: Option<&str>, image: Option<Image>) -> bool {
+            let writable = !self.0.lock().unwrap().read_only;
+            if writable {
+                self.copy(text, image);
+            }
+            writable
         }
 
         pub fn text(&self) -> Option<String> {
@@ -172,12 +197,16 @@ pub mod fake {
                         Request::GetText(reply) => {
                             let _ = reply.send(fake.text());
                         }
-                        Request::SetText(text) => fake.copy(Some(&text), None),
+                        Request::SetText(text, reply) => {
+                            let _ = reply.send(fake.write(Some(&text), None));
+                        }
                         Request::GetImage(reply) => {
                             let image = fake.0.lock().unwrap().image.clone();
                             let _ = reply.send(with_hash(image));
                         }
-                        Request::SetImage(image) => fake.copy(None, Some(image)),
+                        Request::SetImage(image, reply) => {
+                            let _ = reply.send(fake.write(None, Some(image)));
+                        }
                     }
                 }
             });

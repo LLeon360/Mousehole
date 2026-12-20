@@ -263,12 +263,12 @@ impl DataPlane {
         self.dialer.redial(&self.peers, now);
         self.peers.ping();
         for fingerprint in self.peers.timed_out(now) {
-            log::warn!("data-plane peer {fingerprint} heartbeat timed out; disconnecting");
+            log::warn!("{fingerprint} does not answer, closing its data connection");
             self.disconnect(&fingerprint).await;
         }
-        // Changes made without a peer are not recorded as synced, so that the current clipboard
-        // is sent once a peer connects.
-        if !self.peers.is_empty() {
+        // In automatic mode, changes made without a peer are not recorded as synced, so that the
+        // current clipboard is sent once a peer connects.
+        if !self.peers.is_empty() || self.clipboard.mode() == ClipboardSyncMode::Manual {
             if let Some(msg) = self.clipboard.poll().await {
                 self.broadcast(msg).await;
             }
@@ -364,7 +364,9 @@ impl DataPlane {
 
     async fn apply_shelf_item(&mut self, id: u64) {
         match self.shelf.get(id) {
-            Some(content) => self.clipboard.write(content.clone()).await,
+            Some(content) => {
+                self.clipboard.write(content.clone()).await;
+            }
             None => log::warn!("shelf apply: no entry with id {id}"),
         }
     }
@@ -452,7 +454,7 @@ impl DataPlane {
 fn put_files_on_clipboard(paths: Vec<PathBuf>) {
     spawn_blocking(move || {
         if let Err(e) = clipboard_files::set_files(&paths) {
-            log::debug!("could not put files on the clipboard: {e}");
+            log::warn!("the received files cannot be pasted in the file manager: {e}");
         }
     });
 }

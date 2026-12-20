@@ -66,7 +66,8 @@ impl Pair {
             pair.conns.send(ProtoEvent::Ping, handle).await,
             Err(ConnectionError::Connecting)
         ));
-        pair.serve_until(|p| p.clients.alive(handle)).await;
+        pair.serve_until(|p| p.clients.alive(handle) == Some(true))
+            .await;
         pair
     }
 

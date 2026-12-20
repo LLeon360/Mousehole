@@ -14,7 +14,7 @@ const ENTER_HANDLE_BEGIN: ClientHandle = ClientHandle::MAX / 2 + 1;
 pub(super) struct Incoming {
     fingerprint: String,
     pub(super) addr: SocketAddr,
-    pos: Position,
+    pub(super) pos: Position,
 }
 
 impl Service {
@@ -40,10 +40,18 @@ impl Service {
                     self.update_incoming(addr, pos, fingerprint);
                 }
             }
-            EmulationEvent::Disconnected { addr } => {
+            EmulationEvent::Disconnected { addr, reason } => {
+                let name = self.incoming_name(addr);
                 if let Some(addr) = self.remove_incoming(addr) {
+                    log::info!("{name} cannot control this computer any more: {reason}");
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
+            }
+            EmulationEvent::Left { addr } => {
+                log::info!(
+                    "{} stopped controlling this computer",
+                    self.incoming_name(addr)
+                );
             }
             EmulationEvent::PortChanged(Ok(port)) => self.port_changed(port),
             EmulationEvent::PortChanged(Err(e)) => {
@@ -90,6 +98,20 @@ impl Service {
         if changed {
             self.config.set_port(port);
             self.save_config();
+        }
+    }
+
+    /// The name under which the computer at this address was authorized, for the log.
+    pub(super) fn incoming_name(&self, addr: SocketAddr) -> String {
+        let fingerprint = self
+            .incoming_conn_info
+            .values()
+            .find(|i| i.addr == addr)
+            .map(|i| &i.fingerprint);
+        let authorized = self.authorized_keys.read().expect("lock");
+        match fingerprint.and_then(|fp| authorized.get(fp)) {
+            Some(name) => format!("{name} ({addr})"),
+            None => addr.to_string(),
         }
     }
 

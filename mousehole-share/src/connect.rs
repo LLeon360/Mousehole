@@ -61,7 +61,7 @@ async fn accept_connections(
         let (tcp, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
-                log::warn!("cannot accept data-plane connections: {e}");
+                log::warn!("cannot accept data connections: {e}");
                 // running out of file descriptors fails immediately on every call
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
@@ -74,7 +74,7 @@ async fn accept_connections(
                 Ok(conn) => {
                     let _ = outcomes.send(ConnectOutcome::Accepted(conn));
                 }
-                Err(e) => log::debug!("data-plane handshake with {peer} failed: {e}"),
+                Err(e) => log::debug!("handshake for a data connection with {peer} failed: {e}"),
             }
         });
     }
@@ -152,13 +152,21 @@ impl Dialer {
             return;
         }
         self.in_progress.insert(addr);
+        // a computer that is turned off is dialed again and again, so only the first failure counts
+        let level = match self.backoff.contains_key(&addr) {
+            true => log::Level::Debug,
+            false => log::Level::Warn,
+        };
         let config = self.config.clone();
         let outcomes = self.outcomes.clone();
         spawn_local(async move {
             let outcome = match channel::dial(addr, config).await {
                 Ok(conn) => ConnectOutcome::Dialed(conn),
                 Err(e) => {
-                    log::debug!("data-plane dial {addr} failed: {e}");
+                    log::log!(
+                        level,
+                        "no connection to {addr} for the clipboard and files: {e}"
+                    );
                     ConnectOutcome::DialFailed(addr)
                 }
             };

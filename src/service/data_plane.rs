@@ -8,7 +8,7 @@ use mousehole_ipc::{
 use mousehole_share::{FileOfferExpiredReason as ShareFileOfferExpiredReason, ShareEvent};
 use std::{
     collections::HashSet,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -18,16 +18,21 @@ use tokio::task::spawn_blocking;
 /// starts a thread and a process.
 const PEER_LOCK_COOLDOWN: Duration = Duration::from_secs(1);
 
+/// What to check if files cannot be sent. A computer that does not authorize this one looks the
+/// same from here as one that is turned off.
+const NOT_CONNECTED_HINT: &str = "Check that Mousehole is running there, that the two computers \
+     have authorized each other, and that no firewall blocks the connection";
+
 impl Service {
     pub(super) fn handle_share_event(&mut self, event: ShareEvent) {
         match event {
             ShareEvent::PeerConnected { fingerprint, addr } => {
-                log::info!("data-plane connected: {fingerprint} ({addr})");
+                log::info!("data connection opened: {fingerprint} ({addr})");
                 self.share_peers.insert(fingerprint, addr.ip());
                 self.update_data_connected();
             }
             ShareEvent::PeerDisconnected(fp) => {
-                log::info!("data-plane disconnected: {fp}");
+                log::info!("data connection closed: {fp}");
                 self.share_peers.remove(&fp);
                 self.update_data_connected();
             }
@@ -37,6 +42,13 @@ impl Service {
                 log::info!("received {} file(s) from peer", paths.len());
                 self.notify_frontend(FrontendEvent::IncomingFiles(paths));
             }
+            ShareEvent::FilesReceiveFailed {
+                fingerprint,
+                reason,
+            } => self.notify_frontend(FrontendEvent::FilesReceiveFailed {
+                fingerprint,
+                reason,
+            }),
             ShareEvent::IncomingFilesPending {
                 fingerprint,
                 batch,
@@ -128,13 +140,11 @@ impl Service {
         }
     }
 
-    /// The address at which the client takes input, or all it may have if that is not known.
+    /// All addresses the client may have. Not only the one where it takes input at the moment,
+    /// because nothing would dial the others when it moves to one of them.
     fn share_addrs(&self, handle: ClientHandle) -> HashSet<SocketAddr> {
         let port = self.client_manager.get_port(handle).unwrap_or(DEFAULT_PORT);
-        let ips = match self.client_manager.active_addr(handle) {
-            Some(addr) => HashSet::from([addr.ip()]),
-            None => self.client_manager.get_ips(handle).unwrap_or_default(),
-        };
+        let ips = self.client_manager.get_ips(handle).unwrap_or_default();
         ips.into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect()
@@ -143,19 +153,15 @@ impl Service {
     /// Tell the frontends which clients have a connection. Has to be called whenever a
     /// connection, the list of clients or the addresses of a client change.
     pub(super) fn update_data_connected(&mut self) {
-        let peers: HashSet<IpAddr> = self.share_peers.values().copied().collect();
-        for handle in self.client_manager.update_data_connected(&peers) {
+        for handle in self.client_manager.update_data_connected(&self.share_peers) {
             self.broadcast_client(handle);
         }
     }
 
-    /// The certificate fingerprint of the connected peer at one of the client's addresses.
+    /// The certificate fingerprint of the client, if it is connected.
     pub(super) fn share_peer(&self, handle: ClientHandle) -> Option<String> {
-        let ips = self.client_manager.get_ips(handle)?;
-        self.share_peers
-            .iter()
-            .find(|(_, ip)| ips.contains(ip))
-            .map(|(fp, _)| fp.clone())
+        self.client_manager
+            .peer_of_client(handle, &self.share_peers)
     }
 
     /// Like [`Self::share_peer`], but tells the user that the files cannot be sent if there is
@@ -164,11 +170,36 @@ impl Service {
         let peer = self.share_peer(handle);
         if peer.is_none() {
             log::warn!("cannot send files: client {handle} not connected on the data plane");
-            self.notify_frontend(FrontendEvent::FilesSendFailed(
-                "that computer is not connected".into(),
-            ));
+            self.notify_frontend(FrontendEvent::FilesSendFailed(format!(
+                "that computer is not connected. {NOT_CONNECTED_HINT}"
+            )));
         }
         peer
+    }
+
+    /// Whether any peer is connected. Tells the user that files cannot be sent if not.
+    fn any_peer_for_files(&mut self) -> bool {
+        let connected = !self.share_peers.is_empty();
+        if !connected {
+            log::warn!("cannot send files: no computer connected on the data plane");
+            self.notify_frontend(FrontendEvent::FilesSendFailed(format!(
+                "no other computer is connected. {NOT_CONNECTED_HINT}"
+            )));
+        }
+        connected
+    }
+
+    /// Send files to all connected peers.
+    pub(super) fn send_files(&mut self, paths: Vec<PathBuf>) {
+        if self.any_peer_for_files() {
+            self.share.send_files(paths);
+        }
+    }
+
+    pub(super) fn send_clipboard_files(&mut self) {
+        if self.any_peer_for_files() {
+            self.share.send_clipboard_files(None);
+        }
     }
 
     pub(super) fn send_files_to(&mut self, handle: ClientHandle, paths: Vec<PathBuf>) {

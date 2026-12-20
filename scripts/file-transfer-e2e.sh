@@ -28,20 +28,20 @@ done
 # would point both daemons at the configuration of the user running the test
 unset XDG_CONFIG_HOME
 
-DA=/tmp/mh-ft-A   RA=/tmp/mh-ft-runA   DISP_A=:33 PORT_A=4252 RECV_A=/tmp/mh-ft-recvA
-DB=/tmp/mh-ft-B   RB=/tmp/mh-ft-runB   DISP_B=:34 PORT_B=4253 RECV_B=/tmp/mh-ft-recvB
+DA=/tmp/mh-ft-A   RA=/tmp/mh-ft-runA   DISP_A=:33 PORT_A=4252 RECV_A=$DA/Downloads
+DB=/tmp/mh-ft-B   RB=/tmp/mh-ft-runB   DISP_B=:34 PORT_B=4253 RECV_B=$DB/Downloads
 SRC=/tmp/mh-ft-src
 LOG_A=/tmp/mh-ft-A.log LOG_B=/tmp/mh-ft-B.log
 PIDS=()
 
 cleanup() {
   for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done
-  rm -rf "$DA" "$DB" "$RA" "$RB" "$RECV_A" "$RECV_B" "$SRC"
+  rm -rf "$DA" "$DB" "$RA" "$RB" "$SRC"
 }
 trap cleanup EXIT
 
-rm -rf "$DA" "$DB" "$RA" "$RB" "$RECV_A" "$RECV_B" "$SRC" "$LOG_A" "$LOG_B"
-mkdir -p "$DA" "$DB" "$RA" "$RB" "$RECV_A" "$RECV_B" "$SRC"
+rm -rf "$DA" "$DB" "$RA" "$RB" "$SRC" "$LOG_A" "$LOG_B"
+mkdir -p "$DA" "$DB" "$RA" "$RB" "$SRC"
 chmod 700 "$RA" "$RB"
 
 echo "== starting X displays =="
@@ -50,16 +50,16 @@ Xvfb "$DISP_B" -screen 0 1024x768x24 >/dev/null 2>&1 & PIDS+=($!)
 sleep 2
 
 # Runs in this shell rather than in $(...), so that `cleanup` sees the new PID.
-start_daemon() { # $1 home $2 runtime dir $3 display $4 port $5 download dir $6 log file
-  DISPLAY="$3" HOME="$1" XDG_RUNTIME_DIR="$2" XDG_DOWNLOAD_DIR="$5" \
+start_daemon() { # $1 home $2 runtime dir $3 display $4 port $5 log file
+  DISPLAY="$3" HOME="$1" XDG_RUNTIME_DIR="$2" \
     "$BIN" --port "$4" --cert-path "$1/cert.pem" \
-    --capture-backend dummy --emulation-backend dummy daemon >"$6" 2>&1 &
+    --capture-backend dummy --emulation-backend dummy daemon >"$5" 2>&1 &
   PIDS+=($!)
 }
 
 echo "== starting daemon A and B =="
-start_daemon "$DA" "$RA" "$DISP_A" "$PORT_A" "$RECV_A" "$LOG_A"
-start_daemon "$DB" "$RB" "$DISP_B" "$PORT_B" "$RECV_B" "$LOG_B"
+start_daemon "$DA" "$RA" "$DISP_A" "$PORT_A" "$LOG_A"
+start_daemon "$DB" "$RB" "$DISP_B" "$PORT_B" "$LOG_B"
 sleep 3
 
 fp() { openssl x509 -in "$1" -outform DER 2>/dev/null | sha256sum | awk '{print $1}' | sed 's/../&:/g; s/:$//'; }

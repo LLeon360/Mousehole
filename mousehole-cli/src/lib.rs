@@ -33,6 +33,8 @@ pub enum CliError {
     NoResponse,
     #[error("there is no client with id {0}. `mousehole cli list` shows all clients")]
     NoSuchClient(ClientHandle),
+    #[error("no computer with the fingerprint {0} is authorized")]
+    NotAuthorized(String),
     #[error("cannot send `{path}`: {source}")]
     InvalidPath {
         path: PathBuf,
@@ -80,11 +82,31 @@ async fn execute(command: DaemonCommand) -> Result<(), CliError> {
         }
         DaemonCommand::EnableCapture => FrontendRequest::EnableCapture,
         DaemonCommand::EnableEmulation => FrontendRequest::EnableEmulation,
+        DaemonCommand::Fingerprint => {
+            let fingerprint = daemon
+                .reply(|event| match event {
+                    FrontendEvent::PublicKeyFingerprint(fingerprint) => Some(fingerprint),
+                    _ => None,
+                })
+                .await?;
+            println!("{fingerprint}");
+            return Ok(());
+        }
         DaemonCommand::AuthorizeKey {
             description,
             sha256_fingerprint,
         } => FrontendRequest::AuthorizeKey(description, sha256_fingerprint),
         DaemonCommand::RemoveAuthorizedKey { sha256_fingerprint } => {
+            // part of the state the daemon sends on every new connection
+            let authorized = daemon
+                .reply(|event| match event {
+                    FrontendEvent::AuthorizedUpdated(keys) => Some(keys),
+                    _ => None,
+                })
+                .await?;
+            if !authorized.contains_key(&sha256_fingerprint) {
+                return Err(CliError::NotAuthorized(sha256_fingerprint));
+            }
             FrontendRequest::RemoveAuthorizedKey(sha256_fingerprint)
         }
         DaemonCommand::SaveConfig => FrontendRequest::SaveConfiguration,
@@ -271,7 +293,9 @@ async fn send_files(daemon: &mut Daemon, request: FrontendRequest) -> Result<(),
     }
 
     match result {
-        Some(Ok(count)) => println!("sent {count} file(s)"),
+        Some(Ok(count)) => {
+            println!("sent {count} file(s), the other computer shows whether they arrived")
+        }
         Some(Err(reason)) => return Err(CliError::SendFailed(reason)),
         None => println!("still sending, Mousehole continues in the background"),
     }

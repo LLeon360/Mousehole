@@ -11,6 +11,7 @@ mod client;
 mod connect;
 mod connect_async;
 mod error;
+mod fingerprint;
 pub mod firewall;
 mod listen;
 mod messages;
@@ -23,6 +24,7 @@ pub use connect::{
 };
 pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
 pub use error::{ConnectionError, IpcError, IpcListenerCreationError};
+pub use fingerprint::parse_fingerprint;
 pub use listen::AsyncFrontendListener;
 pub use messages::{
     DeviceLostReason, FileOffer, FileOfferExpiredReason, FrontendEvent, FrontendRequest, ShelfItem,

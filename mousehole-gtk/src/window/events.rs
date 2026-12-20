@@ -16,7 +16,6 @@ impl Window {
             }
             FrontendEvent::Enumerate(clients) => self.update_client_list(clients),
 
-            FrontendEvent::Error(e) => self.show_toast(&e),
             FrontendEvent::PortChanged(port, error) => self.update_port(port, error),
             FrontendEvent::CaptureStatus(s) => self.set_capture(s.into()),
             FrontendEvent::EmulationStatus(s) => self.set_emulation(s.into()),
@@ -82,8 +81,19 @@ impl Window {
                 batch,
                 reason,
             } => self.dismiss_file_offer(fingerprint, batch, reason),
+            FrontendEvent::FilesReceiveFailed {
+                fingerprint,
+                reason,
+            } => {
+                let name = self.computer_name(&fingerprint);
+                self.show_toast(&format!("Could not receive files from {name}: {reason}"));
+            }
             FrontendEvent::FilesSent { count } => {
-                self.show_toast(&format!("Sent {}", file_count(count)));
+                let they = if count == 1 { "it" } else { "they" };
+                self.show_toast(&format!(
+                    "Sent {}. The other computer shows whether {they} arrived.",
+                    file_count(count)
+                ));
             }
             FrontendEvent::FilesSendFailed(reason) => {
                 self.show_toast(&format!("Could not send files: {reason}"));
@@ -101,7 +111,7 @@ fn device_lost_message(name: &str, reason: DeviceLostReason) -> String {
     match reason {
         DeviceLostReason::EmulationUnavailable => format!(
             "{name} is not accepting input, so control is back on this computer. If it is \
-             a Mac, check its Accessibility and Input Monitoring permissions."
+             a Mac, check its Accessibility permission."
         ),
         DeviceLostReason::Disconnected => {
             format!("Lost the connection to {name}, so control is back on this computer")
@@ -109,5 +119,9 @@ fn device_lost_message(name: &str, reason: DeviceLostReason) -> String {
         DeviceLostReason::Unreachable => {
             format!("Could not reach {name}, so control is back on this computer")
         }
+        DeviceLostReason::DifferentComputer => format!(
+            "A different computer answered at the address of {name}, so nothing was sent to \
+             it. If {name} was reinstalled, remove it and pair it again."
+        ),
     }
 }

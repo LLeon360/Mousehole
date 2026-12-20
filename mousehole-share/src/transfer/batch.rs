@@ -14,20 +14,53 @@ use crate::protocol::{FileHash, FileMeta};
 const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_BATCH_FILES: usize = 10_000;
 
+/// Why a batch was not received. The messages are shown to the user.
 #[derive(Debug, thiserror::Error)]
 pub enum TransferError {
-    #[error(transparent)]
+    #[error("{}", describe_io_error(.0))]
     Io(#[from] io::Error),
-    #[error("offer rejected: {0}")]
+    #[error("{0}")]
     Rejected(String),
-    #[error("file {name:?}: size mismatch (expected {expected}, got {actual})")]
+    #[error("{name:?} has {actual} bytes instead of {expected}")]
     SizeMismatch {
         name: String,
         expected: u64,
         actual: u64,
     },
-    #[error("file {name:?}: hash mismatch")]
+    #[error("{name:?} was damaged on the way")]
     HashMismatch { name: String },
+}
+
+impl TransferError {
+    pub fn rejected(reason: impl Into<String>) -> Self {
+        Self::Rejected(reason.into())
+    }
+}
+
+fn describe_io_error(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::StorageFull => "the disk is full".into(),
+        _ => format!("they could not be saved ({error})"),
+    }
+}
+
+/// Check the number and the total size of files that are sent together.
+pub fn check_limits(files: &[FileMeta]) -> Result<(), TransferError> {
+    if files.len() > MAX_BATCH_FILES {
+        return Err(TransferError::rejected(format!(
+            "these are {} files, and at most {MAX_BATCH_FILES} can be sent at once",
+            files.len()
+        )));
+    }
+    // a plain sum could overflow to a small number
+    let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
+    if total > MAX_BATCH_BYTES {
+        return Err(TransferError::rejected(format!(
+            "together they are larger than {} GiB, the most that can be sent at once",
+            MAX_BATCH_BYTES >> 30
+        )));
+    }
+    Ok(())
 }
 
 /// A batch in its own directory, with each file under a temporary name until [`Self::commit`].
@@ -57,21 +90,9 @@ impl IncomingBatch {
     /// entry.
     pub async fn new(base: &Path, batch: u64, offer: &[FileMeta]) -> Result<Self, TransferError> {
         if offer.is_empty() {
-            return Err(TransferError::Rejected("empty offer".into()));
+            return Err(TransferError::rejected("the list of files was empty"));
         }
-        if offer.len() > MAX_BATCH_FILES {
-            return Err(TransferError::Rejected(format!(
-                "too many files: {} (max {MAX_BATCH_FILES})",
-                offer.len()
-            )));
-        }
-        // a plain sum could overflow to a small number
-        let total = offer.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
-        if total > MAX_BATCH_BYTES {
-            return Err(TransferError::Rejected(format!(
-                "batch too large: {total} bytes (max {MAX_BATCH_BYTES})"
-            )));
-        }
+        check_limits(offer)?;
         let names = local_names(offer)?;
 
         let dir = create_unique_dir(base, batch).await?;
@@ -115,7 +136,7 @@ impl IncomingBatch {
         let file = self
             .files
             .get_mut(index)
-            .ok_or_else(|| TransferError::Rejected(format!("chunk for unknown index {index}")))?;
+            .ok_or_else(|| TransferError::rejected("more files arrived than were announced"))?;
         let written = file.written + bytes.len() as u64;
         if written > file.expected {
             return Err(file.size_mismatch(written));
@@ -140,12 +161,12 @@ impl IncomingBatch {
     /// [`Self::commit`].
     pub async fn verify(&mut self, hashes: &[FileHash]) -> Result<(), TransferError> {
         close(self.open.take()).await?;
+        if hashes.is_empty() {
+            let reason = "the other computer could not read all of them";
+            return Err(TransferError::rejected(reason));
+        }
         if hashes.len() != self.files.len() {
-            return Err(TransferError::Rejected(format!(
-                "hash count {} != file count {}",
-                hashes.len(),
-                self.files.len()
-            )));
+            return Err(TransferError::rejected("some checksums are missing"));
         }
         for (file, expected_hash) in self.files.iter_mut().zip(hashes) {
             if file.written != file.expected {
@@ -211,8 +232,9 @@ fn local_names(offer: &[FileMeta]) -> Result<Vec<String>, TransferError> {
     let mut used: HashSet<String> = HashSet::new();
     let mut names = Vec::with_capacity(offer.len());
     for (index, file) in offer.iter().enumerate() {
-        let wanted = sanitize_name(&file.name)
-            .ok_or_else(|| TransferError::Rejected(format!("unsafe file name: {:?}", file.name)))?;
+        let wanted = sanitize_name(&file.name).ok_or_else(|| {
+            TransferError::rejected(format!("{:?} is not a file name", file.name))
+        })?;
         let mut name = wanted.clone();
         let mut suffix = index;
         // an offered name may also equal the temporary name of another file
@@ -231,7 +253,47 @@ fn local_names(offer: &[FileMeta]) -> Result<Vec<String>, TransferError> {
 /// directory. Returns `None` if nothing usable is left.
 fn sanitize_name(name: &str) -> Option<String> {
     let name = Path::new(name).file_name()?.to_str()?;
-    Some(name.to_owned())
+    Some(if cfg!(windows) {
+        windows_name(name)
+    } else {
+        name.to_owned()
+    })
+}
+
+/// Change a file name from another system to one that Windows accepts.
+///
+/// Some of the other names do not fail but do something else: `a.txt:b` is a hidden part of
+/// `a.txt`, and `con.txt` is the console.
+fn windows_name(name: &str) -> String {
+    let mut name: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f' => '_',
+            c => c,
+        })
+        .collect();
+    // Windows drops dots and spaces at the end
+    name.truncate(name.trim_end_matches(['.', ' ']).len());
+    let stem = name.split('.').next().unwrap_or_default();
+    if name.is_empty() || is_windows_device(stem.trim_end()) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+/// Whether Windows reserves this name for a device, whatever extension follows it.
+fn is_windows_device(stem: &str) -> bool {
+    let stem = stem.to_ascii_uppercase();
+    match stem.strip_prefix("COM").or(stem.strip_prefix("LPT")) {
+        Some(port) => {
+            let mut chars = port.chars();
+            matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
+        }
+        None => matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ),
+    }
 }
 
 /// Insert a number before the extension: `report.pdf` becomes `report-2.pdf`.
@@ -375,6 +437,40 @@ mod tests {
         // the temporary name of `x` is `.x.part`
         assert_eq!(names(&["x", ".x.part"]), ["x", ".x-1.part"]);
         assert_eq!(names(&[".x.part", "x"]), [".x.part", "x-1"]);
+    }
+
+    #[test]
+    fn full_disk_is_named_as_the_reason() {
+        let error = TransferError::from(io::Error::from(io::ErrorKind::StorageFull));
+        assert_eq!(error.to_string(), "the disk is full");
+    }
+
+    #[test]
+    fn names_are_changed_to_what_windows_allows() {
+        for (name, expected) in [
+            ("report 12:30.pdf", "report 12_30.pdf"),
+            ("a.txt:hidden", "a.txt_hidden"),
+            ("<a> \"b\" | c/d\\e?*\t", "_a_ _b_ _ c_d_e___"),
+            ("con.txt", "_con.txt"),
+            ("Com1", "_Com1"),
+            ("LPT³.tar.gz", "_LPT³.tar.gz"),
+            ("nul .txt", "_nul .txt"),
+            ("CONOUT$", "_CONOUT$"),
+            ("ends with a dot.", "ends with a dot"),
+            ("con. .", "_con"),
+            ("...", "_"),
+        ] {
+            assert_eq!(windows_name(name), expected);
+        }
+        for name in [
+            "report.pdf",
+            ".profile",
+            "console.txt",
+            "com10",
+            "héllo 🌍.txt",
+        ] {
+            assert_eq!(windows_name(name), name);
+        }
     }
 
     #[test]

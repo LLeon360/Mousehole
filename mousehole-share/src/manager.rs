@@ -31,15 +31,20 @@ pub enum ShareEvent {
     ClipboardImageReceived,
     /// files were received and are stored at these paths
     FilesReceived(Vec<PathBuf>),
+    /// Files from the peer with this fingerprint could not be received, and none of them were
+    /// kept. The reason is meant for the user.
+    FilesReceiveFailed { fingerprint: String, reason: String },
     /// Files were received, but the user has to accept them first. Answer with
     /// [`ShareManager::respond_to_file_offer`].
     IncomingFilesPending {
         fingerprint: String,
+        /// identifies the offer; chosen by this computer, not by the peer
         batch: u64,
         files: Vec<String>,
         total_bytes: u64,
     },
-    /// all files of one request were passed on to at least one peer
+    /// All files of one request were passed on to at least one peer. Whether the peer could save
+    /// them is not known.
     FilesSent { count: usize },
     /// files could not be sent, for this reason
     FilesSendFailed(String),
@@ -74,9 +79,8 @@ pub enum FileOfferExpiredReason {
 pub struct HeldOffer {
     /// the peer that sent them
     pub fingerprint: String,
-    /// identifies the offer among those of the same peer
+    /// the number from [`ShareEvent::IncomingFilesPending`]
     pub batch: u64,
-    /// file names
     pub files: Vec<String>,
     pub total_bytes: u64,
 }
@@ -92,7 +96,7 @@ pub struct ShelfItemInfo {
     pub pinned: bool,
 }
 
-/// One variant per method of [`ShareManager`].
+/// What the methods of [`ShareManager`] ask the data plane to do.
 pub enum ShareCmd {
     EnsurePeer(SocketAddr),
     StopPeer(SocketAddr),
@@ -198,7 +202,6 @@ impl ShareManager {
         self.send(ShareCmd::DisconnectPeer(fingerprint));
     }
 
-    /// Listen on another port.
     pub fn change_port(&self, port: u16) {
         self.send(ShareCmd::ChangePort(port));
     }

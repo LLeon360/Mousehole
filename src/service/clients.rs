@@ -59,12 +59,11 @@ impl Service {
 
     fn activate_client(&mut self, handle: ClientHandle) {
         log::debug!("activating client {handle}");
-        self.reported_unauthorized.retain(|(h, _)| *h != handle);
+        self.reported_certificates.retain(|(h, _)| *h != handle);
 
-        /* resolve dns on activate */
         self.resolve(handle);
 
-        /* deactivate potential other client at this position */
+        // only one client can be active at each edge
         let Some(pos) = self.client_manager.get_pos(handle) else {
             return;
         };
@@ -75,9 +74,7 @@ impl Service {
             }
         }
 
-        /* activate the client */
         if self.client_manager.activate_client(handle) {
-            /* notify capture and frontends */
             self.capture.create(handle, pos, CaptureType::Default);
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
@@ -104,8 +101,8 @@ impl Service {
         self.address_changed(handle);
     }
 
-    /// Connect the data plane to where the client is now. Input needs nothing here: its
-    /// connection checks the address itself.
+    /// Connect the data plane to where the client is now. The input connection
+    /// checks the address itself.
     fn address_changed(&mut self, handle: ClientHandle) {
         if self.client_manager.active(handle) {
             self.ensure_share_peer(handle);
@@ -133,7 +130,7 @@ impl Service {
         let Some(handle) = self
             .share_peers
             .get(fingerprint)
-            .and_then(|&ip| self.client_manager.handle_for_ip(ip))
+            .and_then(|&ip| self.client_manager.client_of_peer(fingerprint, ip))
         else {
             log::debug!("received a position from {fingerprint}, which is not a client");
             return;
@@ -149,7 +146,7 @@ impl Service {
         if self.client_manager.get_pos(handle) == Some(pos) {
             return false;
         }
-        // update state in event input emulator & input capture
+        // activating the client again moves its capture to the new edge
         if self.client_manager.set_pos(handle, pos) {
             self.deactivate_client(handle);
             self.activate_client(handle);

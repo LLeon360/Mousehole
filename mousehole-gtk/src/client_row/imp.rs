@@ -5,10 +5,11 @@ use adw::subclass::prelude::*;
 use glib::subclass::InitializingObject;
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
-use gtk::{Button, CompositeTemplate, DropTarget, Entry, gdk, glib};
-use mousehole_ipc::Position;
+use gtk::{Button, CompositeTemplate, DropTarget, Entry, EventControllerFocus, gdk, glib};
+use mousehole_ipc::{DEFAULT_PORT, Position};
 use std::sync::OnceLock;
 
+use super::pending_edit::PendingEdit;
 use crate::client_object::ClientObject;
 
 #[derive(CompositeTemplate, Default)]
@@ -30,6 +31,8 @@ pub struct ClientRow {
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,
     set_state_handler: RefCell<Option<SignalHandlerId>>,
+    hostname_edit: PendingEdit,
+    port_edit: PendingEdit,
     pub client_object: RefCell<Option<ClientObject>>,
 }
 
@@ -55,21 +58,13 @@ impl ObjectSubclass for ClientRow {
 impl ObjectImpl for ClientRow {
     fn constructed(&self) {
         self.parent_constructed();
-        let handler = self.hostname.connect_changed(clone!(
-            #[weak(rename_to = row)]
-            self,
-            move |entry| {
-                row.handle_hostname_changed(entry);
-            }
-        ));
+        let handler = self.send_when_edited(
+            &self.hostname,
+            |row| &row.hostname_edit,
+            Self::send_hostname,
+        );
         self.hostname_change_handler.replace(Some(handler));
-        let handler = self.port.connect_changed(clone!(
-            #[weak(rename_to = row)]
-            self,
-            move |entry| {
-                row.handle_port_changed(entry);
-            }
-        ));
+        let handler = self.send_when_edited(&self.port, |row| &row.port_edit, Self::send_port);
         self.port_change_handler.replace(Some(handler));
         let handler = self.enable_switch.connect_state_set(clone!(
             #[weak(rename_to = row)]
@@ -159,16 +154,64 @@ impl ClientRow {
             .emit_by_name::<()>("request-send-clipboard-files", &[]);
     }
 
-    fn handle_port_changed(&self, port_entry: &Entry) {
-        if let Ok(port) = port_entry.text().parse::<u16>() {
+    /// Call `send` when the user has stopped typing, presses Enter or leaves the field. Returns
+    /// the handler for changes of the text.
+    fn send_when_edited(
+        &self,
+        entry: &Entry,
+        edit: fn(&Self) -> &PendingEdit,
+        send: fn(&Self),
+    ) -> SignalHandlerId {
+        entry.connect_activate(clone!(
+            #[weak(rename_to = row)]
+            self,
+            move |_| send(&row)
+        ));
+        let focus = EventControllerFocus::new();
+        focus.connect_leave(clone!(
+            #[weak(rename_to = row)]
+            self,
+            move |_| send(&row)
+        ));
+        entry.add_controller(focus);
+        entry.connect_changed(clone!(
+            #[weak(rename_to = row)]
+            self,
+            move |_| {
+                edit(&row).start(clone!(
+                    #[weak]
+                    row,
+                    move || send(&row)
+                ));
+            }
+        ))
+    }
+
+    fn send_hostname(&self) {
+        if self.hostname_edit.take() {
             self.obj()
-                .emit_by_name::<()>("request-port-change", &[&(port as u32)]);
+                .emit_by_name::<()>("request-hostname-change", &[&self.hostname.text()]);
         }
     }
 
-    fn handle_hostname_changed(&self, hostname_entry: &Entry) {
-        self.obj()
-            .emit_by_name::<()>("request-hostname-change", &[&hostname_entry.text()]);
+    fn send_port(&self) {
+        if !self.port_edit.take() {
+            return;
+        }
+        let text = self.port.text();
+        // the empty field shows the default port as its placeholder
+        let port = if text.is_empty() {
+            Some(DEFAULT_PORT)
+        } else {
+            text.parse().ok().filter(|port| *port != 0)
+        };
+        match port {
+            Some(port) => self
+                .obj()
+                .emit_by_name::<()>("request-port-change", &[&(port as u32)]),
+            // show the port that is in use again
+            None => self.set_port(self.client().port() as u16),
+        }
     }
 
     pub(super) fn client(&self) -> ClientObject {
@@ -176,6 +219,9 @@ impl ClientRow {
     }
 
     pub(super) fn set_hostname(&self, hostname: Option<String>) {
+        if self.hostname_edit.is_pending() {
+            return; // do not overwrite what the user is typing
+        }
         let position = self.hostname.position();
         let handler = self.hostname_change_handler.borrow();
         let handler = handler.as_ref().expect("signal handler");
@@ -186,6 +232,9 @@ impl ClientRow {
     }
 
     pub(super) fn set_port(&self, port: u16) {
+        if self.port_edit.is_pending() {
+            return;
+        }
         let position = self.port.position();
         let handler = self.port_change_handler.borrow();
         let handler = handler.as_ref().expect("signal handler");

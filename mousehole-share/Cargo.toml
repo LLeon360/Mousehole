@@ -3,6 +3,7 @@ name = "mousehole-share"
 description = "Clipboard sync and file transfer for Mousehole"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -26,6 +27,7 @@ local-channel = "0.1.5"
 serde = { version = "1.0", features = ["derive"] }
 bincode = "1.3"
 arboard = "3.4"
+dirs = "6"
 sha2 = "0.10"
 log = "0.4"
 thiserror = "2.0"

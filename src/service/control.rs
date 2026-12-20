@@ -17,6 +17,11 @@ impl Service {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
+                    log::info!(
+                        "the pointer went back over the {} edge to {}",
+                        incoming.pos,
+                        self.incoming_name(incoming.addr)
+                    );
                     self.emulation.send_leave_event(incoming.addr);
                 }
             }
@@ -65,9 +70,16 @@ impl Service {
             return; // the client was removed while connecting
         }
         match error {
+            ConnectionError::DifferentComputer { fingerprint, .. } => {
+                if self.reported_certificates.insert((handle, fingerprint)) {
+                    self.report_device_lost(handle, DeviceLostReason::DifferentComputer);
+                }
+                // the client may have another address now
+                self.resolve(handle);
+            }
             ConnectionError::Unauthorized { addr, fingerprint } => {
                 if self
-                    .reported_unauthorized
+                    .reported_certificates
                     .insert((handle, fingerprint.clone()))
                 {
                     let name = self
@@ -81,7 +93,10 @@ impl Service {
                     });
                 }
             }
-            _ => self.report_device_lost(handle, DeviceLostReason::Unreachable),
+            _ => {
+                self.report_device_lost(handle, DeviceLostReason::Unreachable);
+                self.resolve(handle);
+            }
         }
     }
 
@@ -125,7 +140,7 @@ impl Service {
         let Some(cmd) = cmd else { return };
         spawn_local(async move {
             log::info!("spawning {kind} hook for client {handle}");
-            let mut child = match Command::new("sh").arg("-c").arg(cmd.as_str()).spawn() {
+            let mut child = match shell(&cmd).spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("could not execute {kind} hook for client {handle}: {e}");
@@ -170,6 +185,23 @@ fn format_bind(keys: &[scancode::Linux]) -> String {
         .map(|k| format!("{k:?}").trim_start_matches("Key").to_string())
         .collect::<Vec<_>>()
         .join("+")
+}
+
+#[cfg(not(windows))]
+fn shell(command: &str) -> Command {
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(command);
+    shell
+}
+
+#[cfg(windows)]
+fn shell(command: &str) -> Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut shell = Command::new("cmd");
+    // cmd does not understand the quoting that `arg` would add
+    shell.arg("/C").raw_arg(command);
+    shell.creation_flags(CREATE_NO_WINDOW);
+    shell
 }
 
 #[cfg(test)]

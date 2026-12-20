@@ -3,10 +3,10 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mousehole_ipc::{ClientHandle, DEFAULT_PORT, Position};
+use mousehole_ipc::{ClientHandle, DEFAULT_PORT, Position, parse_fingerprint};
 
-/// Not part of the description above [`CliArgs`], because that is replaced by the description of the
-/// `cli` subcommand in the main program.
+/// Shown at the end of `mousehole cli help`. The main program replaces the description of
+/// [`CliArgs`] with that of its `cli` subcommand, so this text would be lost there.
 const INTRODUCTION: &str = "\
 A client is another computer that this one shares its keyboard, mouse, clipboard and files with.
 Every command except `doctor` needs Mousehole to be running.
@@ -101,16 +101,20 @@ pub(crate) enum DaemonCommand {
     EnableCapture,
     /// Try again to let other computers control this one
     EnableEmulation,
+    /// Print the fingerprint that identifies this computer
+    Fingerprint,
     /// Authorize a computer, identified by the fingerprint of its certificate
     AuthorizeKey {
         /// A name for the computer
         description: String,
-        /// The fingerprint that Mousehole shows on that computer
+        /// The fingerprint that `mousehole cli fingerprint` prints on that computer
+        #[arg(value_parser = fingerprint)]
         sha256_fingerprint: String,
     },
     /// Withdraw the authorization of a computer
     RemoveAuthorizedKey {
         /// The fingerprint that was authorized
+        #[arg(value_parser = fingerprint)]
         sha256_fingerprint: String,
     },
     /// Save the current settings to the configuration file
@@ -233,6 +237,10 @@ pub(crate) enum ShelfCommand {
     },
     /// Remove all entries that are not pinned
     Clear,
+}
+
+fn fingerprint(text: &str) -> Result<String, &'static str> {
+    parse_fingerprint(text).ok_or("a SHA-256 fingerprint has 64 hexadecimal digits")
 }
 
 #[cfg(test)]

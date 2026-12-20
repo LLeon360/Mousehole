@@ -3,6 +3,7 @@ name = "input-emulation"
 description = "Replays received keyboard and mouse input"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true

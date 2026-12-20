@@ -33,14 +33,10 @@ pub(crate) enum ICaptureEvent {
     CaptureBegin(CaptureHandle),
     /// capture disabled
     CaptureDisabled,
-    /// capture enabled
     CaptureEnabled,
-    /// A (new) client was entered.
-    /// In contrast to [`ICaptureEvent::CaptureBegin`] this
-    /// event is only triggered when the capture was
-    /// explicitly released in the meantime by
-    /// either the remote client leaving its device region,
-    /// a new device entering the screen or the release bind.
+    /// Control moved to a client, from this computer or directly from another client. In contrast,
+    /// [`ICaptureEvent::CaptureBegin`] is sent each time the pointer touches the edge, also if the
+    /// client does not answer.
     ClientEntered(u64),
     /// The controlled client stopped accepting input, so the capture was released.
     /// [`ICaptureEvent::ClientLeft`] is sent in addition.
@@ -66,7 +62,6 @@ enum CaptureRequest {
     Release,
     /// add a capture client
     Create(CaptureHandle, Position, CaptureType),
-    /// destroy a capture client
     Destroy(CaptureHandle),
     /// reenable input capture
     Reenable,
@@ -74,7 +69,6 @@ enum CaptureRequest {
     SetReleaseBind(Vec<scancode::Linux>),
     /// set whether the pointer may cross to clients
     SetSwitchingEnabled(bool),
-    /// set return bind
     SetReturnBind(Vec<scancode::Linux>),
 }
 
@@ -90,6 +84,7 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let capture_task = CaptureTask {
             active_client: None,
+            active_name: String::new(),
             backend,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
@@ -188,6 +183,8 @@ macro_rules! debounce {
 
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
+    /// name of the active client for the log, which is still needed after the client was removed
+    active_name: String,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
@@ -278,7 +275,8 @@ impl CaptureTask {
         let r = self.do_capture_session(&mut capture).await;
 
         // the session may have ended while a client was controlled
-        self.cleanup_active_client(&mut capture).await;
+        self.cleanup_active_client(&mut capture, "input capture ended")
+            .await;
 
         // FIXME replace with async drop when stabilized
         capture.terminate().await?;
@@ -317,7 +315,8 @@ impl CaptureTask {
         } else {
             log::info!("suspending edge switching");
             self.switching_enabled = false;
-            self.release_capture(capture).await?;
+            self.release_capture(capture, "switching was suspended")
+                .await?;
             // remove as many as possible before reporting an error
             let mut result = Ok(());
             for (handle, ..) in self.captures.clone() {
@@ -361,7 +360,7 @@ impl CaptureTask {
         handle: CaptureHandle,
         event: ProtoEvent,
     ) -> Result<(), CaptureError> {
-        // we only care about events coming from the client we are currently connected to
+        // while a client is controlled, events from the others are ignored
         if self.active_client.is_some_and(|active| active != handle) {
             return Ok(());
         }
@@ -376,8 +375,8 @@ impl CaptureTask {
             }
             // client disconnected
             ProtoEvent::Leave(_) => {
-                log::info!("releasing capture: left remote client device region");
-                self.release_capture(capture).await?;
+                self.release_capture(capture, "the pointer came back over the edge")
+                    .await?;
             }
             _ => {}
         }
@@ -391,7 +390,10 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         match request {
             CaptureRequest::Reenable => { /* already active */ }
-            CaptureRequest::Release => self.release_capture(capture).await?,
+            CaptureRequest::Release => {
+                let reason = "another computer is controlling this one";
+                self.release_capture(capture, reason).await?
+            }
             CaptureRequest::Create(h, p, t) => {
                 self.add_capture(h, p, t);
                 if self.switching_enabled {
@@ -400,7 +402,8 @@ impl CaptureTask {
             }
             CaptureRequest::Destroy(h) => {
                 if self.active_client == Some(h) {
-                    self.release_capture(capture).await?;
+                    self.release_capture(capture, "it was moved, turned off or removed")
+                        .await?;
                 }
                 self.remove_capture(h);
                 if self.switching_enabled {
@@ -431,8 +434,9 @@ impl CaptureTask {
         if bind_pressed(&self.release_bind.borrow(), |b| capture.keys_pressed(b))
             || bind_pressed(&self.return_bind.borrow(), |b| capture.keys_pressed(b))
         {
-            log::info!("releasing capture: release-bind or return-bind pressed");
-            return self.release_capture(capture).await;
+            return self
+                .release_capture(capture, "the release shortcut was pressed")
+                .await;
         }
 
         // The backends queue events, so they can still arrive after switching was suspended or
@@ -465,13 +469,17 @@ impl CaptureTask {
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
             if !self.may_cross_to(handle) {
-                return self.release_capture(capture).await;
+                return self
+                    .release_capture(capture, "the pointer left it over another edge")
+                    .await;
             }
             // The pointer may come directly from another client. The local capture stays, since
             // control moves straight on to the new one.
-            self.cleanup_active_client(capture).await;
+            self.cleanup_active_client(capture, "the pointer went on to another computer")
+                .await;
             self.waiting_since = Some(Instant::now());
             self.active_client.replace(handle);
+            self.active_name = self.conn.client_name(handle);
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
                 .expect("channel closed");
@@ -513,6 +521,12 @@ impl CaptureTask {
                 Duration::from_millis(500),
                 log::warn!("not crossing to client {handle}: it cannot emulate input")
             );
+            debounce!(PREV_REPORT_UNUSABLE, Duration::from_secs(30), {
+                let reason = DeviceLostReason::EmulationUnavailable;
+                self.event_tx
+                    .send(ICaptureEvent::ActiveClientLost(handle, reason))
+                    .expect("channel closed");
+            });
             return false;
         }
         if in_cross_cooldown(&self.cross_cooldown, handle, Instant::now()) {
@@ -548,8 +562,8 @@ impl CaptureTask {
             ConnectionError::Connecting if self.state == State::WaitingForAck => None,
             _ => Some(DeviceLostReason::Disconnected),
         };
+        log::info!("stopped controlling {}: {error}", self.active_name);
         debounce!(PREV_LOG, DUR, {
-            log::info!("releasing capture: {error}");
             if let Some(reason) = reason {
                 self.event_tx
                     .send(ICaptureEvent::ActiveClientLost(handle, reason))
@@ -574,9 +588,6 @@ impl CaptureTask {
             return Ok(());
         }
         if let Some(handle) = self.active_client {
-            log::warn!(
-                "releasing capture: client {handle} did not acknowledge within {ACK_TIMEOUT:?}"
-            );
             self.start_cross_cooldown(handle);
             self.event_tx
                 .send(ICaptureEvent::ActiveClientLost(
@@ -585,16 +596,18 @@ impl CaptureTask {
                 ))
                 .expect("channel closed");
         }
-        self.release_capture(capture).await
+        self.release_capture(capture, "it did not acknowledge in time")
+            .await
     }
 
     /// Release all keys on the active client, if there is one, and tell it that we leave. The
-    /// local input stays captured.
-    async fn cleanup_active_client(&mut self, capture: &mut InputCapture) {
+    /// local input stays captured. `reason` is for the log.
+    async fn cleanup_active_client(&mut self, capture: &mut InputCapture, reason: &str) {
         self.state = State::WaitingForAck;
         self.waiting_since = None;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
+            log::info!("stopped controlling {}: {reason}", self.active_name);
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
@@ -623,15 +636,19 @@ impl CaptureTask {
                 log::warn!("failed to reset modifiers on client {handle}: {e}");
             }
 
-            log::info!("sending Leave event to client {handle}");
             if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
     }
 
-    async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
-        self.cleanup_active_client(capture).await;
+    /// Return control to this computer. `reason` is for the log.
+    async fn release_capture(
+        &mut self,
+        capture: &mut InputCapture,
+        reason: &str,
+    ) -> Result<(), CaptureError> {
+        self.cleanup_active_client(capture, reason).await;
         capture.release().await
     }
 }
@@ -639,6 +656,7 @@ impl CaptureTask {
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
     static PREV_LOG_UNUSABLE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PREV_REPORT_UNUSABLE: Cell<Option<Instant>> = const { Cell::new(None) };
     static PREV_LOG_COOLDOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -749,6 +767,7 @@ mod tests {
         let (event_tx, event_rx) = channel();
         let task = CaptureTask {
             active_client: None,
+            active_name: String::new(),
             backend: Some(Backend::Dummy),
             cancellation_token: CancellationToken::new(),
             captures: Vec::new(),
@@ -794,8 +813,12 @@ mod tests {
                 let (mut task, events) = test_task();
                 let mut cap = dummy_capture().await;
                 task.active_client = Some(0);
-                task.release_capture(&mut cap).await.expect("release");
-                task.release_capture(&mut cap).await.expect("release");
+                task.release_capture(&mut cap, "test")
+                    .await
+                    .expect("release");
+                task.release_capture(&mut cap, "test")
+                    .await
+                    .expect("release");
                 assert_eq!(clients_left(task, events).await, 1);
 
                 // crossing to a peer that cannot be reached

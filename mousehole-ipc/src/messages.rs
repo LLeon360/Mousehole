@@ -17,45 +17,46 @@ use crate::{ClientConfig, ClientHandle, ClientState, Position};
 /// Sent by the daemon to its frontends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrontendEvent {
-    /// a client was created
     Created(ClientHandle, ClientConfig, ClientState),
-    /// no such client
     NoSuchClient(ClientHandle),
-    /// state changed
+    /// the settings or the state of a client changed
     State(ClientHandle, ClientConfig, ClientState),
-    /// the client was deleted
     Deleted(ClientHandle),
     /// new port, reason of failure (if failed)
     PortChanged(u16, Option<String>),
     /// list of all clients, used for initial state synchronization
     Enumerate(Vec<(ClientHandle, ClientConfig, ClientState)>),
-    /// an error occurred
-    Error(String),
-    /// capture status
     CaptureStatus(Status),
-    /// emulation status
     EmulationStatus(Status),
     /// the authorized certificates have been updated (fingerprint to description)
     AuthorizedUpdated(HashMap<String, String>),
     /// public key fingerprint of this device
     PublicKeyFingerprint(String),
-    /// new device connected
+    /// an authorized computer connected to this one
     DeviceConnected {
         addr: SocketAddr,
         fingerprint: String,
     },
-    /// incoming device entered the screen
+    /// the pointer of another computer entered this one
     DeviceEntered {
         fingerprint: String,
         addr: SocketAddr,
         pos: Position,
     },
-    /// incoming disconnected
+    /// a computer that was connected to this one disconnected
     IncomingDisconnected(SocketAddr),
     /// A computer whose certificate is not authorized tried to connect to this one.
-    ConnectionAttempt { fingerprint: String },
+    ConnectionAttempt {
+        fingerprint: String,
+    },
     /// files were received from a peer and written to these paths
     IncomingFiles(Vec<PathBuf>),
+    /// Files from the peer with this fingerprint could not be received, and none of them were
+    /// kept. The peer does not learn about it.
+    FilesReceiveFailed {
+        fingerprint: String,
+        reason: String,
+    },
     /// Files were received and are held until the user accepts or declines them
     /// (`accept_files = "prompt"`). Answered with [`FrontendRequest::RespondToFileOffer`].
     IncomingFilesPending {
@@ -64,9 +65,11 @@ pub enum FrontendEvent {
         files: Vec<String>,
         total_bytes: u64,
     },
-    /// Files were sent. This does not say whose request it answers, so with several frontends
-    /// sending at once it may belong to another one.
-    FilesSent { count: usize },
+    /// Files were sent, which does not mean that the peer could save them. This does not say whose
+    /// request it answers, so with several frontends sending at once it may belong to another one.
+    FilesSent {
+        count: usize,
+    },
     /// Files could not be sent. See [`FrontendEvent::FilesSent`] about several frontends.
     FilesSendFailed(String),
     /// whether the pointer may cross to other computers (`false` while suspended)
@@ -81,8 +84,11 @@ pub enum FrontendEvent {
         port: u16,
     },
     /// a discovered peer is no longer advertised
-    DiscoveredPeerLost { fingerprint: String },
-    /// The client being controlled became unavailable, so control returned to this computer.
+    DiscoveredPeerLost {
+        fingerprint: String,
+    },
+    /// A client became unavailable while it was controlled, or the pointer could not cross to it.
+    /// Control is on this computer.
     ActiveDeviceLost {
         client: String,
         reason: DeviceLostReason,
@@ -91,8 +97,8 @@ pub enum FrontendEvent {
     Pong(u64),
     /// the clipboard shelf changed; carries all entries, newest first
     ShelfUpdated(Vec<ShelfItem>),
-    /// Control moved to a client, or back to this computer (`active_client` is `None`). Sent only
-    /// if the `show_control_indicator` setting is on.
+    /// Control moved to a client, or back to this computer (`active_client` is `None`). If the
+    /// `show_control_indicator` setting is off, `active_client` is always `None`.
     ControlStatus {
         active_client: Option<ClientHandle>,
         /// the shortcut that returns control, for display; `None` when control is here
@@ -122,31 +128,22 @@ pub enum FrontendEvent {
 /// Sent by a frontend to the daemon.
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
 pub enum FrontendRequest {
-    /// activate/deactivate client
+    /// activate a client, or deactivate it (`false`)
     Activate(ClientHandle, bool),
-    /// add a new client
     Create,
-    /// change the listen port (recreate udp listener)
+    /// change the port that Mousehole listens on
     ChangePort(u16),
-    /// remove a client
     Delete(ClientHandle),
     /// request an enumeration of all clients
     Enumerate(),
-    /// resolve dns
     ResolveDns(ClientHandle),
-    /// update hostname
     UpdateHostname(ClientHandle, Option<String>),
-    /// update port
     UpdatePort(ClientHandle, u16),
-    /// update position
     UpdatePosition(ClientHandle, Position),
-    /// update fix-ips
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
-    /// request reenabling input capture
     EnableCapture,
-    /// request reenabling input emulation
     EnableEmulation,
-    /// synchronize all state
+    /// ask for the whole current state
     Sync,
     /// authorize fingerprint (description, fingerprint)
     AuthorizeKey(String, String),
@@ -156,7 +153,6 @@ pub enum FrontendRequest {
     UpdateEnterHook(ClientHandle, Option<String>),
     /// change the command run when the pointer leaves the client
     UpdateLeaveHook(ClientHandle, Option<String>),
-    /// save config file
     SaveConfiguration,
     /// send files to every connected peer
     SendFiles(Vec<PathBuf>),
@@ -233,7 +229,7 @@ impl From<Status> for bool {
     }
 }
 
-/// Why control returned from a client, see [`FrontendEvent::ActiveDeviceLost`].
+/// Why a client cannot be controlled, see [`FrontendEvent::ActiveDeviceLost`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum DeviceLostReason {
     /// The client is connected but cannot inject input, for example because macOS has not been
@@ -243,6 +239,11 @@ pub enum DeviceLostReason {
     Disconnected,
     /// the client could not be reached in the first place
     Unreachable,
+    /// The computer that answers at the client's address has another certificate than the one the
+    /// client was paired with, see [`ClientConfig::fingerprint`]. Either the client was
+    /// reinstalled and has to be removed and paired again, or another computer has its address
+    /// now. Nothing was sent to it. Reported once per client and certificate.
+    DifferentComputer,
 }
 
 /// Why a file offer can no longer be answered, see [`FrontendEvent::FileOfferExpired`].
@@ -310,6 +311,7 @@ mod tests {
             pos: Position::Top,
             cmd: Some("first line\nsecond \"line\"".into()),
             leave_cmd: None,
+            fingerprint: Some("ab:cd".into()),
         };
         let state = ClientState {
             active: true,
@@ -339,6 +341,10 @@ mod tests {
                 pos: Position::Left,
             },
             FrontendEvent::IncomingFiles(vec!["/tmp/a b.txt".into()]),
+            FrontendEvent::FilesReceiveFailed {
+                fingerprint: fingerprint(),
+                reason: "the disk is full".into(),
+            },
             FrontendEvent::DiscoveredPeer {
                 name: "laptop".into(),
                 fingerprint: fingerprint(),

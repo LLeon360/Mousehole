@@ -1,6 +1,6 @@
 //! Batches being received from peers, and complete ones waiting for the user to accept them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,9 @@ const MAX_INFLIGHT_BATCHES_PER_PEER: usize = 16;
 /// peer is throttled.
 const INBOUND_CHUNK_BOUND: usize = 32;
 
-/// Batch ids are chosen by the sender and only unique for that peer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// The batch that a message from a peer belongs to. The peer chooses the number, and may use it
+/// again for other files later.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BatchKey {
     fingerprint: String,
     batch: u64,
@@ -35,8 +36,10 @@ pub struct IncomingFiles {
     /// ask the user before a batch is committed
     prompt: bool,
     assemblers: HashMap<BatchKey, Assembler>,
-    held: HashMap<BatchKey, HeldBatch>,
-    next_generation: u64,
+    /// By [`Assembler::id`]. The user's answer names this id, so it can never apply to other
+    /// files than the ones that were shown.
+    held: BTreeMap<u64, HeldBatch>,
+    next_id: u64,
     reports: Sender<BatchReport>,
     events: Sender<ShareEvent>,
 }
@@ -46,8 +49,8 @@ pub struct IncomingFiles {
 /// complete makes the task delete what it has written.
 struct Assembler {
     tx: mpsc::Sender<AssemblerMsg>,
-    /// Tells this assembler from a later one for the same key, after the peer reused a batch id.
-    generation: u64,
+    /// chosen by this computer and never used again
+    id: u64,
 }
 
 enum AssemblerMsg {
@@ -58,12 +61,14 @@ enum AssemblerMsg {
 /// Sent by an assembler when it stops, to be passed to [`IncomingFiles::handle_report`].
 pub struct BatchReport {
     key: BatchKey,
-    generation: u64,
+    id: u64,
     /// all chunks and the hashes to check them against, or why writing failed
     result: Result<(IncomingBatch, Vec<FileHash>), TransferError>,
 }
 
 struct HeldBatch {
+    /// the peer that sent it
+    fingerprint: String,
     batch: IncomingBatch,
     since: Instant,
 }
@@ -79,8 +84,8 @@ impl IncomingFiles {
             dest_dir,
             prompt,
             assemblers: HashMap::new(),
-            held: HashMap::new(),
-            next_generation: 0,
+            held: BTreeMap::new(),
+            next_id: 0,
             reports,
             events,
         }
@@ -91,25 +96,40 @@ impl IncomingFiles {
             fingerprint: fingerprint.to_owned(),
             batch,
         };
-        // an offer with a known id replaces the earlier batch
-        self.assemblers.remove(&key);
-        if let Some(old) = self.held.remove(&key) {
-            old.batch.abort().await;
-        }
-        let from_peer = |k: &&BatchKey| k.fingerprint == fingerprint;
-        let inflight = self.assemblers.keys().filter(from_peer).count()
-            + self.held.keys().filter(from_peer).count();
-        if inflight >= MAX_INFLIGHT_BATCHES_PER_PEER {
-            log::warn!("too many unfinished batches from {fingerprint}; rejecting offer {batch}");
-            return;
-        }
-        match IncomingBatch::new(&self.dest_dir, batch, files).await {
+        match self.open_batch(&key, files).await {
             Ok(incoming) => {
                 let assembler = self.spawn_assembler(key.clone(), incoming);
                 self.assemblers.insert(key, assembler);
             }
-            Err(e) => log::warn!("rejecting file offer from {fingerprint}: {e}"),
+            Err(e) => self.report_failure(fingerprint, &e),
         }
+    }
+
+    async fn open_batch(
+        &self,
+        key: &BatchKey,
+        files: &[FileMeta],
+    ) -> Result<IncomingBatch, TransferError> {
+        if self.assemblers.contains_key(key) {
+            let reason = "the other computer mixed up two transfers";
+            return Err(TransferError::rejected(reason));
+        }
+        let from_peer = |fingerprint: &&String| **fingerprint == key.fingerprint;
+        let unfinished = self.assemblers.keys().map(|k| &k.fingerprint);
+        let held = self.held.values().map(|h| &h.fingerprint);
+        if unfinished.chain(held).filter(from_peer).count() >= MAX_INFLIGHT_BATCHES_PER_PEER {
+            let reason = "too many earlier transfers are unfinished or wait for your answer";
+            return Err(TransferError::rejected(reason));
+        }
+        IncomingBatch::new(&self.dest_dir, key.batch, files).await
+    }
+
+    fn report_failure(&self, fingerprint: &str, error: &TransferError) {
+        log::warn!("could not receive files from {fingerprint}: {error}");
+        let _ = self.events.send(ShareEvent::FilesReceiveFailed {
+            fingerprint: fingerprint.to_owned(),
+            reason: error.to_string(),
+        });
     }
 
     /// Queue a chunk for writing. Waits while the queue of its batch is full.
@@ -138,134 +158,109 @@ impl IncomingFiles {
     }
 
     fn spawn_assembler(&mut self, key: BatchKey, incoming: IncomingBatch) -> Assembler {
-        let generation = self.next_generation;
-        self.next_generation += 1;
+        let id = self.next_id;
+        self.next_id += 1;
         let (tx, rx) = mpsc::channel(INBOUND_CHUNK_BOUND);
         let reports = self.reports.clone();
         spawn_local(async move {
             if let Some(result) = assemble(incoming, rx).await {
-                let _ = reports.send(BatchReport {
-                    key,
-                    generation,
-                    result,
-                });
+                let _ = reports.send(BatchReport { key, id, result });
             }
         });
-        Assembler { tx, generation }
+        Assembler { tx, id }
     }
 
     /// Verify a batch that has been written. Returns the final paths, unless the batch is faulty
     /// or has to wait for the user's answer.
     pub async fn handle_report(&mut self, report: BatchReport) -> Option<Vec<PathBuf>> {
-        let BatchReport {
-            key,
-            generation,
-            result,
-        } = report;
-        // the peer may have reused the id while the report was on its way
-        let replaced = self
-            .assemblers
-            .get(&key)
-            .is_some_and(|a| a.generation != generation);
-        let fingerprint = &key.fingerprint;
+        let BatchReport { key, id, result } = report;
         let (mut batch, hashes) = match result {
             Ok(complete) => complete,
             Err(e) => {
-                log::warn!("file transfer from {fingerprint} aborted: {e}");
-                if !replaced {
+                // the peer may have used the number for another batch in the meantime
+                if self.assemblers.get(&key).is_some_and(|a| a.id == id) {
                     self.assemblers.remove(&key);
                 }
+                self.report_failure(&key.fingerprint, &e);
                 return None;
             }
         };
-        if replaced {
-            log::debug!("discarding replaced batch {} from {fingerprint}", key.batch);
-            batch.abort().await;
-            return None;
-        }
+        let fingerprint = key.fingerprint;
         if let Err(e) = batch.verify(&hashes).await {
-            log::warn!("file transfer from {fingerprint} rejected: {e}");
             batch.abort().await;
+            self.report_failure(&fingerprint, &e);
             return None;
         }
         if self.prompt {
-            self.hold(key, batch).await;
+            self.hold(id, fingerprint, batch);
             return None;
         }
-        match batch.commit().await {
-            Ok(paths) => Some(paths),
-            Err(e) => {
-                log::warn!("file transfer from {fingerprint} rejected: {e}");
-                None
-            }
-        }
+        self.commit(&fingerprint, batch).await
     }
 
-    async fn hold(&mut self, key: BatchKey, batch: IncomingBatch) {
+    async fn commit(&self, fingerprint: &str, batch: IncomingBatch) -> Option<Vec<PathBuf>> {
+        let result = batch.commit().await;
+        result
+            .inspect_err(|e| self.report_failure(fingerprint, e))
+            .ok()
+    }
+
+    fn hold(&mut self, id: u64, fingerprint: String, batch: IncomingBatch) {
         let files = batch.file_names();
         log::info!(
-            "holding {} file(s) from {} pending user approval",
+            "holding {} file(s) from {fingerprint} pending user approval",
             files.len(),
-            key.fingerprint
         );
         let _ = self.events.send(ShareEvent::IncomingFilesPending {
-            fingerprint: key.fingerprint.clone(),
-            batch: key.batch,
+            fingerprint: fingerprint.clone(),
+            batch: id,
             files,
             total_bytes: batch.total_bytes(),
         });
-        let since = Instant::now();
-        if let Some(old) = self.held.insert(key, HeldBatch { batch, since }) {
-            old.batch.abort().await;
-        }
+        let held = HeldBatch {
+            fingerprint,
+            batch,
+            since: Instant::now(),
+        };
+        self.held.insert(id, held);
     }
 
     /// Accept or decline a held batch. Returns the final paths if it was accepted.
     pub async fn respond(
         &mut self,
         fingerprint: String,
-        batch: u64,
+        id: u64,
         accept: bool,
     ) -> Option<Vec<PathBuf>> {
-        let key = BatchKey { fingerprint, batch };
-        let Some(held) = self.held.remove(&key) else {
-            log::debug!("response for unknown or expired file offer: {key:?}");
+        if self.held.get(&id).map(|h| &h.fingerprint) != Some(&fingerprint) {
+            log::debug!("response for unknown or expired file offer {id} from {fingerprint}");
             return None;
-        };
+        }
+        let HeldBatch { batch, .. } = self.held.remove(&id)?;
         if !accept {
-            log::info!("declined file offer {batch} from {}", key.fingerprint);
-            held.batch.abort().await;
+            log::info!("declined file offer {id} from {fingerprint}");
+            batch.abort().await;
             return None;
         }
-        match held.batch.commit().await {
-            Ok(paths) => Some(paths),
-            Err(e) => {
-                log::warn!(
-                    "could not save accepted files from {}: {e}",
-                    key.fingerprint
-                );
-                None
-            }
-        }
+        self.commit(&fingerprint, batch).await
     }
 
-    /// The batches waiting for an answer, in a stable order.
+    /// The batches waiting for an answer, oldest first.
     pub fn held_offers(&self) -> Vec<HeldOffer> {
-        let mut held: Vec<_> = self.held.iter().collect();
-        held.sort_by_key(|(key, _)| *key);
-        held.into_iter()
-            .map(|(key, HeldBatch { batch, .. })| HeldOffer {
-                fingerprint: key.fingerprint.clone(),
-                batch: key.batch,
-                files: batch.file_names(),
-                total_bytes: batch.total_bytes(),
+        self.held
+            .iter()
+            .map(|(id, held)| HeldOffer {
+                fingerprint: held.fingerprint.clone(),
+                batch: *id,
+                files: held.batch.file_names(),
+                total_bytes: held.batch.total_bytes(),
             })
             .collect()
     }
 
     /// Delete held batches that the user has not answered in time.
     pub async fn expire_held(&mut self, now: Instant) {
-        self.drop_held(FileOfferExpiredReason::TimedOut, |_, held| {
+        self.drop_held(FileOfferExpiredReason::TimedOut, |held| {
             now.duration_since(held.since) >= HELD_BATCH_TTL
         })
         .await;
@@ -273,10 +268,19 @@ impl IncomingFiles {
 
     /// Delete everything received from a disconnected peer that is not committed.
     pub async fn abort_from(&mut self, fingerprint: &str) {
-        self.assemblers
-            .retain(|key, _| key.fingerprint != fingerprint);
-        self.drop_held(FileOfferExpiredReason::PeerDisconnected, |key, _| {
-            key.fingerprint == fingerprint
+        let mut interrupted = false;
+        self.assemblers.retain(|key, assembler| {
+            let keep = key.fingerprint != fingerprint;
+            // a task that has stopped reports its own failure
+            interrupted |= !keep && !assembler.tx.is_closed();
+            keep
+        });
+        if interrupted {
+            let reason = "the connection was lost before all of them had arrived";
+            self.report_failure(fingerprint, &TransferError::rejected(reason));
+        }
+        self.drop_held(FileOfferExpiredReason::PeerDisconnected, |held| {
+            held.fingerprint == fingerprint
         })
         .await;
     }
@@ -284,7 +288,7 @@ impl IncomingFiles {
     /// Delete everything that is not committed.
     pub async fn abort_all(&mut self) {
         self.assemblers.clear();
-        for (_, held) in self.held.drain() {
+        for held in std::mem::take(&mut self.held).into_values() {
             held.batch.abort().await;
         }
     }
@@ -293,23 +297,19 @@ impl IncomingFiles {
     async fn drop_held(
         &mut self,
         reason: FileOfferExpiredReason,
-        matches: impl Fn(&BatchKey, &HeldBatch) -> bool,
+        matches: impl Fn(&HeldBatch) -> bool,
     ) {
-        let keys: Vec<_> = self
-            .held
-            .iter()
-            .filter(|(key, held)| matches(key, held))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in keys {
-            let Some(held) = self.held.remove(&key) else {
-                continue;
-            };
-            log::info!("discarding held file offer ({reason:?}): {key:?}");
+        let (dropped, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(_, held)| matches(held));
+        self.held = kept;
+        for (id, held) in dropped {
+            let fingerprint = held.fingerprint;
+            log::info!("discarding file offer {id} from {fingerprint} ({reason:?})");
             held.batch.abort().await;
             let _ = self.events.send(ShareEvent::FileOfferExpired {
-                fingerprint: key.fingerprint,
-                batch: key.batch,
+                fingerprint,
+                batch: id,
                 reason,
             });
         }
@@ -400,6 +400,22 @@ mod tests {
         async fn next_event(&mut self) -> ShareEvent {
             self.events.recv().await.unwrap()
         }
+
+        /// The reason of the next event, which must be a failed transfer.
+        async fn next_failure(&mut self) -> String {
+            match self.next_event().await {
+                ShareEvent::FilesReceiveFailed { reason, .. } => reason,
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
+
+        /// The id of the next event, which must be a question to the user.
+        async fn next_offer(&mut self) -> u64 {
+            match self.next_event().await {
+                ShareEvent::IncomingFilesPending { batch, .. } => batch,
+                event => panic!("unexpected event: {event:?}"),
+            }
+        }
     }
 
     async fn run(test: impl Future<Output = ()>) {
@@ -464,7 +480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_batch_is_deleted() {
+    async fn rejected_batch_is_deleted_and_reported() {
         run(async {
             let mut t = Fixture::new(false);
             t.offer(1).await;
@@ -472,12 +488,47 @@ mod tests {
             let report = t.next_report().await;
             assert!(t.incoming.handle_report(report).await.is_none());
             assert!(t.dir.is_empty());
+            assert!(t.next_failure().await.contains("could not read"));
         })
         .await;
     }
 
     #[tokio::test]
-    async fn interrupted_batch_is_deleted() {
+    async fn refused_offer_is_reported() {
+        run(async {
+            let mut t = Fixture::new(false);
+            let files = [FileMeta {
+                name: "a.bin".into(),
+                size: u64::MAX,
+            }];
+            t.incoming.offer(PEER, 1, &files).await;
+            assert!(t.next_failure().await.contains("larger than 8 GiB"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failure_to_save_files_is_reported() {
+        run(async {
+            let mut t = Fixture::new(true);
+            t.offer(1).await;
+            std::fs::remove_dir_all(&*t.dir).unwrap();
+            t.finish(1).await;
+            let report = t.next_report().await;
+            assert!(t.incoming.handle_report(report).await.is_none());
+            assert!(t.next_failure().await.contains("could not be saved"));
+
+            t.receive(2).await;
+            let offer = t.next_offer().await;
+            std::fs::remove_dir_all(&*t.dir).unwrap();
+            assert!(t.incoming.respond(PEER.into(), offer, true).await.is_none());
+            assert!(t.next_failure().await.contains("could not be saved"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_batch_is_deleted_and_reported() {
         run(async {
             let mut t = Fixture::new(false);
             t.offer(1).await;
@@ -485,32 +536,45 @@ mod tests {
             assert!(!t.dir.is_empty());
             t.incoming.abort_from(PEER).await;
             t.dir.wait_until_empty().await;
+            assert!(t.next_failure().await.contains("connection was lost"));
         })
         .await;
     }
 
     #[tokio::test]
-    async fn report_of_a_replaced_batch_is_ignored() {
+    async fn offer_with_the_number_of_an_unfinished_batch_is_refused() {
         run(async {
             let mut t = Fixture::new(false);
-            // both reports are handled only after the peer has reused the batch id
+            t.offer(1).await;
+            t.offer(1).await;
+            assert!(t.next_failure().await.contains("mixed up"));
+
+            t.finish(1).await;
+            let report = t.next_report().await;
+            assert!(t.incoming.handle_report(report).await.is_some());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn late_reports_do_not_affect_a_later_batch_with_the_same_number() {
+        run(async {
+            let mut t = Fixture::new(false);
             t.offer(1).await;
             t.finish(1).await;
             let complete = t.next_report().await;
             t.offer(1).await;
             t.incoming.chunk(PEER, 1, 0, b"too long".into()).await;
             let failed = t.next_report().await;
+            t.incoming.end(PEER, 1, vec![]).await;
             t.offer(1).await;
 
-            assert!(t.incoming.handle_report(complete).await.is_none());
+            assert!(t.incoming.handle_report(complete).await.is_some());
             assert!(t.incoming.handle_report(failed).await.is_none());
 
             t.finish(1).await;
             let report = t.next_report().await;
-            let paths = t.incoming.handle_report(report).await.unwrap();
-            assert_eq!(std::fs::read(&paths[0]).unwrap(), b"data");
-            let entries = std::fs::read_dir(&*t.dir).unwrap().count();
-            assert_eq!(entries, 1, "only the last batch must remain");
+            assert!(t.incoming.handle_report(report).await.is_some());
         })
         .await;
     }
@@ -531,24 +595,44 @@ mod tests {
     async fn held_batch_waits_for_the_answer() {
         run(async {
             let mut t = Fixture::new(true);
-            assert!(t.receive(1).await.is_none());
-            assert!(t.receive(2).await.is_none());
-            assert!(matches!(
-                t.next_event().await,
-                ShareEvent::IncomingFilesPending {
-                    batch: 1,
-                    total_bytes: 4,
-                    ..
-                }
-            ));
-            let offers: Vec<_> = t.incoming.held_offers().iter().map(|o| o.batch).collect();
-            assert_eq!(offers, [1, 2]);
+            assert!(t.receive(7).await.is_none());
+            assert!(t.receive(8).await.is_none());
+            let first = t.next_offer().await;
+            let second = t.next_offer().await;
+            let offers = t.incoming.held_offers();
+            assert_eq!(offers.len(), 2);
+            assert_eq!((offers[0].batch, offers[0].total_bytes), (first, 4));
+            assert_eq!(offers[1].batch, second);
 
-            assert!(t.incoming.respond(PEER.into(), 1, false).await.is_none());
-            assert!(!t.dir.join("batch-1").exists());
-            let paths = t.incoming.respond(PEER.into(), 2, true).await.unwrap();
+            let mut answer =
+                async |peer: &str, id, accept| t.incoming.respond(peer.into(), id, accept).await;
+            assert!(answer(PEER, first, false).await.is_none());
+            assert!(!t.dir.join("batch-7").exists());
+            assert!(answer("someone else", second, true).await.is_none());
+            let paths = answer(PEER, second, true).await.unwrap();
             assert_eq!(std::fs::read(&paths[0]).unwrap(), b"data");
-            assert!(t.incoming.respond(PEER.into(), 2, true).await.is_none());
+            assert!(answer(PEER, second, true).await.is_none());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn answer_applies_to_the_files_that_were_shown() {
+        run(async {
+            let mut t = Fixture::new(true);
+            t.receive(1).await;
+            let shown = t.next_offer().await;
+            let others = [FileMeta {
+                name: "other.bin".into(),
+                size: 4,
+            }];
+            t.incoming.offer(PEER, 1, &others).await;
+            t.finish(1).await;
+            let report = t.next_report().await;
+            t.incoming.handle_report(report).await;
+
+            let paths = t.incoming.respond(PEER.into(), shown, true).await.unwrap();
+            assert_eq!(paths[0].file_name().unwrap(), "a.bin");
         })
         .await;
     }
@@ -558,7 +642,7 @@ mod tests {
         run(async {
             let mut t = Fixture::new(true);
             t.receive(7).await;
-            t.next_event().await;
+            let offer = t.next_offer().await;
 
             t.incoming.expire_held(Instant::now()).await;
             assert_eq!(t.incoming.held.len(), 1);
@@ -570,10 +654,10 @@ mod tests {
             assert!(matches!(
                 t.next_event().await,
                 ShareEvent::FileOfferExpired {
-                    batch: 7,
+                    batch,
                     reason: FileOfferExpiredReason::TimedOut,
                     ..
-                }
+                } if batch == offer
             ));
         })
         .await;
@@ -584,7 +668,7 @@ mod tests {
         run(async {
             let mut t = Fixture::new(true);
             t.receive(1).await;
-            t.next_event().await;
+            let offer = t.next_offer().await;
 
             t.incoming.abort_from("someone else").await;
             assert_eq!(t.incoming.held.len(), 1);
@@ -594,10 +678,10 @@ mod tests {
             assert!(matches!(
                 t.next_event().await,
                 ShareEvent::FileOfferExpired {
-                    batch: 1,
+                    batch,
                     reason: FileOfferExpiredReason::PeerDisconnected,
                     ..
-                }
+                } if batch == offer
             ));
         })
         .await;

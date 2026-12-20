@@ -15,7 +15,7 @@ use mousehole_ipc::{ClientConfig, ClientHandle, ClientState, FrontendRequest};
 
 use super::Window;
 use crate::{
-    client_object::{ClientObject, peer_commit_to_string},
+    client_object::{ClientObject, commit_to_string},
     client_row::ClientRow,
     layout::{self, LayoutClient},
     layout_grid::LayoutGrid,
@@ -186,7 +186,7 @@ impl Window {
         client: ClientConfig,
         state: ClientState,
     ) {
-        let (connected, controllable) = (state.data_connected, state.alive);
+        let (connected, controllable) = (state.data_connected, state.alive == Some(true));
         self.clients()
             .append(&ClientObject::new(handle, client, state));
         if let Some(row) = self.row_by_handle(handle) {
@@ -230,7 +230,7 @@ impl Window {
         };
         row.set_active(state.active);
         row.set_connection_state(state.data_connected);
-        row.set_controllable_state(state.alive);
+        row.set_controllable_state(state.alive == Some(true));
         #[cfg(target_os = "macos")]
         self.track_connected(handle, state.data_connected);
 
@@ -242,7 +242,7 @@ impl Window {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
         );
-        client.set_property("peer-commit", peer_commit_to_string(state.peer_commit));
+        client.set_property("peer-commit", commit_to_string(state.peer_commit));
         row.refresh_version_status();
     }
 

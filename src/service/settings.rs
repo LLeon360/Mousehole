@@ -28,6 +28,7 @@ impl Service {
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
+                fingerprint: c.fingerprint,
             })
             .collect();
         self.config.set_clients(clients);

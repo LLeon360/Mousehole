@@ -192,7 +192,6 @@ impl InputEmulation {
             Backend::Windows,
             #[cfg(target_os = "macos")]
             Backend::MacOs,
-            Backend::Dummy,
         ] {
             match Self::with_backend(backend).await {
                 Ok(b) => {

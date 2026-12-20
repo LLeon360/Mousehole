@@ -1,5 +1,10 @@
 //! Dialogs for authorizing another computer, by pairing code or by fingerprint.
+//!
+//! Only one of them is open at a time, and only the user can replace it by another one. Any
+//! computer on the network can ask for authorization at any moment. If its dialog took the place
+//! of the open one, a click could authorize a stranger.
 
+use std::cell::Cell;
 use std::net::{IpAddr, SocketAddr};
 
 use super::Window;
@@ -14,21 +19,38 @@ use gtk::{
 };
 use mousehole_ipc::{FrontendRequest, sas::sas_code};
 
+pub struct OpenDialog {
+    window: gtk::Window,
+    /// The computer it is about, or `None` if the user enters its fingerprint.
+    fingerprint: Option<String>,
+    /// The user was told that another computer wants to connect too. Once is enough, because
+    /// someone could send any number of requests.
+    mentioned_others: Cell<bool>,
+}
+
 impl Window {
     /// A computer we have not authorized tried to connect. Offers to authorize it
     /// after comparing the code it shows, or its fingerprint.
     pub(crate) fn request_authorization(&self, fingerprint: &str) {
+        let name = self.computer_name(fingerprint);
+        if let Some(open) = &*self.imp().pairing_dialog.borrow() {
+            // The dialog may show the code that the other computer asks for, so it stays open for
+            // a request from the same computer too.
+            let same = open.fingerprint.as_deref() == Some(fingerprint);
+            if !same && !open.mentioned_others.replace(true) {
+                self.show_toast(&format!(
+                    "\u{201c}{name}\u{201d} wants to connect too. Finish or close the open \
+                     dialog, then try again from there."
+                ));
+            }
+            return;
+        }
         let Some(genuine) = self.pairing_code(fingerprint) else {
             self.request_authorization_manual(fingerprint);
             return;
         };
-        let title = "Connection request";
-        if self.is_dialog_open(title, fingerprint) {
-            return;
-        }
-        let name = self.computer_name(fingerprint);
 
-        let dialog = self.open_dialog(title, fingerprint);
+        let dialog = self.open_dialog("Connection request", fingerprint);
         dialog.heading(&format!("\u{201c}{name}\u{201d} wants to connect"));
         dialog.body(
             "If that computer is showing a 6-digit code, select the same code here. \
@@ -67,6 +89,15 @@ impl Window {
         fingerprint: String,
         addr: SocketAddr,
     ) {
+        if let Some(open) = &*self.imp().pairing_dialog.borrow() {
+            if open.fingerprint.as_ref() != Some(&fingerprint) {
+                self.show_toast(&format!(
+                    "Not connected to \u{201c}{name}\u{201d}, because you have not authorized \
+                     it. Choose Pair or Authorize on the Connections page."
+                ));
+            }
+            return;
+        }
         let dialog = self.open_dialog("Computer not authorized", &fingerprint);
         dialog.heading(&format!("Not connected to \u{201c}{name}\u{201d}"));
         dialog.body(&format!(
@@ -145,8 +176,9 @@ impl Window {
         code_label.set_margin_bottom(6);
         dialog.content.append(&code_label);
         dialog.body(
-            "Confirm here once you have selected it. If that computer does not ask, it \
-             has probably authorized this one already: compare fingerprints instead.",
+            "Confirm here once you have selected it. If that computer shows this code too \
+             instead of asking for it, confirm on both. If it shows nothing, it has probably \
+             authorized this one already: compare fingerprints instead.",
         );
         let confirm = dialog.button("Confirm", {
             let fingerprint = fingerprint.to_owned();
@@ -169,20 +201,34 @@ impl Window {
         (!own.is_empty()).then(|| sas_code(&own, fingerprint))
     }
 
-    fn is_dialog_open(&self, title: &str, fingerprint: &str) -> bool {
-        self.imp()
-            .pairing_window
-            .borrow()
-            .as_ref()
-            .is_some_and(|(w, fp)| fp == fingerprint && w.title().as_deref() == Some(title))
+    /// Remember `window` as the open dialog until it is closed, and close the previous one.
+    fn set_open_dialog(&self, window: &impl IsA<gtk::Window>, fingerprint: Option<&str>) {
+        let window = window.upcast_ref::<gtk::Window>();
+        let previous = self.imp().pairing_dialog.replace(Some(OpenDialog {
+            window: window.clone(),
+            fingerprint: fingerprint.map(str::to_owned),
+            mentioned_others: Cell::new(false),
+        }));
+        if let Some(previous) = previous {
+            previous.window.close();
+        }
+        window.connect_close_request(clone!(
+            #[weak(rename_to = parent)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |w| {
+                let mut slot = parent.imp().pairing_dialog.borrow_mut();
+                if slot.as_ref().is_some_and(|open| open.window == *w) {
+                    slot.take();
+                }
+                glib::Propagation::Proceed
+            }
+        ));
     }
 
-    /// Open an empty dialog about `fingerprint`, replacing the one already open.
+    /// Open an empty dialog about `fingerprint`.
     fn open_dialog(&self, title: &str, fingerprint: &str) -> Dialog {
-        let previous = self.imp().pairing_window.take();
-        if let Some((window, _)) = previous {
-            window.close();
-        }
         let content = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
@@ -199,22 +245,7 @@ impl Window {
             .transient_for(self)
             .child(&content)
             .build();
-        self.imp()
-            .pairing_window
-            .replace(Some((window.clone(), fingerprint.to_owned())));
-        window.connect_close_request(clone!(
-            #[weak(rename_to = parent)]
-            self,
-            #[upgrade_or]
-            glib::Propagation::Proceed,
-            move |w| {
-                let mut slot = parent.imp().pairing_window.borrow_mut();
-                if slot.as_ref().is_some_and(|(open, _)| open == w) {
-                    slot.take();
-                }
-                glib::Propagation::Proceed
-            }
-        ));
+        self.set_open_dialog(&window, Some(fingerprint));
         Dialog {
             parent: self.clone(),
             window,
@@ -224,8 +255,9 @@ impl Window {
 
     /// Let the user authorize a computer by fingerprint: the given one, or one to paste.
     pub(super) fn open_fingerprint_dialog(&self, fingerprint: Option<String>) {
-        let window = FingerprintWindow::new(fingerprint);
+        let window = FingerprintWindow::new(fingerprint.clone());
         window.set_transient_for(Some(self));
+        self.set_open_dialog(&window, fingerprint.as_deref());
         window.connect_closure(
             "confirm-clicked",
             false,
@@ -242,11 +274,9 @@ impl Window {
     }
 
     fn request_authorization_manual(&self, fingerprint: &str) {
-        if let Some(w) = self.imp().authorization_window.take() {
-            w.close();
-        }
         let window = AuthorizationWindow::new(fingerprint);
         window.set_transient_for(Some(self));
+        self.set_open_dialog(&window, Some(fingerprint));
         window.connect_closure(
             "confirm-clicked",
             false,
@@ -267,7 +297,6 @@ impl Window {
             }),
         );
         window.present();
-        self.imp().authorization_window.replace(Some(window));
     }
 }
 

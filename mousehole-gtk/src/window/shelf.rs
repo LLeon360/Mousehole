@@ -18,7 +18,6 @@ impl Window {
         self.request(FrontendRequest::ShelfClear);
     }
 
-    /// Show `items`, which the daemon sends newest first.
     pub(super) fn update_shelf(&self, items: Vec<ShelfItem>) {
         let list = self.imp().shelf_list.get();
         clear_list(&list);

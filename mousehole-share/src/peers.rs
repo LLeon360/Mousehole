@@ -111,14 +111,14 @@ impl Peers {
             let settled = now.duration_since(peer.since) >= DEDUP_GRACE;
             let ours = &self.our_fingerprint;
             if settled || keep_existing(ours, &fingerprint, dialed, peer.dialed) {
-                log::debug!("dropping duplicate data-plane connection to {fingerprint}");
+                log::debug!("dropping duplicate data connection to {fingerprint}");
                 // remember the address, or it would be dialed again although the peer is connected
                 peer.dial_addr = peer.dial_addr.or(dial_addr);
                 self.by_fingerprint
                     .extend(existing.map(|p| (fingerprint, p)));
                 return false;
             }
-            log::debug!("replacing data-plane connection to {fingerprint}");
+            log::debug!("replacing data connection to {fingerprint}");
         }
 
         let (control, control_rx) = mpsc::channel(CONTROL_QUEUE_BOUND);
@@ -288,7 +288,7 @@ async fn write_messages(
         match protocol::write_frame(&mut write, &msg).await {
             Ok(()) => {}
             Err(FrameError::Io(e)) => {
-                log::debug!("data-plane write error: {e}");
+                log::debug!("sending on a data connection failed: {e}");
                 return;
             }
             // nothing has been written, so the connection is still usable
@@ -315,7 +315,7 @@ async fn read_messages(
                 continue;
             }
             Err(e) => {
-                log::debug!("data-plane connection to {fingerprint} closed: {e}");
+                log::debug!("data connection to {fingerprint} closed: {e}");
                 None
             }
         };
@@ -500,14 +500,14 @@ mod tests {
             peers.register(conn, true, start);
             let (conn, _remote) = duplex_connection("alive");
             peers.register(conn, true, start);
-            let (mut conn, mut old_build) = duplex_connection("old build");
+            let (mut conn, mut no_heartbeat) = duplex_connection("no heartbeat");
             conn.heartbeat = false;
             peers.register(conn, true, start);
 
             peers.ping();
             peers.broadcast(text("after the ping"));
             assert_eq!(read(&mut remote).await, Some(DataMsg::Ping));
-            assert_eq!(read(&mut old_build).await, Some(text("after the ping")));
+            assert_eq!(read(&mut no_heartbeat).await, Some(text("after the ping")));
 
             let later = start + HEARTBEAT_TIMEOUT + Duration::from_secs(1);
             assert!(peers.message_received("alive", 1, later));

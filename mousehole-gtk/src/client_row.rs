@@ -1,4 +1,5 @@
 mod imp;
+mod pending_edit;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -108,22 +109,42 @@ impl ClientRow {
         self.imp().set_controllable_state(controllable);
     }
 
-    /// Show whether the other computer runs the same version. Different versions can still
-    /// be used together.
+    /// Say so if the other computer runs a different version.
     pub fn refresh_version_status(&self) {
-        let local = crate::local_commit_str();
-        let (class, text) = match self.imp().client().peer_commit() {
-            None => ("peer-unknown", "Version not known yet".to_string()),
-            Some(peer) if peer == local => ("peer-match", format!("Same version ({peer})")),
-            Some(peer) => (
-                "peer-mismatch",
-                format!("Different version: {peer}. This computer has {local}."),
-            ),
-        };
-        for old in ["peer-unknown", "peer-match", "peer-mismatch"] {
-            self.remove_css_class(old);
+        let note = version_note(self.imp().client().peer_commit(), crate::local_commit());
+        if note.is_some() {
+            self.add_css_class("peer-mismatch");
+        } else {
+            self.remove_css_class("peer-mismatch");
         }
-        self.add_css_class(class);
-        self.set_subtitle(&text);
+        self.set_subtitle(&note.unwrap_or_default());
+    }
+}
+
+fn version_note(peer: Option<String>, local: Option<String>) -> Option<String> {
+    let (peer, local) = (peer?, local?);
+    (peer != local).then(|| {
+        format!(
+            "Different version: {peer} there, {local} here. If something does not work, \
+             install the same version on both."
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client_object::commit_to_string;
+
+    #[test]
+    fn only_known_and_different_versions_are_mentioned() {
+        let commit = |commit: &[u8; 8]| commit_to_string(Some(*commit));
+        let note = version_note(commit(b"c3b5d20f"), commit(b"71f108b0")).unwrap();
+        assert!(note.contains("c3b5d20f") && note.contains("71f108b0"));
+
+        assert_eq!(version_note(commit(b"c3b5d20f"), commit(b"c3b5d20f")), None);
+        assert_eq!(version_note(None, commit(b"c3b5d20f")), None);
+        assert_eq!(version_note(commit(b"????????"), commit(b"c3b5d20f")), None);
+        assert_eq!(version_note(commit(b"c3b5d20f"), commit(b"????????")), None);
     }
 }

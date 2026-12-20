@@ -114,7 +114,7 @@ impl DnsTask {
 }
 
 /// Look up `hostname` the way the operating system does, which includes the hosts file and
-/// `.local` names. A DNS library would only ask a DNS server.
+/// `.local` names.
 async fn resolve_hostname(hostname: &str) -> io::Result<Vec<IpAddr>> {
     // the port is required but has no effect on the addresses
     let addrs = lookup_host((hostname, 0)).await?;

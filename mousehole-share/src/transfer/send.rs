@@ -10,6 +10,7 @@ use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::task::spawn_local;
 
+use super::batch::check_limits;
 use crate::manager::ShareEvent;
 use crate::peers::MessageQueue;
 use crate::protocol::{DataMsg, FILE_CHUNK_SIZE, FileHash, FileMeta};
@@ -41,7 +42,9 @@ pub fn spawn_send(
         })
         .await;
         let event = match result {
-            Ok(0) => ShareEvent::FilesSendFailed("none of the files could be read".into()),
+            Ok(0) => {
+                ShareEvent::FilesSendFailed("no file could be read. Folders cannot be sent.".into())
+            }
             Ok(count) => ShareEvent::FilesSent { count },
             Err(e) => ShareEvent::FilesSendFailed(e.to_string()),
         };
@@ -60,14 +63,17 @@ async fn stream_files(
     if files.is_empty() {
         return Ok(0);
     }
+    let (paths, files): (Vec<&Path>, Vec<FileMeta>) = files.into_iter().unzip();
+    // the receiver would refuse the offer and cannot tell us
+    check_limits(&files).map_err(io::Error::other)?;
     emit(DataMsg::FileOffer {
         batch,
-        files: files.iter().map(|(_, meta)| meta.clone()).collect(),
+        files: files.clone(),
     })
     .await?;
 
     let mut hashes = Vec::with_capacity(files.len());
-    for (index, (path, meta)) in files.iter().enumerate() {
+    for (index, (path, meta)) in paths.into_iter().zip(&files).enumerate() {
         match stream_file(batch, index as u32, path, meta.size, &mut emit).await {
             Ok(hash) => hashes.push(hash),
             Err(e) => {
@@ -190,6 +196,23 @@ pub mod tests {
         let (result, messages) = stream_while_changing(path, b"1234567").await;
         assert_eq!(result.unwrap(), 1);
         assert_eq!(sent_bytes(&messages), 5);
+    }
+
+    #[tokio::test]
+    async fn more_than_the_receiver_accepts_is_not_sent() {
+        let dir = TestDir::new();
+        let path = dir.file("large.bin", b"");
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        // the file has a size but takes no space on disk
+        file.set_len(9 << 30).unwrap();
+        let mut messages = 0;
+        let result = stream_files(0, &[path], async |_| {
+            messages += 1;
+            Ok(())
+        })
+        .await;
+        assert!(result.unwrap_err().to_string().contains("8 GiB"));
+        assert_eq!(messages, 0);
     }
 
     #[tokio::test]

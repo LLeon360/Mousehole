@@ -56,6 +56,12 @@
         <attribute name="action">window.close</attribute>
       </item>
     </section>
+    <section>
+      <item>
+        <attribute name="label" translatable="yes">_About Mousehole</attribute>
+        <attribute name="action">win.about</attribute>
+      </item>
+    </section>
   </menu>
   <template class="MouseholeWindow" parent="AdwApplicationWindow">
     <property name="width-request">600</property>
@@ -229,7 +235,7 @@
                                         <child>
                                           <object class="AdwActionRow" id="capture_status_row">
                                             <property name="title" translatable="yes">Input capture is off</property>
-                                            <property name="subtitle" translatable="yes">Needed to control other computers and to be controlled by them</property>
+                                            <property name="subtitle" translatable="yes">Needed to control other computers, and to move the mouse back over the screen edge when one of them controls this computer</property>
                                             <property name="icon-name">dialog-warning-symbolic</property>
                                             <child>
                                               <object class="GtkButton" id="input_capture_button">
@@ -518,7 +524,7 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                     <child>
                                       <object class="AdwPreferencesGroup">
                                         <property name="title" translatable="yes">Received files</property>
-                                        <property name="description" translatable="yes">Files sent to this computer. They are saved in ~/Downloads/Mousehole.</property>
+                                        <property name="description" translatable="yes">Files sent to this computer. They are saved in the folder Mousehole in your download folder.</property>
                                         <property name="header-suffix">
                                           <object class="GtkBox">
                                             <property name="spacing">6</property>

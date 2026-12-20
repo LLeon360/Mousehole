@@ -64,7 +64,6 @@ pub enum ServiceError {
 }
 
 pub struct Service {
-    /// configuration
     config: Config,
     /// input capture
     capture: Capture,
@@ -76,6 +75,8 @@ pub struct Service {
     resolver: DnsResolver,
     /// finds other computers on the local network
     discovery: Discovery,
+    /// computers found by `discovery`, by fingerprint
+    discovered: HashMap<String, pairing::DiscoveredPeer>,
     /// frontend listener
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
@@ -103,9 +104,9 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
-    /// addresses of the connected data-plane peers, by certificate fingerprint
+    /// addresses of the peers with a data connection, by certificate fingerprint
     share_peers: HashMap<String, IpAddr>,
-    /// the data-plane addresses being dialed for each active client
+    /// the addresses being dialed for a data connection for each active client
     share_dialed: HashMap<ClientHandle, HashSet<SocketAddr>>,
     /// when a peer last made this computer lock its screen
     last_peer_lock: Option<Instant>,
@@ -117,10 +118,10 @@ pub struct Service {
     alive_rx: Receiver<ClientHandle>,
     /// connections to clients that could not be established
     connect_failures: Receiver<ConnectFailure>,
-    /// unauthorized peers the user has been told about, by client and certificate.
+    /// rejected certificates the user has been told about, with the client they were found at.
     /// Crossing to such a client is attempted again at every edge hit, which must
     /// not bring the message back each time.
-    reported_unauthorized: HashSet<(ClientHandle, String)>,
+    reported_certificates: HashSet<(ClientHandle, String)>,
 }
 
 impl Service {
@@ -199,6 +200,7 @@ impl Service {
             frontend_listener,
             resolver,
             discovery,
+            discovered: Default::default(),
             authorized_keys,
             public_key_fingerprint,
             cert,
@@ -219,7 +221,7 @@ impl Service {
             share_dialed: Default::default(),
             alive_rx,
             connect_failures,
-            reported_unauthorized: Default::default(),
+            reported_certificates: Default::default(),
         };
         Ok(service)
     }
@@ -229,6 +231,11 @@ impl Service {
 
         let mut resolve_retry = tokio::time::interval(RESOLVE_RETRY_INTERVAL);
         resolve_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Waited for across all iterations, because a signal that arrives while an event is handled
+        // would be lost otherwise.
+        let termination = termination_signal();
+        tokio::pin!(termination);
 
         loop {
             tokio::select! {
@@ -245,7 +252,7 @@ impl Service {
                     self.handle_connect_failure(failure.expect("channel closed"))
                 }
                 _ = self.config.changed() => self.handle_config_change(),
-                r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
+                r = &mut termination => break r?,
             }
         }
 
@@ -258,7 +265,7 @@ impl Service {
         self.resolver.terminate().await;
         log::debug!("terminating mDNS discovery ...");
         self.discovery.terminate();
-        log::debug!("terminating data-plane ...");
+        log::debug!("closing the data connections ...");
         self.share.terminate().await;
 
         Ok(())
@@ -310,7 +317,7 @@ impl Service {
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => {
                 // a window that was just opened has not shown the message yet
-                self.reported_unauthorized.clear();
+                self.reported_certificates.clear();
                 self.sync_frontend()
             }
             FrontendRequest::RemoveAuthorizedKey(key) => {
@@ -326,7 +333,7 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
-            FrontendRequest::SendFiles(paths) => self.share.send_files(paths),
+            FrontendRequest::SendFiles(paths) => self.send_files(paths),
             FrontendRequest::SendFilesTo(handle, paths) => self.send_files_to(handle, paths),
             FrontendRequest::SetSwitchingEnabled(enabled) => self.set_switching_enabled(enabled),
             FrontendRequest::RespondToFileOffer {
@@ -339,7 +346,7 @@ impl Service {
             FrontendRequest::CopyFilesToClipboard(paths) => {
                 self.share.copy_files_to_clipboard(paths)
             }
-            FrontendRequest::SendClipboardFiles => self.share.send_clipboard_files(None),
+            FrontendRequest::SendClipboardFiles => self.send_clipboard_files(),
             FrontendRequest::SendClipboardFilesTo(handle) => self.send_clipboard_files_to(handle),
             FrontendRequest::SetClipboardAutoSync(auto) => self.set_clipboard_auto_sync(auto),
             FrontendRequest::SyncClipboard => self.share.sync_clipboard_now(),
@@ -397,4 +404,21 @@ impl Service {
         let clients = self.client_manager.get_client_states();
         self.notify_frontend(FrontendEvent::Enumerate(clients));
     }
+}
+
+/// Wait until the daemon is asked to stop by Ctrl+C or, on Unix, by the window that started it or the
+/// service manager. It then releases the keys held on other computers before it exits. On Windows the
+/// window ends the daemon at once, and other computers release the keys when its connection is lost.
+async fn termination_signal() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = signal::ctrl_c() => r,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    signal::ctrl_c().await
 }

@@ -3,6 +3,7 @@ name = "mousehole-ipc"
 description = "Channel between the Mousehole daemon and its window and command line"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
