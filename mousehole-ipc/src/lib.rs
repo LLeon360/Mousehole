@@ -22,9 +22,7 @@ pub use client::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, POINTER_SPEED_RANGE, Position,
     PositionParseError,
 };
-pub use connect::{
-    FrontendEventReader, FrontendRequestWriter, connect, is_service_running, try_connect,
-};
+pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, is_service_running};
 pub use connect_async::{AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async};
 pub use error::{ConnectionError, IpcError, IpcListenerCreationError};
 pub use fingerprint::parse_fingerprint;

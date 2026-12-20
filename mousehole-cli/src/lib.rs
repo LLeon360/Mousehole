@@ -5,8 +5,8 @@ use std::{path::PathBuf, time::Duration};
 use thiserror::Error;
 
 use mousehole_ipc::{
-    ClientConfig, ClientHandle, ClientState, ConnectionError, FileOffer, FrontendEvent,
-    FrontendRequest, IpcError, ShelfItem,
+    ClientConfig, ClientHandle, ClientState, ConnectionError, FrontendEvent, FrontendRequest,
+    IpcError,
 };
 
 mod args;
@@ -33,6 +33,18 @@ pub enum CliError {
     NoResponse,
     #[error("there is no client with id {0}. `mousehole cli list` shows all clients")]
     NoSuchClient(ClientHandle),
+    #[error("there is no entry with id {0} on the shelf. `mousehole cli shelf list` shows all")]
+    NoSuchShelfItem(u64),
+    #[error(
+        "no files with batch {batch} from {fingerprint} are waiting. They are deleted if nobody \
+         accepts them in time. `mousehole cli accept-files list` shows all"
+    )]
+    NoSuchFileOffer { fingerprint: String, batch: u64 },
+    #[error(
+        "that is the fingerprint of this computer. Enter the one that \
+         `mousehole cli fingerprint` shows on the other computer"
+    )]
+    OwnFingerprint,
     #[error("no computer with the fingerprint {0} is authorized")]
     NotAuthorized(String),
     #[error("cannot send `{path}`: {source}")]
@@ -90,19 +102,18 @@ async fn execute(command: DaemonCommand) -> Result<(), CliError> {
         DaemonCommand::EnableCapture => FrontendRequest::EnableCapture,
         DaemonCommand::EnableEmulation => FrontendRequest::EnableEmulation,
         DaemonCommand::Fingerprint => {
-            let fingerprint = daemon
-                .reply(|event| match event {
-                    FrontendEvent::PublicKeyFingerprint(fingerprint) => Some(fingerprint),
-                    _ => None,
-                })
-                .await?;
-            println!("{fingerprint}");
+            println!("{}", daemon.own_fingerprint().await?);
             return Ok(());
         }
         DaemonCommand::AuthorizeKey {
             description,
             sha256_fingerprint,
-        } => FrontendRequest::AuthorizeKey(description, sha256_fingerprint),
+        } => {
+            if sha256_fingerprint == daemon.own_fingerprint().await? {
+                return Err(CliError::OwnFingerprint);
+            }
+            FrontendRequest::AuthorizeKey(description, sha256_fingerprint)
+        }
         DaemonCommand::RemoveAuthorizedKey { sha256_fingerprint } => {
             // part of the state the daemon sends on every new connection
             let authorized = daemon
@@ -123,7 +134,9 @@ async fn execute(command: DaemonCommand) -> Result<(), CliError> {
         }
         DaemonCommand::SendClipboardFiles { to } => {
             let request = match to {
-                Some(id) => FrontendRequest::SendClipboardFilesTo(id),
+                Some(id) => {
+                    FrontendRequest::SendClipboardFilesTo(daemon.existing_client(id).await?)
+                }
                 None => FrontendRequest::SendClipboardFiles,
             };
             return send_files(&mut daemon, request).await;
@@ -138,27 +151,27 @@ async fn execute(command: DaemonCommand) -> Result<(), CliError> {
         DaemonCommand::Shelf(command) => match command {
             ShelfCommand::List => return list_shelf(&mut daemon).await,
             ShelfCommand::Push => FrontendRequest::ShelfPush,
-            ShelfCommand::Apply { id } => FrontendRequest::ShelfApply(id),
-            ShelfCommand::Remove { id } => FrontendRequest::ShelfRemove(id),
-            ShelfCommand::Pin { id } => FrontendRequest::ShelfPin(id, true),
-            ShelfCommand::Unpin { id } => FrontendRequest::ShelfPin(id, false),
+            ShelfCommand::Apply { id } => {
+                FrontendRequest::ShelfApply(daemon.existing_shelf_item(id).await?)
+            }
+            ShelfCommand::Remove { id } => {
+                FrontendRequest::ShelfRemove(daemon.existing_shelf_item(id).await?)
+            }
+            ShelfCommand::Pin { id } => {
+                FrontendRequest::ShelfPin(daemon.existing_shelf_item(id).await?, true)
+            }
+            ShelfCommand::Unpin { id } => {
+                FrontendRequest::ShelfPin(daemon.existing_shelf_item(id).await?, false)
+            }
             ShelfCommand::Clear => FrontendRequest::ShelfClear,
         },
         DaemonCommand::AcceptFiles(command) => match command {
             AcceptFilesCommand::List => return list_file_offers(&mut daemon).await,
             AcceptFilesCommand::Accept { fingerprint, batch } => {
-                FrontendRequest::RespondToFileOffer {
-                    fingerprint,
-                    batch,
-                    accept: true,
-                }
+                answer_file_offer(&mut daemon, fingerprint, batch, true).await?
             }
             AcceptFilesCommand::Decline { fingerprint, batch } => {
-                FrontendRequest::RespondToFileOffer {
-                    fingerprint,
-                    batch,
-                    accept: false,
-                }
+                answer_file_offer(&mut daemon, fingerprint, batch, false).await?
             }
         },
     };
@@ -233,13 +246,7 @@ async fn add_client(daemon: &mut Daemon, client: Client) -> Result<(), CliError>
 }
 
 async fn list_shelf(daemon: &mut Daemon) -> Result<(), CliError> {
-    // the shelf is part of the state the daemon sends on every new connection
-    let items: Vec<ShelfItem> = daemon
-        .reply(|event| match event {
-            FrontendEvent::ShelfUpdated(items) => Some(items),
-            _ => None,
-        })
-        .await?;
+    let items = daemon.shelf().await?;
     if items.is_empty() {
         println!("the shelf is empty");
     }
@@ -251,13 +258,7 @@ async fn list_shelf(daemon: &mut Daemon) -> Result<(), CliError> {
 }
 
 async fn list_file_offers(daemon: &mut Daemon) -> Result<(), CliError> {
-    daemon.send(FrontendRequest::ListFileOffers).await?;
-    let offers: Vec<FileOffer> = daemon
-        .reply(|event| match event {
-            FrontendEvent::FileOffers(offers) => Some(offers),
-            _ => None,
-        })
-        .await?;
+    let offers = daemon.file_offers().await?;
     if offers.is_empty() {
         println!("no files are waiting to be accepted");
     }
@@ -272,6 +273,27 @@ async fn list_file_offers(daemon: &mut Daemon) -> Result<(), CliError> {
         );
     }
     Ok(())
+}
+
+/// The request for an answer, if the files are still waiting for one.
+async fn answer_file_offer(
+    daemon: &mut Daemon,
+    fingerprint: String,
+    batch: u64,
+    accept: bool,
+) -> Result<FrontendRequest, CliError> {
+    let offers = daemon.file_offers().await?;
+    if !offers
+        .iter()
+        .any(|o| o.fingerprint == fingerprint && o.batch == batch)
+    {
+        return Err(CliError::NoSuchFileOffer { fingerprint, batch });
+    }
+    Ok(FrontendRequest::RespondToFileOffer {
+        fingerprint,
+        batch,
+        accept,
+    })
 }
 
 /// Makes paths absolute, because the daemon runs in another folder. Fails if one does not exist.
@@ -304,8 +326,11 @@ async fn send_files(daemon: &mut Daemon, request: FrontendRequest) -> Result<(),
     }
 
     match result {
-        Some(Ok(count)) => {
-            println!("sent {count} file(s), the other computer shows whether they arrived")
+        Some(Ok((count, skipped))) => {
+            println!("sent {count} file(s), the other computer shows whether they arrived");
+            if let Some(skipped) = skipped {
+                println!("not sent: {skipped}");
+            }
         }
         Some(Err(reason)) => return Err(CliError::SendFailed(reason)),
         None => println!("still sending, Mousehole continues in the background"),
@@ -313,10 +338,10 @@ async fn send_files(daemon: &mut Daemon, request: FrontendRequest) -> Result<(),
     Ok(())
 }
 
-/// The number of files sent, or why sending failed.
-fn send_result(event: FrontendEvent) -> Option<Result<usize, String>> {
+/// The number of files sent and those that were left out, or why sending failed.
+fn send_result(event: FrontendEvent) -> Option<Result<(usize, Option<String>), String>> {
     match event {
-        FrontendEvent::FilesSent { count } => Some(Ok(count)),
+        FrontendEvent::FilesSent { count, skipped } => Some(Ok((count, skipped))),
         FrontendEvent::FilesSendFailed(reason) => Some(Err(reason)),
         _ => None,
     }

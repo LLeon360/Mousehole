@@ -19,6 +19,11 @@ impl Window {
             FrontendEvent::Enumerate(clients) => self.update_client_list(clients),
 
             FrontendEvent::PortChanged(port, error) => self.update_port(port, error),
+            FrontendEvent::PairingUnanswered { fingerprint } => {
+                self.show_pairing_unanswered(&fingerprint);
+            }
+            FrontendEvent::ListenProblem(problem) => self.set_listen_problem(problem),
+            FrontendEvent::ConfigProblem(problem) => self.set_config_problem(problem),
             FrontendEvent::CaptureStatus(s) => self.set_capture(s.into()),
             FrontendEvent::EmulationStatus(s) => self.set_emulation(s.into()),
             FrontendEvent::SwitchingEnabled(enabled) => self.set_switching_enabled(enabled),
@@ -93,17 +98,22 @@ impl Window {
                 let name = self.computer_name(&fingerprint);
                 self.show_toast(&format!("Could not receive files from {name}: {reason}"));
             }
-            FrontendEvent::FilesSent { count } => {
+            FrontendEvent::FilesSent { count, skipped } => {
                 let they = if count == 1 { "it" } else { "they" };
-                self.show_toast(&format!(
+                let mut msg = format!(
                     "Sent {}. The other computer shows whether {they} arrived.",
                     file_count(count)
-                ));
+                );
+                if let Some(skipped) = skipped {
+                    msg.push_str(&format!(" Not sent: {skipped}."));
+                }
+                self.show_toast(&msg);
             }
             FrontendEvent::FilesSendFailed(reason) => {
                 self.show_toast(&format!("Could not send files: {reason}"));
             }
             FrontendEvent::ShelfUpdated(items) => self.update_shelf(items),
+            FrontendEvent::ClipboardFailed(message) => self.show_toast(&message),
 
             // Answers to requests that only the command line makes.
             FrontendEvent::Pong(_) | FrontendEvent::FileOffers(_) => {}
@@ -127,6 +137,10 @@ fn device_lost_message(name: &str, reason: DeviceLostReason) -> String {
         DeviceLostReason::DifferentComputer => format!(
             "A different computer answered at the address of {name}, so nothing was sent to \
              it. If {name} was reinstalled, remove it and pair it again."
+        ),
+        DeviceLostReason::ThisComputer => format!(
+            "The address of {name} belongs to this computer. Enter the name or address of the \
+             other computer instead."
         ),
     }
 }

@@ -247,8 +247,12 @@ settings.
 > build. The new build then shows "Input capture is off" and reports to the other computers that it
 > cannot take input (they show "not accepting input"). Switching the entry off and on does not
 > help. Remove it with the minus button, add the new `Mousehole.app` again, and restart Mousehole.
-> If you rebuild often, sign every build with the same certificate: macOS then recognises the app by
-> its name and certificate instead of its hash, and the permission survives rebuilds.
+> If you rebuild often, use `scripts/macos-dev.sh` instead of the commands above. It builds, bundles,
+> signs every build with the same local certificate (created in your login keychain on the first
+> run), installs the app to `~/Applications` and starts it. macOS then recognises the app by its
+> bundle ID and that certificate instead of its hash, so you grant the permission once and it
+> survives rebuilds. The first run may ask you to allow `codesign` to use the new key: choose
+> "Always Allow".
 
 </details>
 

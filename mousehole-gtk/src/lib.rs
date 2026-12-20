@@ -20,6 +20,7 @@ mod macos_status_item;
 mod pairing;
 mod pending_edit;
 mod pointer_speed_row;
+mod prefs;
 mod theme;
 mod tour;
 #[cfg(target_os = "linux")]
@@ -28,11 +29,13 @@ mod window;
 #[cfg(windows)]
 mod windows_tray;
 
-use std::{env, process, sync::OnceLock};
+#[cfg(target_os = "macos")]
+use std::env;
+use std::{sync::OnceLock, time::Duration};
 
-use adw::Application;
+use adw::{Application, prelude::MessageDialogExt};
 use gtk::{CssProvider, IconTheme, gdk::Display, gio, glib, glib::clone, prelude::*};
-use mousehole_ipc::{FrontendEventReader, FrontendRequestWriter};
+use mousehole_ipc::FrontendEventReader;
 use thiserror::Error;
 
 use client_object::ClientObject;
@@ -46,13 +49,16 @@ fn local_commit() -> Option<String> {
     client_object::commit_to_string(LOCAL_COMMIT.get().copied())
 }
 
+/// How long the daemon may take to start. It usually needs less than a second.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Error, Debug)]
 pub enum GtkError {
     #[error("gtk frontend exited with non zero exit code: {0}")]
     NonZeroExitCode(i32),
 }
 
-/// Show the window, and return when the user quits.
+/// Show the window, and return when the user quits. The caller has to start the daemon.
 pub fn run(local_commit: [u8; 8]) -> Result<(), GtkError> {
     log::debug!("running gtk frontend");
     LOCAL_COMMIT
@@ -168,7 +174,21 @@ fn build_ui(app: &Application) {
         return;
     }
 
-    let (events, requests) = connect_to_daemon();
+    let (events, requests) = match mousehole_ipc::connect(DAEMON_START_TIMEOUT) {
+        Ok(connection) => connection,
+        Err(e) => {
+            log::error!("could not connect to the daemon: {e}");
+            show_fatal_error(
+                app,
+                None,
+                "Mousehole could not start",
+                "The part of Mousehole that runs in the background did not start. Quit and open \
+                 Mousehole again. If that does not help, start it from a terminal, where it \
+                 prints the reason.",
+            );
+            return;
+        }
+    };
     let window = Window::new(app, requests);
     #[cfg(target_os = "linux")]
     tray::setup(app, &window);
@@ -177,7 +197,7 @@ fn build_ui(app: &Application) {
     #[cfg(target_os = "macos")]
     setup_macos(app, &window);
 
-    forward_events(events, &window);
+    forward_events(app, events, &window);
     window.detect_firewall_status();
 
     // Lets a login item start Mousehole with only its menu bar icon.
@@ -188,36 +208,26 @@ fn build_ui(app: &Application) {
     window.present();
 }
 
-/// Connect to the daemon, starting it if it does not run. Exits if neither works.
-fn connect_to_daemon() -> (FrontendEventReader, FrontendRequestWriter) {
-    log::debug!("connecting to mousehole-socket");
-    let conn = mousehole_ipc::try_connect().or_else(|e| {
-        log::warn!("could not connect to daemon ({e}), spawning a new one");
-        let exe = env::current_exe().expect("could not determine executable path");
-        if let Err(e) = process::Command::new(exe)
-            .args(env::args().skip(1))
-            .arg("daemon")
-            .spawn()
-        {
-            log::error!("failed to spawn daemon: {e}");
-            process::exit(1);
-        }
-        mousehole_ipc::connect()
-    });
-    match conn {
-        Ok(conn) => {
-            log::debug!("connected to mousehole-socket");
-            conn
-        }
-        Err(e) => {
-            log::error!("{e}");
-            process::exit(1);
-        }
-    }
+/// Show an error after which the window is of no use, and quit once the user has read it.
+fn show_fatal_error(app: &Application, parent: Option<&Window>, heading: &str, body: &str) {
+    let dialog = adw::MessageDialog::new(parent, Some(heading), Some(body));
+    dialog.set_application(Some(app));
+    dialog.add_response("quit", "Quit");
+    dialog.connect_response(
+        None,
+        clone!(
+            #[weak]
+            app,
+            move |_, _| app.quit()
+        ),
+    );
+    dialog.present();
 }
 
-/// Pass the daemon's events to the window. Exits when the connection to the daemon ends.
-fn forward_events(mut events: FrontendEventReader, window: &Window) {
+/// Pass the daemon's events to the window. When the connection to the daemon ends, tell the
+/// user: a window that just disappears looks like a crash, and one that stays shows connections
+/// that no longer exist.
+fn forward_events(app: &Application, mut events: FrontendEventReader, window: &Window) {
     let (sender, receiver) = async_channel::bounded(10);
 
     gio::spawn_blocking(move || {
@@ -234,12 +244,25 @@ fn forward_events(mut events: FrontendEventReader, window: &Window) {
 
     glib::spawn_future_local(clone!(
         #[weak]
+        app,
+        #[weak]
         window,
         async move {
-            loop {
-                let event = receiver.recv().await.unwrap_or_else(|_| process::exit(1));
+            while let Ok(event) = receiver.recv().await {
                 window.handle_event(event);
             }
+            log::error!("the connection to the daemon has ended");
+            window.daemon_lost();
+            // it may be hidden behind its tray or menu bar icon
+            window.present();
+            show_fatal_error(
+                &app,
+                Some(&window),
+                "Mousehole has stopped",
+                "The part of Mousehole that runs in the background has ended, so this computer \
+                 is no longer connected to the others. Quit and open Mousehole again. If this \
+                 keeps happening, start it from a terminal, where it prints the reason.",
+            );
         }
     ));
 }

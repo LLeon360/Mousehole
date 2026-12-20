@@ -32,6 +32,8 @@ impl Window {
             crate::tray::set_remote(None);
             #[cfg(windows)]
             crate::windows_tray::set_remote(None);
+            #[cfg(target_os = "macos")]
+            crate::macos_status_item::set_remote(None);
             return;
         };
 
@@ -56,6 +58,8 @@ impl Window {
         crate::tray::set_remote(Some((name, bind)));
         #[cfg(windows)]
         crate::windows_tray::set_remote(Some((name, bind)));
+        #[cfg(target_os = "macos")]
+        crate::macos_status_item::set_remote(Some((name, bind)));
     }
 
     fn control_target_name(&self, handle: ClientHandle) -> String {

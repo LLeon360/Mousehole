@@ -79,3 +79,9 @@ separator.sidebar-divider {
     padding: 16px;
     box-shadow: 0 6px 24px alpha(black, 0.35);
 }
+
+/* The part of a computer's entry that a button elsewhere has led to. */
+.revealed {
+    background-color: alpha(@accent_bg_color, 0.25);
+    transition: background-color 300ms;
+}

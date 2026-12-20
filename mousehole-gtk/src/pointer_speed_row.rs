@@ -2,6 +2,8 @@
 
 mod imp;
 
+pub(crate) use imp::is_noticeable;
+
 use adw::subclass::prelude::*;
 use gtk::glib;
 

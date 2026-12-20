@@ -23,9 +23,8 @@ pub(crate) async fn listener(
         .and_then(|s| s.local_addr())
         .expect("free port")
         .port();
-    let listener = PeerListener::new(port, cert, authorized_keys)
-        .await
-        .expect("listener");
+    let mut listener = PeerListener::new(port, cert, authorized_keys).await;
+    assert!(listener.take_bind_error().is_none());
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     (listener, addr, fingerprint)
 }

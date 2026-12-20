@@ -1,7 +1,7 @@
 //! Saving and reloading the configuration file.
 
 use super::Service;
-use crate::config::ConfigClient;
+use crate::config::{ConfigChange, ConfigClient};
 use mousehole_ipc::FrontendEvent;
 use mousehole_share::ClipboardSyncMode;
 use std::collections::HashSet;
@@ -37,13 +37,25 @@ impl Service {
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
+        let problem = self.config.problem().map(str::to_owned);
         if let Err(e) = self.config.write_back() {
             log::warn!("failed to write config: {e}");
         }
+        if self.config.problem() != problem.as_deref() {
+            self.notify_config_problem();
+        }
+    }
+
+    pub(super) fn notify_config_problem(&mut self) {
+        let problem = self.config.problem().map(str::to_owned);
+        self.notify_frontend(FrontendEvent::ConfigProblem(problem));
     }
 
     /// Apply the configuration file after the user has edited it.
-    pub(super) fn handle_config_change(&mut self) {
+    pub(super) fn handle_config_change(&mut self, change: ConfigChange) {
+        if change == ConfigChange::Problem {
+            return self.notify_config_problem();
+        }
         // First, because some of the steps below save the configuration, which would otherwise
         // write the previous authorizations over the edited ones.
         self.replace_authorized_keys(self.config.authorized_fingerprints());

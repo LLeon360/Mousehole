@@ -24,6 +24,17 @@ pub enum FrontendEvent {
     Deleted(ClientHandle),
     /// new port, reason of failure (if failed)
     PortChanged(u16, Option<String>),
+    /// The computer from [`FrontendRequest::InitiatePairing`] did not answer, so it does not show
+    /// its side of the pairing.
+    PairingUnanswered {
+        fingerprint: String,
+    },
+    /// Why no other computer can connect to this one, for example because another program uses
+    /// the port. `None` if they can. [`FrontendRequest::ChangePort`] tries again, also with the
+    /// same port.
+    ListenProblem(Option<String>),
+    /// Why the settings in `config.toml` are not in use or cannot be saved. `None` if all is well.
+    ConfigProblem(Option<String>),
     /// list of all clients, used for initial state synchronization
     Enumerate(Vec<(ClientHandle, ClientConfig, ClientState)>),
     CaptureStatus(Status),
@@ -69,6 +80,8 @@ pub enum FrontendEvent {
     /// request it answers, so with several frontends sending at once it may belong to another one.
     FilesSent {
         count: usize,
+        /// The chosen files that were left out, with the reasons. `None` if there are none.
+        skipped: Option<String>,
     },
     /// Files could not be sent. See [`FrontendEvent::FilesSent`] about several frontends.
     FilesSendFailed(String),
@@ -99,6 +112,9 @@ pub enum FrontendEvent {
     Pong(u64),
     /// the clipboard shelf changed; carries all entries, newest first
     ShelfUpdated(Vec<ShelfItem>),
+    /// A request about the clipboard or the shelf could not be carried out. A full sentence for
+    /// the user.
+    ClipboardFailed(String),
     /// Control moved to a client, or back to this computer (`active_client` is `None`). If the
     /// `show_control_indicator` setting is off, `active_client` is always `None`.
     ControlStatus {
@@ -248,6 +264,8 @@ pub enum DeviceLostReason {
     /// reinstalled and has to be removed and paired again, or another computer has its address
     /// now. Nothing was sent to it. Reported once per client and certificate.
     DifferentComputer,
+    /// The address of the client belongs to this computer itself. Reported once per client.
+    ThisComputer,
 }
 
 /// Why a file offer can no longer be answered, see [`FrontendEvent::FileOfferExpired`].

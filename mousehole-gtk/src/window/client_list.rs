@@ -159,7 +159,7 @@ impl Window {
         self.clients().item(idx).and_downcast()
     }
 
-    fn row_by_handle(&self, handle: ClientHandle) -> Option<ClientRow> {
+    pub(super) fn row_by_handle(&self, handle: ClientHandle) -> Option<ClientRow> {
         let idx = self.client_idx(handle)?;
         self.imp()
             .client_list
@@ -191,6 +191,8 @@ impl Window {
         client: ClientConfig,
         state: ClientState,
     ) {
+        self.note_chosen_speed(handle, &client);
+        let offered_state = state.clone();
         let (connected, controllable) = (state.data_connected, state.alive);
         let (speed, suggested_speed) = (client.pointer_speed, state.suggested_pointer_speed);
         self.clients()
@@ -201,6 +203,7 @@ impl Window {
             row.set_pointer_speed(speed);
             row.set_suggested_pointer_speed(suggested_speed);
         }
+        self.note_suggested_speed(handle, &offered_state);
         self.track_connected(handle, connected);
         self.update_client_placeholder();
         self.refresh_layout();
@@ -212,6 +215,7 @@ impl Window {
             return;
         };
         self.clients().remove(idx);
+        self.forget_speed(handle);
         self.track_connected(handle, false);
         self.update_client_placeholder();
         self.refresh_layout();
@@ -222,6 +226,7 @@ impl Window {
             log::warn!("could not find row for handle {handle}");
             return;
         };
+        self.note_chosen_speed(handle, &client);
         row.set_hostname(client.hostname);
         row.set_port(client.port);
         row.set_position(client.pos);
@@ -235,6 +240,7 @@ impl Window {
             log::warn!("could not find row for handle {handle}");
             return;
         };
+        self.note_suggested_speed(handle, &state);
         row.set_active(state.active);
         row.set_connection_state(state.data_connected);
         row.set_controllable_state(state.alive);
@@ -252,6 +258,15 @@ impl Window {
         );
         client.set_property("peer-commit", commit_to_string(state.peer_commit));
         row.refresh_version_status();
+    }
+
+    /// A client to explain sending files with, if possible one that is connected.
+    pub(super) fn client_for_files(&self) -> Option<ClientHandle> {
+        let connected = self.imp().connected.borrow().iter().min().copied();
+        connected.or_else(|| {
+            let first = self.clients().item(0).and_downcast::<ClientObject>();
+            first.map(|client| client.handle())
+        })
     }
 
     /// Remember which clients are connected, for files dropped on the menu bar icon.

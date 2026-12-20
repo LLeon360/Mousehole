@@ -138,16 +138,9 @@ impl PointerSpeedRow {
                 }
             }
         ));
-        // Typing changes only the text. The value follows when the field is left.
-        self.spin.connect_changed(clone!(
-            #[weak(rename_to = row)]
-            self,
-            move |_| {
-                if !row.showing.get() {
-                    row.edited();
-                }
-            }
-        ));
+        // Typing changes only the text, and the value follows with Enter or when the field is left.
+        // A number that is not finished must not be used: on the way to 115, the pointer would
+        // almost stop at 11.
         let focus = EventControllerFocus::new();
         focus.connect_leave(clone!(
             #[weak(rename_to = row)]
@@ -171,8 +164,6 @@ impl PointerSpeedRow {
         if !self.edit.take() {
             return;
         }
-        // A number out of range may be the beginning of a longer one. If the user leaves it like
-        // this, GTK corrects it when the field loses the focus, which counts as another edit.
         if let Some(percent) = self.typed_speed() {
             self.choose(percent);
         }
@@ -221,7 +212,7 @@ impl PointerSpeedRow {
 
 /// Whether the pointer feels different at these speeds. Below that, offering the one in place of
 /// the other would only make the user wonder what is wrong.
-fn is_noticeable(suggested: u16, current: u16) -> bool {
+pub(crate) fn is_noticeable(suggested: u16, current: u16) -> bool {
     u32::from(suggested.abs_diff(current)) * 100 >= u32::from(current) * 3
 }
 

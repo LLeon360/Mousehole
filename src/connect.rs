@@ -14,7 +14,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     rc::Rc,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use thiserror::Error;
@@ -52,6 +55,9 @@ pub(crate) enum ConnectionError {
     TargetEmulationDisabled,
     #[error("connection timed out")]
     Timeout,
+    /// only without a check of the peer's certificate, see [`connect`]
+    #[error("the other computer answered, but has not authorized this one")]
+    Refused,
     #[error("the certificate `{fingerprint}` of {addr} is not authorized")]
     Unauthorized {
         addr: SocketAddr,
@@ -141,7 +147,8 @@ impl AcceptedPeers {
     }
 }
 
-/// Connect to `addr`. Without `accepted`, any certificate of the peer is accepted.
+/// Connect to `addr`. Without `accepted`, any certificate of the peer is accepted, and the error is
+/// [`ConnectionError::Refused`] if it has shown one before the handshake failed.
 async fn connect(
     addr: SocketAddr,
     cert: Certificate,
@@ -153,22 +160,29 @@ async fn connect(
     // certificates are self-signed, so instead of verifying a chain we only
     // talk to peers whose fingerprint the user has authorized
     let rejected = Arc::new(OnceLock::new());
-    let verify_peer_certificate = accepted.clone().map(|accepted| {
-        let rejected = rejected.clone();
+    let answered = Arc::new(AtomicBool::new(false));
+    let verify_peer_certificate: VerifyPeerCertificateFn = {
+        let (accepted, rejected, answered) = (accepted.clone(), rejected.clone(), answered.clone());
         Arc::new(move |certs: &[Vec<u8>], _: &[CertificateDer<'static>]| {
-            accepted.verify(certs, &rejected)
-        }) as VerifyPeerCertificateFn
-    });
+            answered.store(true, Ordering::Relaxed);
+            accepted
+                .as_ref()
+                .map_or(Ok(()), |accepted| accepted.verify(certs, &rejected))
+        })
+    };
     let config = Config {
         certificates: vec![cert],
         server_name: "ignored".to_owned(),
         insecure_skip_verify: true,
-        verify_peer_certificate,
+        verify_peer_certificate: Some(verify_peer_certificate),
         extended_master_secret: ExtendedMasterSecretType::Require,
         ..Default::default()
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, DTLSConn::new(socket, config, true, None)).await {
         Ok(Ok(conn)) => Ok(Arc::new(conn)),
+        _ if accepted.is_none() && answered.load(Ordering::Relaxed) => {
+            Err(ConnectionError::Refused)
+        }
         Ok(Err(e)) => match (rejected.get(), accepted) {
             (Some(fingerprint), Some(accepted)) => {
                 Err(accepted.rejection(addr, fingerprint.clone()))
@@ -181,21 +195,30 @@ async fn connect(
 
 /// Dial a computer we want to pair with, so that it sees our certificate and can
 /// show its side of the pairing code. Nothing is authorized, and the connection
-/// is expected to be refused by the other side.
-pub(crate) fn spawn_pairing_probe(cert: Certificate, addrs: Vec<IpAddr>, port: u16) {
+/// is expected to be refused by the other side. Returns whether it answered at any of `addrs`.
+pub(crate) async fn pairing_probe(cert: Certificate, addrs: Vec<IpAddr>, port: u16) -> bool {
+    let mut attempts = JoinSet::new();
     for ip in addrs {
         let addr = SocketAddr::new(ip, port);
         let cert = cert.clone();
-        spawn_local(async move {
+        attempts.spawn_local(async move {
             // The peer is not authorized yet. Checking its certificate would end
             // the handshake before it has seen ours, which is the point of the
             // probe. No input is sent and the connection is dropped right away.
             match connect(addr, cert, None).await {
                 Ok(_) => log::info!("pairing probe: {addr} has already authorized us"),
-                Err(e) => log::debug!("pairing probe: {addr}: {e}"),
+                Err(ConnectionError::Refused) => log::debug!("pairing probe: {addr} has seen us"),
+                Err(e) => {
+                    log::debug!("pairing probe: {addr}: {e}");
+                    return false;
+                }
             }
+            true
         });
     }
+    // all attempts have to run to their end, because the peer may be reachable only at one address
+    let answered = attempts.join_all().await;
+    answered.contains(&true)
 }
 
 /// Connect to whichever address answers first with an accepted certificate.
@@ -688,7 +711,7 @@ mod tests {
                 let (mut listener, addr, _) = listener(Default::default()).await;
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
                 let fingerprint = crypto::certificate_fingerprint(&cert);
-                spawn_pairing_probe(cert, vec![addr.ip()], addr.port());
+                let probe = spawn_local(pairing_probe(cert, vec![addr.ip()], addr.port()));
                 let event = tokio::time::timeout(Duration::from_secs(10), listener.next())
                     .await
                     .expect("the peer never saw the probe");
@@ -698,12 +721,26 @@ mod tests {
                     }
                     _ => panic!("expected a rejected connection attempt"),
                 }
+                assert!(probe.await.unwrap(), "the peer has answered");
             })
             .await;
     }
 
-    /// Handles are reused. A new client must not inherit the connection of a removed
-    /// one, or input meant for one computer would go to another.
+    #[tokio::test]
+    async fn pairing_probe_notices_that_nobody_answers() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cert = Certificate::generate_self_signed(["ignored".to_owned()]).expect("cert");
+                // receives the probe like a computer whose firewall drops it, and stays silent
+                let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = silent.local_addr().unwrap();
+                assert!(!pairing_probe(cert, vec![addr.ip()], addr.port()).await);
+            })
+            .await;
+    }
+
+    /// The connection ends with the client. A client added later must not inherit it, or input meant
+    /// for one computer would go to another.
     #[tokio::test]
     async fn connection_of_a_removed_client_is_not_reused() {
         tokio::task::LocalSet::new()
@@ -711,11 +748,13 @@ mod tests {
                 let mut pair = Pair::connect().await;
                 let handle = pair.handle;
                 pair.clients.remove_client(handle);
-                assert_eq!(pair.clients.add_client(), handle);
+                let added = pair.clients.add_client();
                 pair.serve_until(|p| p.conns.shared.conns.try_lock().is_ok_and(|c| c.is_empty()))
                     .await;
-                assert_eq!(pair.clients.active_addr(handle), None);
-                assert_ne!(pair.clients.alive(handle), Some(true));
+                for handle in [handle, added] {
+                    assert_eq!(pair.clients.active_addr(handle), None);
+                    assert_ne!(pair.clients.alive(handle), Some(true));
+                }
             })
             .await;
     }
@@ -744,8 +783,7 @@ mod tests {
             .await;
     }
 
-    /// A client can be removed while the connection to it is being established. The next client gets
-    /// the same handle and must not get the connection too.
+    /// A client can be removed while the connection to it is being established.
     #[tokio::test]
     async fn connection_for_a_removed_client_is_dropped() {
         tokio::task::LocalSet::new()
@@ -758,8 +796,8 @@ mod tests {
                         pair.clients.add_client()
                     });
                 assert!(result.is_ok());
-                assert_eq!(new_handle, handle);
                 assert_eq!(pair.clients.active_addr(handle), None);
+                assert_eq!(pair.clients.active_addr(new_handle), None);
             })
             .await;
     }

@@ -20,10 +20,10 @@ use crate::{
     discovery::Discovery,
     dns::DnsResolver,
     emulation::Emulation,
-    listen::{ListenerCreationError, PeerListener},
+    listen::PeerListener,
 };
 use futures::StreamExt;
-use local_channel::mpsc::{Receiver, channel};
+use local_channel::mpsc::{Receiver, Sender, channel};
 use log;
 use mousehole_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
@@ -61,8 +61,6 @@ pub enum ServiceError {
     IpcListen(#[from] IpcListenerCreationError),
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error(transparent)]
-    ListenError(#[from] ListenerCreationError),
     #[error("failed to load certificate: `{0}`")]
     Certificate(#[from] crypto::Error),
 }
@@ -89,6 +87,8 @@ pub struct Service {
     client_manager: ClientManager,
     /// current port
     port: u16,
+    /// why other computers cannot connect to `port`, if they cannot
+    listen_problem: Option<String>,
     /// the public key fingerprint for (D)TLS
     public_key_fingerprint: String,
     /// the certificate of this computer
@@ -125,6 +125,9 @@ pub struct Service {
     alive_rx: Receiver<ClientHandle>,
     /// connections to clients that could not be established
     connect_failures: Receiver<ConnectFailure>,
+    /// fingerprints of computers that did not answer when the user wanted to pair with them
+    unanswered_pairing: Receiver<String>,
+    unanswered_pairing_tx: Sender<String>,
     /// rejected certificates the user has been told about, with the client they were found at.
     /// Crossing to such a client is attempted again at every edge hit, which must
     /// not bring the message back each time.
@@ -150,10 +153,17 @@ impl Service {
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         // listener + connection
-        let listener =
-            PeerListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
+        let mut listener =
+            PeerListener::new(config.port(), cert.clone(), authorized_keys.clone()).await;
+        // The daemon runs all the same, so that the window can explain the problem and the user
+        // can choose another port there.
+        let listen_problem = listener.take_bind_error().map(|e| {
+            log::error!("other computers cannot connect: {e}");
+            e.to_string()
+        });
         let (alive_tx, alive_rx) = channel();
         let (failure_tx, connect_failures) = channel();
+        let (unanswered_pairing_tx, unanswered_pairing) = channel();
         let conn = ClientConnections::new(
             cert.clone(),
             client_manager.clone(),
@@ -217,6 +227,7 @@ impl Service {
             client_manager,
             frontend_event_pending: Default::default(),
             port,
+            listen_problem,
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
             emulation_status: Default::default(),
@@ -232,6 +243,8 @@ impl Service {
             share_dialed: Default::default(),
             alive_rx,
             connect_failures,
+            unanswered_pairing,
+            unanswered_pairing_tx,
             reported_certificates: Default::default(),
             pointer_scales: PointerScales::new(),
         };
@@ -266,7 +279,11 @@ impl Service {
                 failure = self.connect_failures.recv() => {
                     self.handle_connect_failure(failure.expect("channel closed"))
                 }
-                _ = self.config.changed() => self.handle_config_change(),
+                fingerprint = self.unanswered_pairing.recv() => {
+                    let fingerprint = fingerprint.expect("channel closed");
+                    self.notify_frontend(FrontendEvent::PairingUnanswered { fingerprint });
+                }
+                change = self.config.changed() => self.handle_config_change(change),
                 r = &mut termination => break r?,
             }
         }
@@ -410,6 +427,8 @@ impl Service {
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
         self.notify_frontend(FrontendEvent::SwitchingEnabled(self.switching_enabled));
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
+        self.notify_frontend(FrontendEvent::ListenProblem(self.listen_problem.clone()));
+        self.notify_config_problem();
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
         ));

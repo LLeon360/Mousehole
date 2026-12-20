@@ -361,22 +361,37 @@ impl DataPlane {
 impl DataPlane {
     async fn sync_clipboard_now(&mut self) {
         if self.peers.is_empty() {
-            log::warn!("sync-clipboard: no connected peer to send to");
-            return;
+            return self.clipboard_failed(
+                "The clipboard was not sent, because no other computer is connected",
+            );
         }
         match self.clipboard.read().await {
             Some(ShelfContent::Text(text)) => self.broadcast(DataMsg::ClipboardText(text)).await,
             Some(ShelfContent::Image(image)) => {
                 self.broadcast(DataMsg::ClipboardImage(image)).await;
             }
-            None => log::info!("sync-clipboard: nothing to send"),
+            None => self.nothing_copied("The clipboard was not sent"),
         }
+    }
+
+    fn clipboard_failed(&self, message: &str) {
+        log::warn!("{message}");
+        self.emit(ShareEvent::ClipboardFailed(message.to_owned()));
+    }
+
+    /// `consequence` is what did not happen as a result.
+    fn nothing_copied(&self, consequence: &str) {
+        let reason = if self.clipboard.is_available() {
+            "because there is no text or image on it. Copy some first"
+        } else {
+            "because Mousehole has no access to the clipboard of this computer"
+        };
+        self.clipboard_failed(&format!("{consequence}, {reason}"));
     }
 
     async fn push_clipboard_to_shelf(&mut self) {
         let Some(content) = self.clipboard.read().await else {
-            log::info!("shelf push: nothing to push");
-            return;
+            return self.nothing_copied("The clipboard was not put on the shelf");
         };
         self.add_to_shelf(&content);
         self.broadcast(DataMsg::ShelfItem(content)).await;
@@ -385,9 +400,14 @@ impl DataPlane {
     async fn apply_shelf_item(&mut self, id: u64) {
         match self.shelf.get(id) {
             Some(content) => {
-                self.clipboard.write(content.clone()).await;
+                if !self.clipboard.write(content.clone()).await {
+                    self.clipboard_failed(
+                        "The entry was not copied, because the clipboard could not be changed",
+                    );
+                }
             }
-            None => log::warn!("shelf apply: no entry with id {id}"),
+            // another frontend may have removed it
+            None => self.clipboard_failed("That entry is no longer on the shelf"),
         }
     }
 
@@ -421,11 +441,11 @@ impl DataPlane {
         let (peers, if_none) = match to {
             Some(fingerprint) => (
                 Vec::from_iter(self.peers.file_queue(&fingerprint)),
-                format!("peer {fingerprint} is not connected"),
+                "that computer is not connected".to_owned(),
             ),
             None => (
                 self.peers.file_queues(),
-                "no connected peer to send to".to_owned(),
+                "no other computer is connected".to_owned(),
             ),
         };
         if peers.is_empty() {
@@ -450,9 +470,7 @@ impl DataPlane {
     fn send_copied_files(&mut self, copied: CopiedFiles) {
         match copied.paths {
             Ok(paths) => self.send_files(copied.to, paths),
-            Err(e) => self.emit(ShareEvent::FilesSendFailed(format!(
-                "no files on the clipboard to send ({e})"
-            ))),
+            Err(e) => self.emit(ShareEvent::FilesSendFailed(e.to_string())),
         }
     }
 
@@ -547,6 +565,38 @@ mod tests {
 
     async fn run_local(test: impl Future<Output = ()>) {
         LocalSet::new().run_until(test).await;
+    }
+
+    #[tokio::test]
+    async fn clipboard_requests_that_fail_are_reported() {
+        run_local(async {
+            let mut t = Fixture::new();
+            async fn fails(t: &mut Fixture, command: ShareCmd, reason: &str) {
+                t.data_plane.handle_command(command).await;
+                let event = t.events.recv().await.unwrap();
+                assert!(
+                    matches!(&event, ShareEvent::ClipboardFailed(m) if m.contains(reason)),
+                    "{event:?}"
+                );
+            }
+            fails(&mut t, ShareCmd::PushClipboardToShelf, "no text or image").await;
+            fails(&mut t, ShareCmd::ApplyShelfItem(7), "no longer").await;
+            fails(&mut t, ShareCmd::SyncClipboardNow, "connected").await;
+
+            t.clipboard.copy(Some("a"), None);
+            let push = ShareCmd::PushClipboardToShelf;
+            t.data_plane.handle_command(push).await;
+            let Some(ShareEvent::ShelfChanged(items)) = t.events.recv().await else {
+                panic!("the text is on the shelf");
+            };
+            t.clipboard.make_read_only();
+            let apply = ShareCmd::ApplyShelfItem(items[0].id);
+            fails(&mut t, apply, "could not be changed").await;
+
+            t.data_plane.clipboard = ClipboardSync::new(None, ClipboardSyncMode::Auto);
+            fails(&mut t, ShareCmd::PushClipboardToShelf, "no access").await;
+        })
+        .await;
     }
 
     #[tokio::test]

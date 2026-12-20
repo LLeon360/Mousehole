@@ -92,6 +92,9 @@ Linux the daemon can also run on its own, for example as the systemd user servic
 [`service/mousehole.service`](service/mousehole.service). A build without the `gtk` feature has no
 window, and `mousehole` runs the daemon directly.
 
+If another program uses the port, the daemon still runs. No other computer can connect to this one
+then, but the window can say so and let the user choose another port.
+
 ### One thread
 
 The daemon runs on a single-threaded tokio runtime. `Service` (in `src/`) owns all parts and
@@ -135,8 +138,9 @@ Losing this file would mean setting up and authorizing every computer again:
   full disk cannot leave half a file.
 - Many editors save in the same way. The daemon therefore watches the folder and not the file, and
   the new contents count, not the kind of change that the system reports.
-- If the file cannot be read, for example because of a typo, the settings already in use stay in use.
-  Before the daemon overwrites such a file, it keeps a copy as `config.toml.invalid`.
+- If the file cannot be read, for example because of a typo, the settings already in use stay in use,
+  and the window says what is wrong. Before the daemon overwrites such a file, it keeps a copy as
+  `config.toml.invalid`. The window also says so if the file cannot be written.
 
 As long as there is no certificate in its folder, Mousehole copies the configuration and the
 certificate of an existing Lan Mouse installation at startup, except for files that are already
@@ -334,8 +338,9 @@ only make new connections start slightly faster, which hardly matters for connec
 Comparing two fingerprints of 64 digits is tedious, so the window offers a 6-digit code that both
 computers derive from the two certificates (`mousehole-ipc/src/sas.rs`). The user starts pairing on
 one computer. It connects to the other one once, expecting to be refused, so that the other one
-learns its certificate and can ask for the code. This authorizes nothing. Each computer authorizes
-the other only when the user confirms the code on it.
+learns its certificate and can ask for the code. This authorizes nothing. If the other one does not
+answer, the dialog with the code says so. Each computer authorizes the other only when the user
+confirms the code on it.
 
 The code protects against choosing the wrong computer, and against an impostor that has not prepared
 for this. It does not protect against a determined attacker on the local network. There are only a
@@ -504,9 +509,10 @@ typing, and the user still has to authorize the computer. Mousehole also works o
 mDNS. Clients are then added by hostname or address.
 
 Hostnames are resolved by the operating system instead of a DNS library, because only the system
-knows names ending in `.local` and entries in the hosts file. If a name cannot be resolved later on,
-the last known addresses stay in use, because Windows sometimes fails to resolve `.local` names for a
-moment.
+knows names ending in `.local` and entries in the hosts file. Windows sometimes fails to resolve
+`.local` names for a while, or only finds an IPv6 address, which connections do not use. Mousehole then uses the addresses that an authorized computer of that name
+announces, and otherwise the last known ones. An announcement can be forged, but the certificate is
+checked before any input is sent.
 
 The input connection uses IPv4 only, and both listeners are bound to IPv4 addresses.
 

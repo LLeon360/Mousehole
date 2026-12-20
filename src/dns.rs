@@ -118,5 +118,31 @@ impl DnsTask {
 async fn resolve_hostname(hostname: &str) -> io::Result<Vec<IpAddr>> {
     // the port is required but has no effect on the addresses
     let addrs = lookup_host((hostname, 0)).await?;
-    Ok(addrs.map(|sa| sa.ip()).collect())
+    usable(addrs.map(|sa| sa.ip()))
+}
+
+/// Connections use IPv4 only. Windows sometimes knows just an IPv6 address for a `.local` name. That
+/// has to count as a failed lookup, or it would replace an address that works.
+fn usable(addrs: impl Iterator<Item = IpAddr>) -> io::Result<Vec<IpAddr>> {
+    let addrs: Vec<_> = addrs.filter(IpAddr::is_ipv4).collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "it has no IPv4 address",
+        ));
+    }
+    Ok(addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_only_an_ipv6_address_is_not_resolved() {
+        let v4: IpAddr = [192, 168, 0, 7].into();
+        let v6: IpAddr = "fe80::1".parse().unwrap();
+        assert!(usable([v6].into_iter()).is_err());
+        assert_eq!(usable([v6, v4].into_iter()).unwrap(), vec![v4]);
+    }
 }

@@ -61,7 +61,7 @@
 			</object>
 		</child>
 		<child>
-			<object class="AdwActionRow">
+			<object class="AdwActionRow" id="send_files_row">
 				<property name="title" translatable="yes">Send files</property>
 				<property name="subtitle" translatable="yes">Drop files here, send the files you copied, or choose them</property>
 				<child>

@@ -288,6 +288,17 @@ pub struct Config {
     watcher: notify::RecommendedWatcher,
     // channel for filesystem events
     watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    /// why the file is not used or could not be written, for the user
+    problem: Option<String>,
+}
+
+/// What [`Config::changed`] has noticed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigChange {
+    /// the file has new settings, which are in use now
+    Settings,
+    /// only [`Config::problem`] has changed
+    Problem,
 }
 
 pub struct ConfigClient {
@@ -383,6 +394,18 @@ impl From<ConfigClient> for TomlClient {
             fingerprint: client.fingerprint,
         }
     }
+}
+
+/// An error as part of a sentence. The message for a syntax error normally has several lines, which
+/// quote the file.
+fn describe(error: &ConfigError) -> String {
+    let ConfigError::Toml(e) = error else {
+        return error.to_string();
+    };
+    let text = e.to_string();
+    let place = text.lines().next().unwrap_or_default();
+    let place = place.trim_start_matches("TOML parse error at ");
+    format!("{place}: {}", e.message().replace('\n', ", "))
 }
 
 #[derive(Debug, Error)]
@@ -521,13 +544,20 @@ impl Config {
             fs::write(&config_path, default_toml)?;
         }
 
-        let config_toml = match ConfigToml::new(&config_path) {
+        let (config_toml, problem) = match ConfigToml::new(&config_path) {
             Err(e) => {
                 log::warn!("{config_path:?}: {e}");
                 log::warn!("Continuing without config file ...");
-                None
+                let problem = format!(
+                    "{} cannot be read, so your computers and settings are missing here ({}). \
+                     Correct the file before you change anything in this window. Otherwise it is \
+                     replaced, and the old contents are in {CONFIG_FILE_NAME}.invalid.",
+                    config_path.display(),
+                    describe(&e)
+                );
+                (None, Some(problem))
             }
-            Ok(c) => Some(c),
+            Ok(c) => (Some(c), None),
         };
 
         // --cert-path <file> overrules default location
@@ -552,6 +582,7 @@ impl Config {
             config_toml,
             watcher,
             watch_rx,
+            problem,
         };
         config.watch()?;
         Ok(config)
@@ -569,8 +600,14 @@ impl Config {
         }
     }
 
-    /// Wait until the configuration file has new contents, which are then in use.
-    pub async fn changed(&mut self) {
+    /// Why the settings in the file are not the ones in use, or why they cannot be saved.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Wait until the configuration file has new contents, which are then in use unless they are
+    /// invalid.
+    pub async fn changed(&mut self) -> ConfigChange {
         loop {
             let event = match self.watch_rx.recv().await.expect("channel closed") {
                 Ok(event) => event,
@@ -583,11 +620,26 @@ impl Config {
                 continue;
             }
             match self.read_from_disk() {
-                Ok(true) => return,
-                Ok(false) => {}
+                Ok(true) => return ConfigChange::Settings,
+                Ok(false) => {
+                    if self.problem.take().is_some() {
+                        return ConfigChange::Problem;
+                    }
+                }
                 // some editors remove the file and create it again when saving
                 Err(ConfigError::Io(e)) => log::debug!("{:?}: {e}", self.config_path),
-                Err(e) => log::warn!("{:?} is not used: {e}", self.config_path),
+                Err(e) => {
+                    log::warn!("{:?} is not used: {e}", self.config_path);
+                    let problem = Some(format!(
+                        "{} has an error, so your last change to it is not used ({}).",
+                        self.config_path.display(),
+                        describe(&e)
+                    ));
+                    if self.problem != problem {
+                        self.problem = problem;
+                        return ConfigChange::Problem;
+                    }
+                }
             }
         }
     }
@@ -755,11 +807,24 @@ impl Config {
         if changed {
             log::info!("{:?} has changed", self.config_path);
             self.config_toml = config;
+            self.problem = None;
         }
         Ok(changed)
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
+        let result = self.write_to_disk();
+        self.problem = result.as_ref().err().map(|e| {
+            format!(
+                "{} cannot be written ({e}), so changes you make are lost when Mousehole quits. \
+                 Check that the disk has free space and that the file is not write-protected.",
+                self.config_path.display()
+            )
+        });
+        result
+    }
+
+    fn write_to_disk(&mut self) -> Result<(), io::Error> {
         log::debug!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
@@ -828,6 +893,7 @@ mod tests {
             config_toml: None,
             watcher: notify::recommended_watcher(|_| {}).unwrap(),
             watch_rx,
+            problem: None,
         };
         (config, tx)
     }
@@ -847,12 +913,25 @@ mod tests {
 
         fs::write(&config_path, "port = [").unwrap();
         tx.try_send(Ok(created.clone())).unwrap();
+        assert_eq!(config.changed().await, ConfigChange::Problem);
+        assert!(config.problem().unwrap().contains("line 1"));
+        tx.try_send(Ok(created.clone())).unwrap();
         assert!(poll!(pin!(config.changed())).is_pending());
 
         fs::write(&config_path, "port = 4343").unwrap();
         tx.try_send(Ok(created.clone())).unwrap();
-        assert!(poll!(pin!(config.changed())).is_ready());
+        assert_eq!(config.changed().await, ConfigChange::Settings);
         assert_eq!(config.port(), 4343);
+        assert_eq!(config.problem(), None);
+
+        // a mistake that is undone again
+        fs::write(&config_path, "port = [").unwrap();
+        tx.try_send(Ok(created.clone())).unwrap();
+        assert_eq!(config.changed().await, ConfigChange::Problem);
+        fs::write(&config_path, "port = 4343").unwrap();
+        tx.try_send(Ok(created.clone())).unwrap();
+        assert_eq!(config.changed().await, ConfigChange::Problem);
+        assert_eq!(config.problem(), None);
 
         tx.try_send(Ok(created)).unwrap();
         assert!(poll!(pin!(config.changed())).is_pending());
@@ -975,6 +1054,20 @@ mod tests {
         config.write_back().unwrap();
         assert_eq!(fs::read_to_string(&invalid).unwrap(), "port = [");
         assert!(ConfigToml::new(&config.config_path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failure_to_save_is_a_problem_until_it_works_again() {
+        let dir = scratch_dir("unwritable");
+        let (mut config, _tx) = test_config(&dir);
+        fs::create_dir(&config.config_path).unwrap(); // a folder cannot be written to
+        assert!(config.write_back().is_err());
+        assert!(config.problem().unwrap().contains("cannot be written"));
+
+        fs::remove_dir(&config.config_path).unwrap();
+        config.write_back().unwrap();
+        assert_eq!(config.problem(), None);
         fs::remove_dir_all(dir).unwrap();
     }
 

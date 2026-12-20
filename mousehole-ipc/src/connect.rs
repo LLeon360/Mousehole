@@ -4,7 +4,7 @@ use crate::{ConnectionError, FrontendEvent, FrontendRequest, IpcError, messages:
 use std::{
     io::{self, BufReader, Lines, prelude::*},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(windows)]
@@ -39,14 +39,11 @@ impl FrontendRequestWriter {
     }
 }
 
-/// Try to connect to the service once without retrying.
-pub fn try_connect() -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    split(open()?)
-}
-
-/// Connect to the service, waiting until it is running.
-pub fn connect() -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
-    split(wait_for_service()?)
+/// Connect to the service, waiting up to `timeout` for it to be running.
+pub fn connect(
+    timeout: Duration,
+) -> Result<(FrontendEventReader, FrontendRequestWriter), ConnectionError> {
+    split(wait_for_service(timeout)?)
 }
 
 /// Whether a daemon is already running, found out by connecting to its socket.
@@ -74,12 +71,16 @@ fn split(
     ))
 }
 
-fn wait_for_service() -> Result<IpcStream, ConnectionError> {
+fn wait_for_service(timeout: Duration) -> Result<IpcStream, ConnectionError> {
+    let give_up = Instant::now() + timeout;
     let mut back_off = BackOff::default();
     loop {
         match open() {
             // the daemon has not created its socket yet
-            Err(ConnectionError::Io(_)) => thread::sleep(back_off.next_delay()),
+            Err(ConnectionError::Io(_)) if Instant::now() < give_up => {
+                thread::sleep(back_off.next_delay())
+            }
+            Err(ConnectionError::Io(_)) => return Err(ConnectionError::Timeout),
             result => return result,
         }
     }

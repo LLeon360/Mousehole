@@ -73,13 +73,16 @@ impl Service {
                     total_bytes,
                 });
             }
-            ShareEvent::FilesSent { count } => {
+            ShareEvent::FilesSent { count, skipped } => {
                 log::info!("sent {count} file(s) to peer(s)");
-                self.notify_frontend(FrontendEvent::FilesSent { count });
+                self.notify_frontend(FrontendEvent::FilesSent { count, skipped });
             }
             ShareEvent::FilesSendFailed(reason) => {
                 log::warn!("send-files failed: {reason}");
                 self.notify_frontend(FrontendEvent::FilesSendFailed(reason));
+            }
+            ShareEvent::ClipboardFailed(message) => {
+                self.notify_frontend(FrontendEvent::ClipboardFailed(message));
             }
             ShareEvent::LockRequested => self.lock_for_peer(),
             ShareEvent::ShelfChanged(items) => {

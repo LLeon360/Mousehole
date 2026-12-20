@@ -5,6 +5,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehole_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use rustls::pki_types::CertificateDer;
 use std::{
+    io,
     net::SocketAddr,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -35,12 +36,32 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// to be a limit. Further computers have to wait until one is finished.
 const MAX_HANDSHAKES: usize = 64;
 
+/// Why a port cannot be used. The message is shown to the user.
 #[derive(Error, Debug)]
-pub enum ListenerCreationError {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error(transparent)]
-    WebrtcDtls(#[from] webrtc_dtls::Error),
+#[error("{}", describe_bind_error(*.port, .source))]
+pub struct ListenerCreationError {
+    port: u16,
+    source: io::Error,
+}
+
+fn describe_bind_error(port: u16, error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::AddrInUse => format!(
+            "Another program uses port {port}, for example Lan Mouse, or Mousehole in another \
+             user account. Quit it and try again, or choose another port in Settings."
+        ),
+        // Windows reserves ranges of ports, and Unix the ones below 1024
+        io::ErrorKind::PermissionDenied => format!(
+            "The system does not let Mousehole use port {port}. Choose another one in Settings."
+        ),
+        _ => format!("Port {port} cannot be used ({error}). Choose another one in Settings."),
+    }
+}
+
+async fn bind(port: u16) -> Result<UdpListener, ListenerCreationError> {
+    UdpListener::bind(port)
+        .await
+        .map_err(|source| ListenerCreationError { port, source })
 }
 
 type Connections = Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>;
@@ -70,6 +91,7 @@ pub(crate) struct PeerListener {
     conns: Connections,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+    bind_error: Option<ListenerCreationError>,
 }
 
 pub(crate) type VerifyPeerCertificateFn = Arc<
@@ -79,17 +101,18 @@ pub(crate) type VerifyPeerCertificateFn = Arc<
 >;
 
 impl PeerListener {
-    pub(crate) async fn new(
-        port: u16,
-        cert: Certificate,
-        authorized_keys: AuthorizedKeys,
-    ) -> Result<Self, ListenerCreationError> {
+    /// Listen on `port`. If that fails, no computer can connect until
+    /// [`Self::request_port_change`] succeeds, and [`Self::take_bind_error`] has the reason.
+    pub(crate) async fn new(port: u16, cert: Certificate, authorized_keys: AuthorizedKeys) -> Self {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
         let (port_changed_tx, port_changed) = channel();
         let conns = Connections::default();
 
-        let mut listener = UdpListener::bind(port).await?;
+        let (mut listener, bind_error) = match bind(port).await {
+            Ok(listener) => (Some(listener), None),
+            Err(e) => (None, Some(e)),
+        };
         let acceptor = Acceptor {
             cert,
             authorized_keys,
@@ -102,20 +125,20 @@ impl PeerListener {
                 tokio::select! {
                     // Only the first datagram is waited for here. The handshake runs on its own, so
                     // that a device which does not finish it cannot keep others from connecting.
-                    (conn, addr) = listener.accept(), if handshakes.len() < MAX_HANDSHAKES => {
+                    (conn, addr) = accept(&mut listener), if handshakes.len() < MAX_HANDSHAKES => {
                         handshakes.spawn_local(acceptor.clone().accept(conn, addr));
                     }
                     Some(_) = handshakes.join_next() => {}
                     port = request_port_change_rx.recv() => {
                         let port = port.expect("channel closed");
-                        match UdpListener::bind(port).await {
+                        match bind(port).await {
                             Ok(new_listener) => {
-                                listener = new_listener;
+                                listener = Some(new_listener);
                                 port_changed_tx.send(Ok(port)).expect("channel closed");
                             }
                             Err(e) => {
                                 log::warn!("unable to change port: {e}");
-                                port_changed_tx.send(Err(e.into())).expect("channel closed");
+                                port_changed_tx.send(Err(e)).expect("channel closed");
                             }
                         };
                     },
@@ -123,14 +146,19 @@ impl PeerListener {
             }
         });
 
-        Ok(Self {
+        Self {
             conns,
             listen_rx,
             listen_tx,
             listen_task,
             port_changed,
             request_port_change,
-        })
+            bind_error,
+        }
+    }
+
+    pub(crate) fn take_bind_error(&mut self) -> Option<ListenerCreationError> {
+        self.bind_error.take()
     }
 
     pub(crate) fn request_port_change(&mut self, port: u16) {
@@ -165,6 +193,13 @@ impl PeerListener {
         let conns = self.conns.lock().await;
         let (_, conn) = conns.iter().find(|(a, _)| *a == addr)?;
         crypto::peer_fingerprint(conn).await
+    }
+}
+
+async fn accept(listener: &mut Option<UdpListener>) -> (ArcConn, SocketAddr) {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -312,10 +347,31 @@ mod tests {
                     sockets.push(socket);
                 }
                 let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
-                crate::connect::spawn_pairing_probe(cert, vec![addr.ip()], addr.port());
+                let probe = crate::connect::pairing_probe(cert, vec![addr.ip()], addr.port());
+                tokio::task::spawn_local(probe);
                 let event = tokio::time::timeout(Duration::from_secs(2), listener.next());
                 let event = event.await.expect("the handshake was blocked");
                 assert!(matches!(event, Some(ListenEvent::Rejected { .. })));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_port_in_use_can_be_tried_again() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let other = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                let port = other.local_addr().unwrap().port();
+                let cert = Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+                let mut listener = PeerListener::new(port, cert, Default::default()).await;
+                let error = listener.take_bind_error().expect("the port is in use");
+                assert!(error.to_string().contains(&format!("port {port}")));
+
+                listener.request_port_change(port);
+                assert!(listener.port_changed().await.is_err());
+                drop(other);
+                listener.request_port_change(port);
+                assert_eq!(listener.port_changed().await.unwrap(), port);
             })
             .await;
     }

@@ -150,6 +150,9 @@ meanwhile, and look through a log before you post it.
 | Grant the permission in the system settings. | The page offers to relaunch Mousehole. After the relaunch, the warning is gone. |
 | Take the permission away again while Mousehole runs. | Mousehole quits within a few seconds. The mouse and keyboard of the Mac work normally. |
 | **Linux permission.** On a desktop that asks for permission to capture or control input, refuse it. | The Connections page says that capture or emulation is off. "Turn on" asks again. |
+| **Port in use.** Start Mousehole while Lan Mouse runs on the same port. | The window opens. The Connections page says that other computers can't connect. |
+| Quit Lan Mouse and choose "Try again". | The warning disappears. |
+| While the window is open, end the `mousehole` process that has `daemon` in its command line. | A message says that Mousehole has stopped. "Quit" closes the window. |
 
 ### Pairing and authorization
 
@@ -157,6 +160,7 @@ meanwhile, and look through a log before you post it.
 | --- | --- |
 | Open Mousehole on both computers, which have not authorized each other. | Each lists the other one under "Nearby computers". |
 | Choose "Pair" on A. On B, select a code that A does not show. | B says that the codes did not match. A is not under "Authorized computers" on B. |
+| Let the firewall of B block Mousehole, and choose "Pair" on A. Allow it again afterwards. | After about five seconds, the dialog says that B does not answer. |
 | Choose "Pair" on A again, select the right code on B, then confirm on A. | Each lists the other one under "Authorized computers". B is a client on A and is turned off. |
 | Turn on the client on A. Remove A from the authorized computers on B, then move the pointer on A against the edge towards B. | The pointer stays on A. Nothing moves or is typed on B. B says that A wants to connect. |
 | Authorize A on B again. Remove B from the authorized computers on A, and move the pointer against the edge again. | The pointer stays on A. A says that it is not connected because B is not authorized, and offers to pair. |
@@ -203,6 +207,7 @@ Turn the client on for these steps. The pointer does not have to cross.
 | Copy cells in a spreadsheet, which offers both text and an image. | The text arrives. |
 | Run `mousehole cli clipboard-sync manual`, copy text, and then run `mousehole cli sync-clipboard`. Set the mode back to `auto` afterwards. | The text arrives only after the last command. |
 | Send two files with the buttons of the client in the window, and one with `mousehole cli send-files`. | The other computer lists them under "Received files". They are in a new folder in `Mousehole` in the download folder and are identical to the originals. |
+| Copy two files in the file manager, delete one of them, and run `mousehole cli send-clipboard-files`. | The other one arrives. The message names the deleted file. |
 | Paste in the file manager right after files have arrived. | The received files are pasted. |
 | Copy files in the file manager and run `mousehole cli send-clipboard-files`. | The files arrive. |
 | Send a file of several hundred MB, and copy text while it is being sent. | The text arrives before the file is complete. |

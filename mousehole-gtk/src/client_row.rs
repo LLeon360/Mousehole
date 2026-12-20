@@ -106,6 +106,41 @@ impl ClientRow {
         self.imp().pointer_speed.show_suggestion(percent);
     }
 
+    /// Open the row and lead the user to the pointer speed.
+    pub fn reveal_pointer_speed(&self) {
+        self.reveal(self.imp().pointer_speed.upcast_ref());
+    }
+
+    /// Open the row and lead the user to the place where files can be dropped or chosen.
+    pub fn reveal_send_files(&self) {
+        self.reveal(self.imp().send_files_row.upcast_ref());
+    }
+
+    fn reveal(&self, part: &gtk::Widget) {
+        const HIGHLIGHTED: &str = "revealed";
+        self.set_expanded(true);
+        part.add_css_class(HIGHLIGHTED);
+        // Moving the focus scrolls there, but only once the row has opened.
+        glib::timeout_add_local_once(
+            std::time::Duration::from_millis(300),
+            glib::clone!(
+                #[weak]
+                part,
+                move || {
+                    part.child_focus(gtk::DirectionType::TabForward);
+                }
+            ),
+        );
+        glib::timeout_add_local_once(
+            std::time::Duration::from_secs(3),
+            glib::clone!(
+                #[weak]
+                part,
+                move || part.remove_css_class(HIGHLIGHTED)
+            ),
+        );
+    }
+
     /// Show whether there is a connection for the clipboard and files.
     pub fn set_connection_state(&self, connected: bool) {
         self.imp().set_connection_state(connected);

@@ -45,6 +45,10 @@ impl ClipboardSync {
         }
     }
 
+    pub fn is_available(&self) -> bool {
+        self.clipboard.is_some()
+    }
+
     pub fn mode(&self) -> ClipboardSyncMode {
         self.mode
     }

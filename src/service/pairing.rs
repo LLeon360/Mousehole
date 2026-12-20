@@ -1,9 +1,10 @@
 //! Computers discovered on the network, and the certificates the user has authorized.
 
 use super::Service;
-use crate::{config::ConfigClient, connect::spawn_pairing_probe, discovery::DiscoveryEvent};
+use crate::{config::ConfigClient, connect::pairing_probe, discovery::DiscoveryEvent};
 use mousehole_ipc::{DEFAULT_POINTER_SPEED, FrontendEvent, Position, parse_fingerprint};
 use std::{collections::HashMap, net::IpAddr};
+use tokio::task::spawn_local;
 
 /// A computer running Mousehole that was found on the network.
 pub(super) struct DiscoveredPeer {
@@ -25,6 +26,7 @@ impl Service {
                 self.discovered
                     .insert(fingerprint.clone(), DiscoveredPeer { name, addrs, port });
                 self.notify_discovered_peer(fingerprint);
+                self.use_discovered_addrs_for_unresolved();
             }
             DiscoveryEvent::Lost { fingerprint } => {
                 log::info!("discovered peer lost: {fingerprint}");
@@ -32,6 +34,24 @@ impl Service {
                 self.notify_discovered_peer(fingerprint);
             }
         }
+    }
+
+    /// The IPv4 addresses that an authorized computer with this name announces. If `fingerprint` is
+    /// given, it also has to be the one of that computer.
+    pub(super) fn discovered_addrs(
+        &self,
+        hostname: &str,
+        fingerprint: Option<&str>,
+    ) -> Option<Vec<IpAddr>> {
+        self.discovered
+            .iter()
+            .filter(|(fp, peer)| {
+                self.is_authorized(fp)
+                    && same_host(&peer.name, hostname)
+                    && fingerprint.is_none_or(|f| f == fp.as_str())
+            })
+            .map(|(_, peer)| peer.addrs.iter().copied().filter(IpAddr::is_ipv4).collect())
+            .find(|addrs: &Vec<_>| !addrs.is_empty())
     }
 
     /// Offer a computer for pairing, or withdraw the offer if it is gone or already authorized.
@@ -53,10 +73,17 @@ impl Service {
     /// This authorizes nothing.
     pub(super) fn initiate_pairing(&self, fingerprint: String, addrs: Vec<IpAddr>, port: u16) {
         log::info!("initiating pairing with {fingerprint} ({addrs:?}:{port})");
-        spawn_pairing_probe(self.cert.clone(), addrs, port);
+        let probe = pairing_probe(self.cert.clone(), addrs, port);
+        let unanswered = self.unanswered_pairing_tx.clone();
+        spawn_local(async move {
+            if !probe.await {
+                let _ = unanswered.send(fingerprint);
+            }
+        });
     }
 
-    /// Authorize a discovered peer and add a client for it, which the user can then activate.
+    /// Authorize a discovered peer and add a client for it, which the user can then activate. If
+    /// there is one from an earlier pairing, it gets the current address instead.
     pub(super) fn add_discovered(
         &mut self,
         name: String,
@@ -65,6 +92,14 @@ impl Service {
         port: u16,
     ) {
         self.add_authorized_key(name.clone(), fingerprint.clone());
+        let fingerprint = parse_fingerprint(&fingerprint).unwrap_or(fingerprint);
+        // The user may have withdrawn the authorization and kept the client.
+        if let Some(handle) = self.client_manager.client_paired_with(&fingerprint) {
+            log::info!("client {handle} was paired again");
+            self.update_fix_ips(handle, addrs);
+            self.update_port(handle, port);
+            return;
+        }
         let handle = self.client_manager.add_with_config(ConfigClient {
             ips: addrs.into_iter().collect(),
             hostname: Some(name),
@@ -76,7 +111,7 @@ impl Service {
             active: false,
             enter_hook: None,
             leave_hook: None,
-            fingerprint: Some(parse_fingerprint(&fingerprint).unwrap_or(fingerprint)),
+            fingerprint: Some(fingerprint),
         });
         log::info!("added discovered client {handle}");
         let (c, s) = self.client_manager.get_state(handle).unwrap();
@@ -89,6 +124,11 @@ impl Service {
             log::warn!("not authorizing {desc:?}: {fp:?} is not a SHA-256 fingerprint");
             return;
         };
+        // It would let a client with an address of this computer send the input in a circle.
+        if fp == self.public_key_fingerprint {
+            log::warn!("not authorizing {desc:?}: the fingerprint is the one of this computer");
+            return;
+        }
         self.authorized_keys.write().expect("lock").insert(fp, desc);
         self.notify_authorized_keys();
     }
@@ -129,5 +169,28 @@ impl Service {
             .read()
             .expect("lock")
             .contains_key(fingerprint)
+    }
+}
+
+/// Whether two names mean the same computer. Macs announce their name with `.local` and Windows
+/// without it, and users type either.
+fn same_host(a: &str, b: &str) -> bool {
+    fn base(name: &str) -> String {
+        let name = name.trim_end_matches('.').to_lowercase();
+        name.strip_suffix(".local").unwrap_or(&name).to_owned()
+    }
+    base(a) == base(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_names_are_compared_without_local() {
+        assert!(same_host("Desk-Mac.local", "desk-mac"));
+        assert!(same_host("OfficePC", "officepc.local."));
+        assert!(!same_host("mac-1.local", "mac-2.local"));
+        assert!(!same_host("mac.example.org", "mac"));
     }
 }

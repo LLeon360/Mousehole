@@ -22,10 +22,14 @@ use windows as platform;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileClipboardError {
-    #[error("no usable file paths")]
+    #[error("there are no files on the clipboard. Copy some in the file manager first")]
     Empty,
     #[error("clipboard error: {0}")]
     Backend(String),
+    /// no program is installed that reads and writes the clipboard
+    #[cfg(target_os = "linux")]
+    #[error("copied files need the program wl-clipboard (on Wayland) or xclip (on X11)")]
+    NoHelper,
 }
 
 /// Put `paths` on the clipboard.
@@ -36,10 +40,9 @@ pub fn set_files(paths: &[PathBuf]) -> Result<(), FileClipboardError> {
     platform::set_files(paths)
 }
 
-/// The files on the clipboard. Directories and files that no longer exist are left out.
+/// The paths on the clipboard. They may be folders, or not exist any more.
 pub fn get_files() -> Result<Vec<PathBuf>, FileClipboardError> {
-    let mut paths = platform::get_files()?;
-    paths.retain(|path| path.is_file());
+    let paths = platform::get_files()?;
     if paths.is_empty() {
         return Err(FileClipboardError::Empty);
     }

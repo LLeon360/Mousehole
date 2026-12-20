@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use mousehole_ipc::{
     AsyncFrontendEventReader, AsyncFrontendRequestWriter, ClientConfig, ClientHandle, ClientState,
-    FrontendEvent, FrontendRequest, connect_async,
+    FileOffer, FrontendEvent, FrontendRequest, ShelfItem, connect_async,
 };
 
 use crate::CliError;
@@ -100,6 +100,45 @@ impl Daemon {
             _ => None,
         })
         .await
+    }
+
+    /// The fingerprint of this computer's certificate. Like [`Self::shelf`], this works once per
+    /// command.
+    pub(crate) async fn own_fingerprint(&mut self) -> Result<String, CliError> {
+        self.reply(|event| match event {
+            FrontendEvent::PublicKeyFingerprint(fingerprint) => Some(fingerprint),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The entries of the shelf. They are part of the state that the daemon sends on every new
+    /// connection, so this works once per command.
+    pub(crate) async fn shelf(&mut self) -> Result<Vec<ShelfItem>, CliError> {
+        self.reply(|event| match event {
+            FrontendEvent::ShelfUpdated(items) => Some(items),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The received files that wait for the user to accept them.
+    pub(crate) async fn file_offers(&mut self) -> Result<Vec<FileOffer>, CliError> {
+        self.send(FrontendRequest::ListFileOffers).await?;
+        self.reply(|event| match event {
+            FrontendEvent::FileOffers(offers) => Some(offers),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Returns `id` if the shelf has such an entry.
+    pub(crate) async fn existing_shelf_item(&mut self, id: u64) -> Result<u64, CliError> {
+        if self.shelf().await?.iter().any(|item| item.id == id) {
+            Ok(id)
+        } else {
+            Err(CliError::NoSuchShelfItem(id))
+        }
     }
 
     /// Returns `id` if there is such a client. The daemon does not report every request for a

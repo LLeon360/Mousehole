@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 
-use adw::prelude::*;
 use adw::subclass::prelude::*;
+use adw::{ActionRow, prelude::*};
 use glib::subclass::InitializingObject;
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
@@ -30,6 +30,8 @@ pub struct ClientRow {
     pub controllable_indicator: TemplateChild<gtk::Image>,
     #[template_child]
     pub pointer_speed: TemplateChild<PointerSpeedRow>,
+    #[template_child]
+    pub send_files_row: TemplateChild<ActionRow>,
     // Blocked while the row shows a value from the daemon, so that it is not sent back.
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,

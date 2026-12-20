@@ -10,7 +10,7 @@ use gtk::{
     glib::{self, closure_local},
 };
 
-use mousehole_ipc::FrontendRequest;
+use mousehole_ipc::{FrontendRequest, parse_fingerprint};
 
 use super::Window;
 use crate::{key_object::KeyObject, key_row::KeyRow, pairing::short_fingerprint};
@@ -79,6 +79,15 @@ impl Window {
     }
 
     pub(super) fn authorize(&self, name: String, fingerprint: String) {
+        if parse_fingerprint(&fingerprint)
+            .is_some_and(|fp| fp == *self.imp().own_fingerprint.borrow())
+        {
+            self.show_toast(
+                "Nothing was authorized, because that is the fingerprint of this computer. Enter \
+                 the one that the other computer shows.",
+            );
+            return;
+        }
         self.request(FrontendRequest::AuthorizeKey(name, fingerprint));
     }
 

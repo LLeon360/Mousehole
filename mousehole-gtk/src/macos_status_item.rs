@@ -7,11 +7,12 @@
 #![allow(clashing_extern_declarations)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_char, c_double, c_uint, c_void},
     path::PathBuf,
     ptr,
     sync::OnceLock,
+    time::Duration,
 };
 
 use adw::prelude::*;
@@ -44,11 +45,26 @@ struct StatusItem {
     menu: Id,
     button: Id,
     popover: Id,
+    /// The text field in the popover.
+    label: Id,
+    /// The popover was opened by [`set_remote`], not by a click.
+    hint_open: bool,
+    /// Another computer is controlled, so the text says how to return.
+    remote_active: bool,
+    /// The popover was opened by a file dragged to the icon, not by a click.
+    spring_open: bool,
 }
 
 thread_local! {
     static STATUS_ITEM: RefCell<Option<StatusItem>> = const { RefCell::new(None) };
+    /// Counts drag events. A close that was scheduled when a drag left only happens if no
+    /// other drag event came during the delay.
+    static DRAG_TOKEN: Cell<u64> = const { Cell::new(0) };
 }
+
+/// How long a file can be away from the icon and the popover before the popover closes again.
+const SPRING_CLOSE_DELAY: Duration = Duration::from_millis(700);
+const NO_COMPUTER_TEXT: &CStr = c"No computer is connected";
 
 pub fn setup(app: &adw::Application, window: &Window) {
     STATUS_ITEM.with(|item| {
@@ -92,6 +108,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
             let button = msg_send_id(status_item, sel(c"button"));
             assert!(!button.is_null(), "NSStatusItem.button was null");
             set_button_image(button);
+            make_button_a_drop_target(button);
             msg_send_void_id(button, sel(c"setToolTip:"), nsstring(c"Mousehole"));
 
             for item in menu_items(menu) {
@@ -109,7 +126,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 EVENT_MASK_LEFT_MOUSE_DOWN | EVENT_MASK_RIGHT_MOUSE_DOWN,
             );
 
-            let popover = build_drop_popover();
+            let (popover, label) = build_drop_popover();
 
             install_reopen_handler(delegate);
 
@@ -122,6 +139,10 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 menu,
                 button,
                 popover,
+                label,
+                hint_open: false,
+                remote_active: false,
+                spring_open: false,
             }));
         }
     });
@@ -294,6 +315,8 @@ fn present_window() {
 // Constants from AppKit.
 /// `NSDragOperationCopy`
 const NS_DRAG_OPERATION_COPY: usize = 1;
+/// `NSPopoverBehaviorApplicationDefined`: stays until the app closes it.
+const NS_POPOVER_BEHAVIOR_APPLICATION_DEFINED: isize = 0;
 /// `NSPopoverBehaviorTransient`: closes when the user clicks elsewhere.
 const NS_POPOVER_BEHAVIOR_TRANSIENT: isize = 1;
 /// `NSRectEdgeMinY`: below the button.
@@ -304,6 +327,9 @@ const NS_TEXT_ALIGNMENT_CENTER: isize = 2;
 const NS_EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
 /// `NSEventModifierFlagControl`. Control-click counts as a right click.
 const NS_EVENT_MODIFIER_FLAG_CONTROL: usize = 1 << 18;
+
+const DROP_TEXT: &CStr = c"Drop files here to send them to all connected computers";
+const DEFAULT_TOOLTIP: &CStr = c"Mousehole";
 
 const DROP_ZONE_WIDTH: c_double = 260.0;
 const DROP_ZONE_HEIGHT: c_double = 140.0;
@@ -344,14 +370,104 @@ extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
     }
 }
 
-unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
-    if msg_send_bool(popover, sel(c"isShown")) != 0 {
-        msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
+/// Say that this keyboard and mouse now control the computer `remote.0`, and which shortcut
+/// returns to this one, or that they control this one again. While another computer is
+/// controlled, the tooltip and the popover say how to get back. The popover also opens by
+/// itself, unless the user turned that off, because the pointer is on the other computer and
+/// cannot click the icon.
+pub fn set_remote(remote: Option<(String, String)>) {
+    // Release the borrow before calling AppKit.
+    let Some((button, popover, label, hint_open)) = STATUS_ITEM.with(|item| {
+        item.borrow()
+            .as_ref()
+            .map(|i| (i.button, i.popover, i.label, i.hint_open))
+    }) else {
         return;
+    };
+    let is_remote = remote.is_some();
+    let open_by_itself = is_remote && crate::prefs::return_hint_enabled();
+    unsafe {
+        match remote {
+            Some((name, bind)) => {
+                let shortcut = mac_shortcut(&bind);
+                set_text(
+                    label,
+                    &format!("Controlling {name}\nPress {shortcut} to return"),
+                );
+                set_tooltip(
+                    button,
+                    &format!("Controlling {name}. Press {shortcut} to return."),
+                );
+                if open_by_itself {
+                    // A click elsewhere must not close it: nobody clicks while the pointer is
+                    // on the other computer, and the note is for them.
+                    msg_send_void_isize(
+                        popover,
+                        sel(c"setBehavior:"),
+                        NS_POPOVER_BEHAVIOR_APPLICATION_DEFINED,
+                    );
+                    // No `activateIgnoringOtherApps:`: that would pull this app to the front.
+                    if msg_send_bool(popover, sel(c"isShown")) == 0 {
+                        show_popover(popover, button);
+                    }
+                }
+            }
+            None => {
+                msg_send_void_id(label, sel(c"setStringValue:"), nsstring(DROP_TEXT));
+                msg_send_void_id(button, sel(c"setToolTip:"), nsstring(DEFAULT_TOOLTIP));
+                msg_send_void_isize(popover, sel(c"setBehavior:"), NS_POPOVER_BEHAVIOR_TRANSIENT);
+                if hint_open && msg_send_bool(popover, sel(c"isShown")) != 0 {
+                    msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
+                }
+            }
+        }
     }
-    // An app without a Dock icon is not active by default, and its popover would not get the
-    // drag.
-    msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
+    STATUS_ITEM.with(|item| {
+        if let Some(i) = item.borrow_mut().as_mut() {
+            i.hint_open = open_by_itself;
+            i.remote_active = is_remote;
+        }
+    });
+}
+
+unsafe fn set_text(label: Id, text: &str) {
+    if let Ok(text) = CString::new(text) {
+        msg_send_void_id(label, sel(c"setStringValue:"), nsstring(&text));
+    }
+}
+
+unsafe fn set_tooltip(button: Id, text: &str) {
+    if let Ok(text) = CString::new(text) {
+        msg_send_void_id(button, sel(c"setToolTip:"), nsstring(&text));
+    }
+}
+
+/// The shortcut as the Mac shows it: `LeftCtrl+LeftShift+LeftMeta+LeftAlt` becomes `⌃⇧⌘⌥`.
+/// Other keys keep their names, after the modifiers.
+fn mac_shortcut(bind: &str) -> String {
+    let (mut modifiers, mut keys) = (String::new(), Vec::new());
+    for key in bind.split('+') {
+        let key = key.trim();
+        let name = key.trim_start_matches("Left").trim_start_matches("Right");
+        match name {
+            "Ctrl" | "Control" => modifiers.push('⌃'),
+            "Shift" => modifiers.push('⇧'),
+            "Meta" | "Super" | "Cmd" => modifiers.push('⌘'),
+            "Alt" | "Option" => modifiers.push('⌥'),
+            _ if !key.is_empty() => keys.push(key.to_string()),
+            _ => {}
+        }
+    }
+    if modifiers.is_empty() && keys.is_empty() {
+        // The daemon sends words when it has no shortcut to name.
+        return bind.to_string();
+    }
+    keys.insert(0, modifiers);
+    keys.retain(|k| !k.is_empty());
+    keys.join("+")
+}
+
+unsafe fn show_popover(popover: Id, button: Id) {
     // An empty rect stands for the whole button.
     msg_send_show_popover(
         popover,
@@ -367,9 +483,20 @@ unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
     );
 }
 
-/// The popover with the area to drop files on.
-unsafe fn build_drop_popover() -> Id {
-    let drop_view = new_drop_view();
+unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
+    if msg_send_bool(popover, sel(c"isShown")) != 0 {
+        msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
+        return;
+    }
+    // An app without a Dock icon is not active by default, and its popover would not get the
+    // drag.
+    msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
+    show_popover(popover, button);
+}
+
+/// The popover with the area to drop files on, and the text field in it.
+unsafe fn build_drop_popover() -> (Id, Id) {
+    let (drop_view, label) = new_drop_view();
 
     let controller = msg_send_id(
         msg_send_id(class(c"NSViewController"), sel(c"alloc")),
@@ -389,10 +516,10 @@ unsafe fn build_drop_popover() -> Id {
         DROP_ZONE_WIDTH,
         DROP_ZONE_HEIGHT,
     );
-    msg_send_id(popover, sel(c"retain"))
+    (msg_send_id(popover, sel(c"retain")), label)
 }
 
-unsafe fn new_drop_view() -> Id {
+unsafe fn new_drop_view() -> (Id, Id) {
     let view_class = drop_view_class();
     let view = msg_send_id_rect(
         msg_send_id(view_class, sel(c"alloc")),
@@ -413,9 +540,9 @@ unsafe fn new_drop_view() -> Id {
     );
     msg_send_void_id(view, sel(c"registerForDraggedTypes:"), types);
 
-    let label = make_drop_label(c"Drop files here to send them to all connected computers");
+    let label = make_drop_label(DROP_TEXT);
     msg_send_void_id(view, sel(c"addSubview:"), label);
-    view
+    (view, label)
 }
 
 unsafe fn make_drop_label(text: &CStr) -> Id {
@@ -451,39 +578,140 @@ fn drop_view_class() -> Class {
         let class = objc_allocateClassPair(superclass, class_name.as_ptr(), 0);
         assert!(!class.is_null(), "failed to allocate drop view class");
 
-        // The methods of NSDraggingDestination. In the type strings, `Q` is the unsigned
-        // integer NSDragOperation and `c` is BOOL.
-        class_addMethod(
-            class,
-            sel(c"draggingEntered:"),
-            dragging_entered as *const c_void,
-            c"Q@:@".as_ptr(),
-        );
-        class_addMethod(
-            class,
-            sel(c"draggingUpdated:"),
-            dragging_entered as *const c_void,
-            c"Q@:@".as_ptr(),
-        );
-        class_addMethod(
-            class,
-            sel(c"prepareForDragOperation:"),
-            prepare_for_drag as *const c_void,
-            c"c@:@".as_ptr(),
-        );
-        class_addMethod(
-            class,
-            sel(c"performDragOperation:"),
-            perform_drag as *const c_void,
-            c"c@:@".as_ptr(),
-        );
+        add_dragging_methods(class);
         objc_registerClassPair(class);
         class as usize
     }) as Class
 }
 
+/// The methods of NSDraggingDestination. In the type strings, `Q` is the unsigned integer
+/// NSDragOperation, `c` is BOOL and `v` is void.
+unsafe fn add_dragging_methods(class: Class) {
+    for (name, imp) in [
+        (c"draggingEntered:", dragging_entered as *const c_void),
+        (c"draggingUpdated:", dragging_entered as *const c_void),
+    ] {
+        class_addMethod(class, sel(name), imp, c"Q@:@".as_ptr());
+    }
+    for (name, imp) in [
+        (c"draggingExited:", dragging_exited as *const c_void),
+        (c"draggingEnded:", dragging_exited as *const c_void),
+    ] {
+        class_addMethod(class, sel(name), imp, c"v@:@".as_ptr());
+    }
+    for (name, imp) in [
+        (
+            c"prepareForDragOperation:",
+            prepare_for_drag as *const c_void,
+        ),
+        (c"performDragOperation:", perform_drag as *const c_void),
+    ] {
+        class_addMethod(class, sel(name), imp, c"c@:@".as_ptr());
+    }
+}
+
+/// Let the menu bar icon itself take a drag, so that the popover opens when a file reaches it.
+/// The button gets a subclass of its own class with the drag methods. Its clicks still work as
+/// before, which a view laid over the button would break.
+unsafe fn make_button_a_drop_target(button: Id) {
+    let name = CString::new("MouseholeStatusButton").unwrap();
+    let mut button_class = objc_getClass(name.as_ptr());
+    if button_class.is_null() {
+        button_class = objc_allocateClassPair(object_getClass(button), name.as_ptr(), 0);
+        assert!(
+            !button_class.is_null(),
+            "failed to allocate status button class"
+        );
+        add_dragging_methods(button_class);
+        objc_registerClassPair(button_class);
+    }
+    object_setClass(button, button_class);
+    let types = msg_send_id_id(
+        class(c"NSArray"),
+        sel(c"arrayWithObject:"),
+        nsstring(c"public.file-url"),
+    );
+    msg_send_void_id(button, sel(c"registerForDraggedTypes:"), types);
+}
+
+/// A file is over the icon or the popover. Open the popover if it is not open, so that the
+/// file can be dropped there or on the icon, and keep it open while the file is over either.
 extern "C" fn dragging_entered(_this: Id, _cmd: Sel, _sender: Id) -> usize {
+    // Cancels a close that is waiting.
+    DRAG_TOKEN.with(|t| t.set(t.get() + 1));
+    let Some((button, popover, label, remote_active, window)) = STATUS_ITEM.with(|item| {
+        item.borrow().as_ref().map(|i| {
+            (
+                i.button,
+                i.popover,
+                i.label,
+                i.remote_active,
+                i.window.upgrade(),
+            )
+        })
+    }) else {
+        return NS_DRAG_OPERATION_COPY;
+    };
+    unsafe {
+        if msg_send_bool(popover, sel(c"isShown")) != 0 {
+            return NS_DRAG_OPERATION_COPY;
+        }
+        if !remote_active {
+            let connected = window.is_some_and(|w| w.has_connected_computer());
+            let text = if connected {
+                DROP_TEXT
+            } else {
+                NO_COMPUTER_TEXT
+            };
+            msg_send_void_id(label, sel(c"setStringValue:"), nsstring(text));
+        }
+        // The popover only gets the drag if the app is active, as when it is opened by a click.
+        let ns_app = msg_send_id(class(c"NSApplication"), sel(c"sharedApplication"));
+        msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
+        show_popover(popover, button);
+    }
+    STATUS_ITEM.with(|item| {
+        if let Some(i) = item.borrow_mut().as_mut() {
+            i.spring_open = true;
+        }
+    });
     NS_DRAG_OPERATION_COPY
+}
+
+/// The file left the icon or the popover, or the drag ended. Close the popover that it opened,
+/// unless it came back, or went to the other one, within the delay.
+extern "C" fn dragging_exited(_this: Id, _cmd: Sel, _sender: Id) {
+    let token = DRAG_TOKEN.with(|t| {
+        t.set(t.get() + 1);
+        t.get()
+    });
+    glib::timeout_add_local_once(SPRING_CLOSE_DELAY, move || {
+        if DRAG_TOKEN.with(Cell::get) != token {
+            return;
+        }
+        close_spring_popover();
+    });
+}
+
+fn close_spring_popover() {
+    let Some((popover, spring_open)) =
+        STATUS_ITEM.with(|item| item.borrow().as_ref().map(|i| (i.popover, i.spring_open)))
+    else {
+        return;
+    };
+    if !spring_open {
+        return;
+    }
+    unsafe {
+        if msg_send_bool(popover, sel(c"isShown")) != 0 {
+            msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut());
+        }
+    }
+    STATUS_ITEM.with(|item| {
+        if let Some(i) = item.borrow_mut().as_mut() {
+            i.spring_open = false;
+        }
+    });
 }
 
 extern "C" fn prepare_for_drag(_this: Id, _cmd: Sel, _sender: Id) -> Bool {
@@ -496,9 +724,11 @@ extern "C" fn perform_drag(_this: Id, _cmd: Sel, sender: Id) -> Bool {
         return 0;
     }
     deliver_dropped_files(paths);
+    DRAG_TOKEN.with(|t| t.set(t.get() + 1));
     STATUS_ITEM.with(|item| {
-        if let Some(popover) = item.borrow().as_ref().map(|i| i.popover) {
-            unsafe { msg_send_void_id(popover, sel(c"performClose:"), ptr::null_mut()) };
+        if let Some(i) = item.borrow_mut().as_mut() {
+            i.spring_open = false;
+            unsafe { msg_send_void_id(i.popover, sel(c"performClose:"), ptr::null_mut()) };
         }
     });
     1
@@ -614,6 +844,8 @@ unsafe fn nsstring(value: &CStr) -> Id {
 extern "C" {
     fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
     fn objc_getClass(name: *const c_char) -> Class;
+    fn object_getClass(object: Id) -> Class;
+    fn object_setClass(object: Id, class: Class) -> Class;
     fn objc_registerClassPair(class: Class);
     fn sel_registerName(name: *const c_char) -> Sel;
     fn class_addMethod(class: Class, name: Sel, imp: *const c_void, types: *const c_char) -> Bool;
@@ -684,4 +916,26 @@ extern "C" {
         y: c_double,
         view: Id,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mac_shortcut;
+
+    #[test]
+    fn modifiers_become_symbols() {
+        assert_eq!(mac_shortcut("LeftCtrl+LeftShift+LeftMeta+LeftAlt"), "⌃⇧⌘⌥");
+        assert_eq!(mac_shortcut("RightCtrl+RightAlt"), "⌃⌥");
+    }
+
+    #[test]
+    fn other_keys_follow_the_modifiers() {
+        assert_eq!(mac_shortcut("LeftCtrl+Escape"), "⌃+Escape");
+        assert_eq!(mac_shortcut("ScrollLock"), "ScrollLock");
+    }
+
+    #[test]
+    fn words_from_the_daemon_stay() {
+        assert_eq!(mac_shortcut("the release shortcut"), "the release shortcut");
+    }
 }

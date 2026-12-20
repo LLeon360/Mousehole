@@ -70,6 +70,16 @@ impl Service {
             return; // the client was removed while connecting
         }
         match error {
+            ConnectionError::DifferentComputer { fingerprint, .. }
+            | ConnectionError::Unauthorized { fingerprint, .. }
+                if fingerprint == self.public_key_fingerprint =>
+            {
+                if self.reported_certificates.insert((handle, fingerprint)) {
+                    self.report_device_lost(handle, DeviceLostReason::ThisComputer);
+                }
+                // the client may have another address now
+                self.resolve(handle);
+            }
             ConnectionError::DifferentComputer { fingerprint, .. } => {
                 if self.reported_certificates.insert((handle, fingerprint)) {
                     self.report_device_lost(handle, DeviceLostReason::DifferentComputer);

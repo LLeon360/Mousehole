@@ -20,6 +20,9 @@ pub(super) struct Incoming {
 impl Service {
     pub(super) fn handle_emulation_event(&mut self, event: EmulationEvent) {
         match event {
+            // a client with an address of this computer, see `DeviceLostReason::ThisComputer`
+            EmulationEvent::ConnectionAttempt { fingerprint }
+                if fingerprint == self.public_key_fingerprint => {}
             EmulationEvent::ConnectionAttempt { fingerprint } => {
                 self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
             }
@@ -80,7 +83,7 @@ impl Service {
     }
 
     pub(super) fn change_port(&mut self, port: u16) {
-        if self.port != port {
+        if self.port != port || self.listen_problem.is_some() {
             self.emulation.request_port_change(port);
         } else {
             self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
@@ -92,9 +95,11 @@ impl Service {
     fn port_changed(&mut self, port: u16) {
         let changed = self.port != port;
         self.port = port;
+        self.listen_problem = None;
         self.share.change_port(port);
         self.discovery.change_port(port);
         self.notify_frontend(FrontendEvent::PortChanged(port, None));
+        self.notify_frontend(FrontendEvent::ListenProblem(None));
         if changed {
             self.config.set_port(port);
             self.save_config();

@@ -26,6 +26,8 @@ pub struct OpenDialog {
     /// The user was told that another computer wants to connect too. Once is enough, because
     /// someone could send any number of requests.
     mentioned_others: Cell<bool>,
+    /// what to do next, in the dialog that shows our code
+    instructions: Option<gtk::Label>,
 }
 
 impl Window {
@@ -175,11 +177,14 @@ impl Window {
         code_label.set_margin_top(6);
         code_label.set_margin_bottom(6);
         dialog.content.append(&code_label);
-        dialog.body(
+        let instructions = dialog.body(
             "Confirm here once you have selected it. If that computer shows this code too \
              instead of asking for it, confirm on both. If it shows nothing, it has probably \
              authorized this one already: compare fingerprints instead.",
         );
+        if let Some(open) = &mut *self.imp().pairing_dialog.borrow_mut() {
+            open.instructions = Some(instructions);
+        }
         let confirm = dialog.button("Confirm", {
             let fingerprint = fingerprint.to_owned();
             move |window| {
@@ -192,6 +197,23 @@ impl Window {
         dialog.fingerprint_button(fingerprint);
         dialog.button("Cancel", |_| {}).add_css_class("flat");
         dialog.window.present();
+    }
+
+    /// The other computer did not answer when we started pairing with it.
+    pub(super) fn show_pairing_unanswered(&self, fingerprint: &str) {
+        if let Some(open) = &*self.imp().pairing_dialog.borrow() {
+            if open.fingerprint.as_deref() == Some(fingerprint) {
+                if let Some(label) = &open.instructions {
+                    label.set_label(
+                        "That computer does not answer, so it cannot ask for the code. Check \
+                         that Mousehole is open there, that both computers are on the same \
+                         network, and that no firewall blocks Mousehole. Then cancel and try \
+                         again.",
+                    );
+                    label.add_css_class("warning");
+                }
+            }
+        }
     }
 
     /// The code for pairing with `fingerprint`, or `None` before the daemon has told
@@ -208,6 +230,7 @@ impl Window {
             window: window.clone(),
             fingerprint: fingerprint.map(str::to_owned),
             mentioned_others: Cell::new(false),
+            instructions: None,
         }));
         if let Some(previous) = previous {
             previous.window.close();

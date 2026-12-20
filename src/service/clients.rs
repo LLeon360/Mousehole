@@ -279,13 +279,44 @@ impl Service {
                 self.client_manager.set_resolving(handle, false);
                 match ips {
                     Ok(ips) => self.client_manager.set_dns_ips(handle, &hostname, ips),
-                    // Windows now and then fails to find a `.local` name that it knows, so
-                    // the addresses from the last lookup stay in use.
-                    Err(e) => log::warn!("could not resolve {hostname}: {e}"),
+                    // Windows now and then fails to find a `.local` name that it knows. If the
+                    // computer was not discovered either, the last addresses stay in use.
+                    Err(e) => {
+                        log::warn!("could not resolve {hostname}: {e}");
+                        self.use_discovered_addrs(handle);
+                    }
                 }
                 self.address_changed(handle);
             }
         }
+    }
+
+    /// Give a client without an address the one that its computer announces on the network.
+    pub(super) fn use_discovered_addrs_for_unresolved(&mut self) {
+        for handle in self.client_manager.registered_clients() {
+            let ips = self.client_manager.get_ips(handle);
+            if ips.is_some_and(|ips| ips.is_empty()) && self.use_discovered_addrs(handle) {
+                self.address_changed(handle);
+            }
+        }
+    }
+
+    /// Returns whether the computer of the client was discovered. The announcement may be forged,
+    /// like the answer to a name lookup, so this only says where to connect to. The certificate is
+    /// checked before anything is sent.
+    fn use_discovered_addrs(&mut self, handle: ClientHandle) -> bool {
+        let Some((client, _)) = self.client_manager.get_state(handle) else {
+            return false;
+        };
+        let Some(hostname) = client.hostname else {
+            return false;
+        };
+        let Some(addrs) = self.discovered_addrs(&hostname, client.fingerprint.as_deref()) else {
+            return false;
+        };
+        log::info!("using the announced addresses of {hostname}: {addrs:?}");
+        self.client_manager.set_dns_ips(handle, &hostname, addrs);
+        true
     }
 }
 

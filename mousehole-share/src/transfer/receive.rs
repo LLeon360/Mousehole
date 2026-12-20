@@ -125,10 +125,15 @@ impl IncomingFiles {
     }
 
     fn report_failure(&self, fingerprint: &str, error: &TransferError) {
+        let mut reason = error.to_string();
+        if matches!(error, TransferError::Io(_)) {
+            // the user may have deleted, moved or protected the folder
+            reason.push_str(&format!(". The folder is {}", self.dest_dir.display()));
+        }
         log::warn!("could not receive files from {fingerprint}: {error}");
         let _ = self.events.send(ShareEvent::FilesReceiveFailed {
             fingerprint: fingerprint.to_owned(),
-            reason: error.to_string(),
+            reason,
         });
     }
 
@@ -523,6 +528,19 @@ mod tests {
             std::fs::remove_dir_all(&*t.dir).unwrap();
             assert!(t.incoming.respond(PEER.into(), offer, true).await.is_none());
             assert!(t.next_failure().await.contains("could not be saved"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unusable_folder_is_named() {
+        run(async {
+            let mut t = Fixture::new(false);
+            let folder = t.dir.file("not a folder", b"");
+            t.incoming.dest_dir = folder.clone();
+            t.offer(1).await;
+            let reason = t.next_failure().await;
+            assert!(reason.contains(&folder.display().to_string()), "{reason}");
         })
         .await;
     }

@@ -3,7 +3,7 @@
 //! An application has to keep running to serve what it put on the clipboard. `wl-copy` and `xclip`
 //! do that in the background.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -27,13 +27,26 @@ fn in_order_of_preference(wayland: Helper, x11: Helper) -> [Helper; 2] {
     }
 }
 
-/// Run `action` with each helper until one succeeds, and return the last error otherwise.
+/// Run `action` with each helper until one succeeds. Otherwise return the last error of a helper
+/// that is installed, because it says more than that the other one is missing.
+fn helper_error(program: &str, error: io::Error) -> FileClipboardError {
+    match error.kind() {
+        io::ErrorKind::NotFound => FileClipboardError::NoHelper,
+        _ => FileClipboardError::Backend(format!("{program}: {error}")),
+    }
+}
+
 fn try_helpers<T>(
     helpers: [Helper; 2],
     action: impl Fn(Helper) -> Result<T, FileClipboardError>,
 ) -> Result<T, FileClipboardError> {
     let [first, second] = helpers;
-    action(first).or_else(|_| action(second))
+    action(first).or_else(|first_error| {
+        action(second).map_err(|e| match e {
+            FileClipboardError::NoHelper => first_error,
+            e => e,
+        })
+    })
 }
 
 pub fn set_files(paths: &[PathBuf]) -> Result<(), FileClipboardError> {
@@ -41,7 +54,7 @@ pub fn set_files(paths: &[PathBuf]) -> Result<(), FileClipboardError> {
     try_helpers(
         in_order_of_preference(WL_COPY, XCLIP_COPY),
         |(program, args)| {
-            let error = |e| FileClipboardError::Backend(format!("{program}: {e}"));
+            let error = |e| helper_error(program, e);
             let mut child = Command::new(program)
                 .args(args)
                 .stdin(Stdio::piped())
@@ -72,11 +85,11 @@ pub fn get_files() -> Result<Vec<PathBuf>, FileClipboardError> {
             let output = Command::new(program)
                 .args(args)
                 .output()
-                .map_err(|e| FileClipboardError::Backend(format!("{program}: {e}")))?;
-            // this is also the result when the clipboard has something other than files
+                .map_err(|e| helper_error(program, e))?;
+            // the helper fails when the clipboard has something other than files
             if !output.status.success() {
-                let message = format!("{program} exited with {}", output.status);
-                return Err(FileClipboardError::Backend(message));
+                log::debug!("{program} exited with {}", output.status);
+                return Err(FileClipboardError::Empty);
             }
             let paths = uri_list::parse(&String::from_utf8_lossy(&output.stdout));
             if paths.is_empty() {
@@ -85,4 +98,25 @@ pub fn get_files() -> Result<Vec<PathBuf>, FileClipboardError> {
             Ok(paths)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_helper_is_only_reported_if_the_other_one_is_missing_too() {
+        let missing = || Err::<(), _>(FileClipboardError::NoHelper);
+        let error = |first_is_missing: bool| {
+            let action = |(program, _): Helper| match (program, first_is_missing) {
+                ("wl-paste", false) | ("xclip", true) => Err(FileClipboardError::Empty),
+                _ => missing(),
+            };
+            try_helpers([WL_PASTE, XCLIP_PASTE], action).unwrap_err()
+        };
+        assert!(matches!(error(true), FileClipboardError::Empty));
+        assert!(matches!(error(false), FileClipboardError::Empty));
+        let error = try_helpers([WL_PASTE, XCLIP_PASTE], |_| missing()).unwrap_err();
+        assert!(matches!(error, FileClipboardError::NoHelper));
+    }
 }

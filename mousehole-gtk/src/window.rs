@@ -12,9 +12,12 @@ mod imp;
 mod input_status;
 mod nearby_computers;
 mod pairing_dialogs;
+mod problems;
 mod received_files;
 mod send_files;
+mod send_help;
 mod shelf;
+mod speed_offer;
 mod tour;
 
 use adw::prelude::*;
@@ -143,9 +146,15 @@ impl Window {
     }
 
     fn request_port_change(&self) {
-        let text = self.imp().port_entry.text();
-        let port = text.parse::<u16>().unwrap_or(DEFAULT_PORT);
-        self.request(FrontendRequest::ChangePort(port));
+        match parse_port(&self.imp().port_entry.text()) {
+            Some(port) => self.request(FrontendRequest::ChangePort(port)),
+            None => self.show_toast("The port has to be a number from 1 to 65535"),
+        }
+    }
+
+    /// The daemon is gone, and with it the control over another computer.
+    pub(crate) fn daemon_lost(&self) {
+        self.set_control_status(None, None);
     }
 
     fn request_own_pointer_speed(&self, percent: u16) {
@@ -167,6 +176,14 @@ impl Window {
 
     fn add_toast(&self, toast: adw::Toast) {
         self.imp().toast_overlay.add_toast(toast);
+    }
+}
+
+/// The port in the entry, which shows the default one as its placeholder while it is empty.
+fn parse_port(text: &str) -> Option<u16> {
+    match text.trim() {
+        "" => Some(DEFAULT_PORT),
+        text => text.parse().ok().filter(|port| *port != 0),
     }
 }
 
@@ -196,5 +213,19 @@ fn row_button(icon: &str, tooltip: &str) -> gtk::Button {
 fn clear_list(list: &gtk::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_usable_ports_are_accepted() {
+        assert_eq!(parse_port(""), Some(DEFAULT_PORT));
+        assert_eq!(parse_port(" 4343 "), Some(4343));
+        for text in ["0", "70000", "-1", "port"] {
+            assert_eq!(parse_port(text), None);
+        }
     }
 }

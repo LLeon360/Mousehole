@@ -10,12 +10,19 @@ use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, gli
 
 use mousehole_ipc::{DEFAULT_PORT, FrontendRequestWriter};
 
-use super::pairing_dialogs::OpenDialog;
+use super::{pairing_dialogs::OpenDialog, speed_offer::ClientSpeed};
 use crate::{layout_grid::LayoutGrid, pointer_speed_row::PointerSpeedRow};
 
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/window.ui")]
 pub struct Window {
+    // Only used on macOS, where the menu bar icon has the note.
+    #[template_child]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub return_hint_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub return_hint_switch: TemplateChild<gtk::Switch>,
     #[template_child]
     pub authorized_placeholder: TemplateChild<ActionRow>,
     #[template_child]
@@ -51,6 +58,20 @@ pub struct Window {
     #[template_child]
     pub input_capture_button: TemplateChild<Button>,
     #[template_child]
+    pub problem_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub listen_problem_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub config_problem_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub speed_offer_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub speed_offer_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub speed_offer_button: TemplateChild<Button>,
+    #[template_child]
+    pub send_help_button: TemplateChild<Button>,
+    #[template_child]
     pub firewall_group: TemplateChild<PreferencesGroup>,
     #[template_child]
     pub firewall_status_row: TemplateChild<ActionRow>,
@@ -74,6 +95,8 @@ pub struct Window {
 
     pub clients: RefCell<Option<gio::ListStore>>,
     pub layout_grid: RefCell<Option<LayoutGrid>>,
+    /// What decides whether a speed is offered, by client.
+    pub speeds: RefCell<std::collections::BTreeMap<mousehole_ipc::ClientHandle, ClientSpeed>>,
     pub authorized: RefCell<Option<gio::ListStore>>,
     /// Rows of the computers found on the network, by fingerprint.
     pub discovered_rows: RefCell<HashMap<String, ActionRow>>,
@@ -182,6 +205,11 @@ impl Window {
     }
 
     #[template_callback]
+    fn handle_retry_listening(&self) {
+        self.obj().retry_listening();
+    }
+
+    #[template_callback]
     fn handle_emulation(&self) {
         self.obj().request_emulation();
     }
@@ -233,6 +261,21 @@ impl Window {
     }
 
     #[template_callback]
+    fn handle_speed_offer_accept(&self, _: &Button) {
+        self.obj().accept_speed_offer();
+    }
+
+    #[template_callback]
+    fn handle_speed_offer_adjust(&self, _: &Button) {
+        self.obj().adjust_offered_speed();
+    }
+
+    #[template_callback]
+    fn handle_speed_offer_dismiss(&self, _: &Button) {
+        self.obj().dismiss_speed_offer();
+    }
+
+    #[template_callback]
     fn handle_shelf_push(&self, _button: &Button) {
         self.obj().request_shelf_push();
     }
@@ -270,8 +313,19 @@ impl ObjectImpl for Window {
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
         let obj = self.obj();
+        #[cfg(target_os = "macos")]
+        {
+            // Only the macOS menu bar icon has this note.
+            self.return_hint_group.set_visible(true);
+            self.return_hint_switch
+                .set_active(crate::prefs::return_hint_enabled());
+            self.return_hint_switch.connect_active_notify(|switch| {
+                crate::prefs::set_return_hint_enabled(switch.is_active());
+            });
+        }
         obj.setup_icon();
         obj.setup_sidebar();
+        obj.setup_send_help();
         obj.setup_clients();
         obj.setup_authorized();
         obj.rebuild_received_list();

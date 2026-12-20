@@ -204,6 +204,85 @@
                                   <object class="GtkBox">
                                     <property name="orientation">vertical</property>
                                     <property name="spacing">12</property>
+                                    <!-- shown by Window::show_problem -->
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="problem_group">
+                                        <property name="visible">false</property>
+                                        <child>
+                                          <object class="AdwActionRow" id="listen_problem_row">
+                                            <property name="visible">false</property>
+                                            <property name="title" translatable="yes">Other computers can't connect to this one</property>
+                                            <property name="icon-name">dialog-warning-symbolic</property>
+                                            <child>
+                                              <object class="GtkButton">
+                                                <property name="label" translatable="yes">Try again</property>
+                                                <signal name="clicked" handler="handle_retry_listening" swapped="true"/>
+                                                <property name="valign">center</property>
+                                                <style>
+                                                  <class name="flat"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <style>
+                                              <class name="warning"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="AdwActionRow" id="config_problem_row">
+                                            <property name="visible">false</property>
+                                            <property name="title" translatable="yes">Problem with the settings file</property>
+                                            <property name="icon-name">dialog-warning-symbolic</property>
+                                            <style>
+                                              <class name="warning"/>
+                                            </style>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
+                                    <!-- shown by Window::refresh_speed_offer -->
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="speed_offer_group">
+                                        <property name="visible">false</property>
+                                        <child>
+                                          <object class="AdwActionRow" id="speed_offer_row">
+                                            <property name="icon-name">input-mouse-symbolic</property>
+                                            <child>
+                                              <object class="GtkButton">
+                                                <property name="label" translatable="yes">Adjust</property>
+                                                <property name="tooltip-text" translatable="yes">Choose another speed</property>
+                                                <signal name="clicked" handler="handle_speed_offer_adjust" swapped="true"/>
+                                                <property name="valign">center</property>
+                                                <style>
+                                                  <class name="flat"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkButton" id="speed_offer_button">
+                                                <signal name="clicked" handler="handle_speed_offer_accept" swapped="true"/>
+                                                <property name="valign">center</property>
+                                                <style>
+                                                  <class name="suggested-action"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkButton">
+                                                <property name="icon-name">window-close-symbolic</property>
+                                                <property name="tooltip-text" translatable="yes">Keep the speed as it is</property>
+                                                <signal name="clicked" handler="handle_speed_offer_dismiss" swapped="true"/>
+                                                <property name="valign">center</property>
+                                                <style>
+                                                  <class name="flat"/>
+                                                  <class name="circular"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
                                     <!-- shown by Window::detect_firewall_status -->
                                     <child>
                                       <object class="AdwPreferencesGroup" id="firewall_group">
@@ -531,6 +610,20 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                         <property name="header-suffix">
                                           <object class="GtkBox">
                                             <property name="spacing">6</property>
+                                            <!-- opens a note, see window/send_help.rs -->
+                                            <child>
+                                              <object class="GtkButton" id="send_help_button">
+                                                <property name="label">?</property>
+                                                <property name="valign">center</property>
+                                                <accessibility>
+                                                  <property name="label" translatable="yes">How to send files</property>
+                                                </accessibility>
+                                                <style>
+                                                  <class name="flat"/>
+                                                  <class name="circular"/>
+                                                </style>
+                                              </object>
+                                            </child>
                                             <child>
                                               <object class="GtkButton">
                                                 <signal name="clicked" handler="handle_received_clear" swapped="true"/>
@@ -702,6 +795,25 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                                 <property name="tooltip-text" translatable="yes">Shows what has to change, with the exact commands, before anything is run</property>
                                                 <property name="valign">center</property>
                                                 <signal name="clicked" handler="handle_firewall_setup" swapped="true"/>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </child>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="return_hint_group">
+                                        <property name="visible">false</property>
+                                        <property name="title" translatable="yes">Menu bar</property>
+                                        <child>
+                                          <object class="AdwActionRow">
+                                            <property name="title" translatable="yes">Show how to return</property>
+                                            <property name="subtitle" translatable="yes">While this keyboard and mouse control another computer, open a note under the menu bar icon with the shortcut that brings you back</property>
+                                            <property name="activatable-widget">return_hint_switch</property>
+                                            <child>
+                                              <object class="GtkSwitch" id="return_hint_switch">
+                                                <property name="valign">center</property>
+                                                <property name="active">true</property>
                                               </object>
                                             </child>
                                           </object>

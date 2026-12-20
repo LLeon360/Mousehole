@@ -45,9 +45,16 @@ pub enum ShareEvent {
     },
     /// All files of one request were passed on to at least one peer. Whether the peer could save
     /// them is not known.
-    FilesSent { count: usize },
+    FilesSent {
+        count: usize,
+        /// the chosen files that were not sent, with the reasons, for the user
+        skipped: Option<String>,
+    },
     /// files could not be sent, for this reason
     FilesSendFailed(String),
+    /// The user asked for something to be done with the clipboard or the shelf, and it could not
+    /// be done. A full sentence for the user.
+    ClipboardFailed(String),
     /// a peer asked to lock this computer
     LockRequested,
     /// the shelf changed; has all entries, newest first
