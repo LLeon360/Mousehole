@@ -1,6 +1,5 @@
 //! The command line and the configuration file.
 
-use crate::crypto;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
@@ -420,48 +419,6 @@ pub enum ConfigError {
     Watcher(#[from] notify::Error),
 }
 
-/// Folder used by Lan Mouse.
-const LEGACY_CONFIG_DIR: &str = "lan-mouse";
-
-/// Files taken over from [`LEGACY_CONFIG_DIR`], with their names here. The certificate is among
-/// them so that other computers still recognise this one. It is copied last, because its presence
-/// marks the import as complete.
-const LEGACY_FILES: [(&str, &str); 3] = [
-    ("config.toml", CONFIG_FILE_NAME),
-    ("gtk-theme", "gtk-theme"),
-    ("lan-mouse.pem", CERT_FILE_NAME),
-];
-
-/// Copy the files of an existing Lan Mouse installation into `dir`. The originals, and files
-/// that `dir` already has, are left alone.
-///
-/// Whether there is anything to do depends on the certificate, because another program, such as a
-/// dotfile manager, may have created the folder before Mousehole first ran.
-fn import_legacy_config(legacy_dir: &Path, dir: &Path) -> Result<(), io::Error> {
-    if dir.join(CERT_FILE_NAME).exists() {
-        return Ok(());
-    }
-    for (from, name) in LEGACY_FILES {
-        let (from, to) = (legacy_dir.join(from), dir.join(name));
-        if !from.exists() || to.exists() {
-            continue;
-        }
-        fs::create_dir_all(dir)?;
-        // renamed when it is complete, so that an interrupted copy is never used
-        let partial = dir.join(format!("{name}.import"));
-        if partial.exists() {
-            fs::remove_file(&partial)?; // a copied certificate is read-only
-        }
-        fs::copy(&from, &partial)?;
-        if name == CERT_FILE_NAME {
-            crypto::restrict_key_file_permissions(&partial)?;
-        }
-        fs::rename(&partial, &to)?;
-        log::info!("imported {from:?} as {to:?}");
-    }
-    Ok(())
-}
-
 /// Saving a setting overwrites the configuration file. If it cannot be read, for example because
 /// of a typo, the clients and authorized computers in it would be lost.
 fn keep_unreadable_config(path: &Path) {
@@ -520,10 +477,6 @@ impl Config {
         let args = Args::parse();
 
         let default_dir = mousehole_ipc::config_dir()?;
-        let legacy_dir = mousehole_ipc::config_base_dir()?.join(LEGACY_CONFIG_DIR);
-        if let Err(e) = import_legacy_config(&legacy_dir, &default_dir) {
-            log::warn!("could not import the configuration in {legacy_dir:?}: {e}");
-        }
 
         // --config <file> overrules default location
         let config_path = args
@@ -857,7 +810,7 @@ mod tests {
         dir
     }
 
-    /// The file may come from Lan Mouse or another version, with settings that do not exist here.
+    /// The file may come from another version, with settings that do not exist here.
     #[test]
     fn unknown_settings_are_ignored() {
         let config: ConfigToml = toml::from_str(
@@ -1090,86 +1043,5 @@ mod tests {
         assert_ne!(metadata.ino(), inode, "the file was written in place");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing is left");
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn imports_legacy_config_and_certificate_once() {
-        let base = scratch_dir("import");
-        let (legacy, dir) = (base.join("lan-mouse"), base.join("mousehole"));
-        fs::create_dir(&legacy).unwrap();
-        fs::write(legacy.join("config.toml"), "port = 4343").unwrap();
-        fs::write(legacy.join("lan-mouse.pem"), "key").unwrap();
-
-        import_legacy_config(&legacy, &dir).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap(),
-            "port = 4343"
-        );
-        assert_eq!(fs::read_to_string(dir.join(CERT_FILE_NAME)).unwrap(), "key");
-        assert!(legacy.join("lan-mouse.pem").exists());
-
-        fs::write(dir.join(CONFIG_FILE_NAME), "port = 5000").unwrap();
-        import_legacy_config(&legacy, &dir).unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.join(CONFIG_FILE_NAME)).unwrap(),
-            "port = 5000"
-        );
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    /// A tool that manages dotfiles may create the folder before Mousehole runs.
-    #[test]
-    fn imports_the_certificate_next_to_an_existing_config() {
-        let base = scratch_dir("import-cert");
-        let (legacy, dir) = (base.join("lan-mouse"), base.join("mousehole"));
-        fs::create_dir(&legacy).unwrap();
-        fs::create_dir(&dir).unwrap();
-        fs::write(legacy.join("config.toml"), "port = 4343").unwrap();
-        fs::write(legacy.join("lan-mouse.pem"), "key").unwrap();
-        fs::write(dir.join(CONFIG_FILE_NAME), "port = 5000").unwrap();
-
-        import_legacy_config(&legacy, &dir).unwrap();
-        let read = |name| fs::read_to_string(dir.join(name)).unwrap();
-        assert_eq!(read(CONFIG_FILE_NAME), "port = 5000");
-        assert_eq!(read(CERT_FILE_NAME), "key");
-
-        // the certificate of this computer is never replaced
-        fs::remove_file(dir.join(CERT_FILE_NAME)).unwrap();
-        fs::write(dir.join(CERT_FILE_NAME), "own").unwrap();
-        import_legacy_config(&legacy, &dir).unwrap();
-        assert_eq!(read(CERT_FILE_NAME), "own");
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn imported_certificate_stays_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = scratch_dir("import-mode");
-        let (legacy, dir) = (base.join("lan-mouse"), base.join("mousehole"));
-        fs::create_dir(&legacy).unwrap();
-        fs::write(legacy.join("config.toml"), "").unwrap();
-        fs::write(legacy.join("lan-mouse.pem"), "key").unwrap();
-        fs::set_permissions(
-            legacy.join("lan-mouse.pem"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-
-        import_legacy_config(&legacy, &dir).unwrap();
-        let mode = fs::metadata(dir.join(CERT_FILE_NAME))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o077, 0);
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn nothing_to_import_creates_no_folder() {
-        let base = scratch_dir("no-import");
-        import_legacy_config(&base.join("lan-mouse"), &base.join("mousehole")).unwrap();
-        assert!(!base.join("mousehole").exists());
-        fs::remove_dir_all(base).unwrap();
     }
 }

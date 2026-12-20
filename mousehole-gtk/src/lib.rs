@@ -15,19 +15,14 @@ mod layout_grid;
 mod macos_bundle;
 #[cfg(target_os = "macos")]
 mod macos_privacy;
-#[cfg(target_os = "macos")]
-mod macos_status_item;
 mod pairing;
 mod pending_edit;
 mod pointer_speed_row;
 mod prefs;
 mod theme;
 mod tour;
-#[cfg(target_os = "linux")]
 mod tray;
 mod window;
-#[cfg(windows)]
-mod windows_tray;
 
 #[cfg(target_os = "macos")]
 use std::env;
@@ -190,10 +185,7 @@ fn build_ui(app: &Application) {
         }
     };
     let window = Window::new(app, requests);
-    #[cfg(target_os = "linux")]
     tray::setup(app, &window);
-    #[cfg(windows)]
-    windows_tray::setup(app, window.upcast_ref());
     #[cfg(target_os = "macos")]
     setup_macos(app, &window);
 
@@ -274,8 +266,6 @@ fn setup_macos(app: &Application, window: &Window) {
         window.set_visible(false);
         glib::Propagation::Stop
     });
-    macos_status_item::setup(app, window);
-
     macos_privacy::request_permissions();
     macos_privacy::watch_accessibility(clone!(
         #[weak]

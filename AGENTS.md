@@ -42,7 +42,7 @@ principle does not fit yours, go by the reason it gives and say so.
   computer you are working on. Look for documentation, ask if a requirement depends on it, and say
   which systems you have tested and which you have not.
 - **Keep the structure of `input-capture`, `input-emulation` and `input-event`.** They come from
-  [Lan Mouse](https://github.com/feschber/lan-mouse), and its fixes are still merged. Moving or
+  the project that Mousehole is based on (see the README), and its fixes are still merged. Moving or
   renaming code there makes every later merge harder. All other code can be restructured.
 - **Do what was asked.** Report other problems you notice instead of fixing them in the same change,
   so that the change can be reviewed.

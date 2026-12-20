@@ -200,7 +200,7 @@ pub enum Linux {
     KeyI = 23,
     KeyO = 24,
     KeyP = 25,
-    // The capitalization of these variant names is inconsistent (feschber/lan-mouse#403).
+    // The capitalization of these variant names is inconsistent.
     // The aliases accept the spelling people expect in a key binding.
     #[serde(alias = "KeyLeftBrace")]
     KeyLeftbrace = 26,

@@ -64,7 +64,12 @@ if [ -z "$hash" ]; then
 fi
 echo ">> signing identity: $CERT_NAME ($hash)"
 
-[ -f target/icon.icns ] || scripts/makeicns.sh
+# Make the icons again when the logo or the script that draws them is newer.
+svg=mousehole-gtk/resources/dev.leonliu.Mousehole.svg
+if [ ! -f target/icon.icns ] || [ scripts/makeicns.sh -nt target/icon.icns ] ||
+  [ "$svg" -nt target/icon.icns ]; then
+  scripts/makeicns.sh
+fi
 echo ">> cargo build --release"
 cargo build --release
 echo ">> cargo bundle --release"

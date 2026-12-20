@@ -13,8 +13,8 @@ const CONTROL_NOTIFICATION_ID: &str = "mousehole-control-remote";
 
 impl Window {
     /// While another computer is being controlled, say which one and how to get back:
-    /// in a toast, a desktop notification and, on Linux and Windows, the tray icon. The
-    /// last two stay visible when the window is hidden.
+    /// in a toast, at the menu bar or tray icon and, except on Windows, in a desktop
+    /// notification. The last two stay visible when the window is hidden.
     pub(super) fn set_control_status(
         &self,
         active_client: Option<ClientHandle>,
@@ -24,16 +24,14 @@ impl Window {
         if let Some(previous) = previous {
             previous.dismiss();
         }
+        let app = self
+            .application()
+            .filter(|_| crate::tray::USES_NOTIFICATIONS);
         let Some(handle) = active_client else {
-            if let Some(app) = self.application() {
+            if let Some(app) = app {
                 app.withdraw_notification(CONTROL_NOTIFICATION_ID);
             }
-            #[cfg(target_os = "linux")]
             crate::tray::set_remote(None);
-            #[cfg(windows)]
-            crate::windows_tray::set_remote(None);
-            #[cfg(target_os = "macos")]
-            crate::macos_status_item::set_remote(None);
             return;
         };
 
@@ -51,15 +49,10 @@ impl Window {
         notification.set_body(Some(&msg));
         // Some desktops hide a notification of normal priority after a few seconds.
         notification.set_priority(gio::NotificationPriority::High);
-        if let Some(app) = self.application() {
+        if let Some(app) = app {
             app.send_notification(Some(CONTROL_NOTIFICATION_ID), &notification);
         }
-        #[cfg(target_os = "linux")]
         crate::tray::set_remote(Some((name, bind)));
-        #[cfg(windows)]
-        crate::windows_tray::set_remote(Some((name, bind)));
-        #[cfg(target_os = "macos")]
-        crate::macos_status_item::set_remote(Some((name, bind)));
     }
 
     fn control_target_name(&self, handle: ClientHandle) -> String {
@@ -71,10 +64,14 @@ impl Window {
             .unwrap_or_else(|| format!("the computer on the {}", client.position()))
     }
 
-    /// Show a desktop notification, replacing an earlier one with the same `id`. GIO
-    /// has no notification backend on Windows and needs an app bundle on macOS, so
+    /// Show a desktop notification, replacing an earlier one with the same `id`, or on Windows
+    /// a note next to the tray icon. GIO needs an app bundle for notifications on macOS, so
     /// show a toast as well.
     pub(super) fn notify_desktop(&self, id: &str, body: &str) {
+        if !crate::tray::USES_NOTIFICATIONS {
+            crate::tray::show_message(body);
+            return;
+        }
         let Some(app) = self.application() else {
             return;
         };

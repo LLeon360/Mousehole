@@ -47,8 +47,8 @@ pub struct ListenerCreationError {
 fn describe_bind_error(port: u16, error: &io::Error) -> String {
     match error.kind() {
         io::ErrorKind::AddrInUse => format!(
-            "Another program uses port {port}, for example Lan Mouse, or Mousehole in another \
-             user account. Quit it and try again, or choose another port in Settings."
+            "Another program uses port {port}, for example Mousehole in another user \
+             account. Quit it and try again, or choose another port in Settings."
         ),
         // Windows reserves ranges of ports, and Unix the ones below 1024
         io::ErrorKind::PermissionDenied => format!(

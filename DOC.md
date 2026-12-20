@@ -73,8 +73,8 @@ Some words have a fixed meaning in the code:
 | `mousehole-gtk` | The window, the tray icon on Linux and Windows, and the menu bar icon on macOS |
 | `mousehole` (the root, `src/`) | The program itself: command line arguments, configuration, and the daemon that connects all of the above |
 
-`input-event`, `input-capture` and `input-emulation` are shared with
-[Lan Mouse](https://github.com/feschber/lan-mouse), and fixes made there are still merged.
+`input-event`, `input-capture` and `input-emulation` are shared with the
+project that Mousehole is based on (see the README), and fixes made there are still merged.
 Their paths and their structure therefore stay as they are. Renaming or splitting their files would
 turn each later merge into a conflict.
 
@@ -141,10 +141,6 @@ Losing this file would mean setting up and authorizing every computer again:
 - If the file cannot be read, for example because of a typo, the settings already in use stay in use,
   and the window says what is wrong. Before the daemon overwrites such a file, it keeps a copy as
   `config.toml.invalid`. The window also says so if the file cannot be written.
-
-As long as there is no certificate in its folder, Mousehole copies the configuration and the
-certificate of an existing Lan Mouse installation at startup, except for files that are already
-there. Because the certificate stays the same, other computers still recognize this one.
 
 ### The guided tour
 
@@ -510,9 +506,9 @@ mDNS. Clients are then added by hostname or address.
 
 Hostnames are resolved by the operating system instead of a DNS library, because only the system
 knows names ending in `.local` and entries in the hosts file. Windows sometimes fails to resolve
-`.local` names for a while, or only finds an IPv6 address, which connections do not use. Mousehole then uses the addresses that an authorized computer of that name
-announces, and otherwise the last known ones. An announcement can be forged, but the certificate is
-checked before any input is sent.
+`.local` names for a while, or only finds an IPv6 address, which connections do not use. Mousehole
+then uses the addresses that an authorized computer of that name announces, and otherwise the last
+known ones. An announcement can be forged, but the certificate is checked before any input is sent.
 
 The input connection uses IPv4 only, and both listeners are bound to IPv4 addresses.
 
@@ -585,8 +581,28 @@ those, so no function may be reachable only through the tray icon.
 
 ### Windows
 
-GIO, which the window uses for desktop notifications, does not support Windows. Whatever the user has
-to know is therefore also shown inside the window.
+Mousehole does not use desktop notifications on Windows. GIO, which it would use for them, shows none
+before GLib 2.88. Since then it cannot withdraw them, and it adds a second Mousehole icon to the
+taskbar that does nothing. Whatever the user has to know is shown inside the window, and next to the
+tray icon if it matters while the window is hidden: while this keyboard and mouse control another
+computer, a note there says how to return. If the connection is lost, another note says that.
+
+That note, and the place to drop files next to the icon, are one small window in
+`mousehole-gtk/src/tray/windows/card.rs`. It is a plain Win32 window because GTK activates every
+window it shows, cannot position one, and does not know the scale of each screen. The note must never
+take the focus: the keys the user types belong to another program.
+
+Windows does not let an icon take dropped files, and does not say that something is dragged over it.
+The window therefore looks at the mouse button ten times a second and, while it is pressed, at the
+position of the pointer. If a drag stays on the icon, the place to drop files opens.
+
+- Whether the drag contains files is only known once it reaches that place. Holding anything else over
+  the icon opens it too, which does nothing, and it closes by itself.
+- For an icon behind the arrow (^), Windows returns the position of the arrow, so a drag to the arrow
+  works as well. This is how Windows 11 behaves and is not documented. "Send files…" in the menu of the
+  icon does not depend on it.
+- Windows reports no mouse buttons while a program that runs as administrator has the focus. A drag to
+  the icon then opens nothing.
 
 Closing the window leaves Mousehole running behind its tray icon. If Windows does not show the icon at
 that moment, for example because the Explorer is not running, closing the window quits instead.

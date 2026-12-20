@@ -1,6 +1,5 @@
 //! Preferences that only the frontend uses. The daemon does not read them. Each one is a small
 //! file in the config directory, like the theme in `gtk-theme`.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::{fs, path::PathBuf};
 
@@ -18,8 +17,8 @@ fn parse_flag(contents: &str) -> Option<bool> {
     }
 }
 
-/// Whether to open a note under the menu bar icon, when this keyboard and mouse control another
-/// computer, that says how to get back. On unless the user turned it off.
+/// Whether to open a note next to the menu bar or tray icon, when this keyboard and mouse control
+/// another computer, that says how to get back. On unless the user turned it off.
 pub(crate) fn return_hint_enabled() -> bool {
     file(RETURN_HINT_FILE)
         .and_then(|path| fs::read_to_string(path).ok())

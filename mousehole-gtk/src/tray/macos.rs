@@ -36,6 +36,16 @@ struct NsRect {
     height: c_double,
 }
 
+/// The views in the popover that change with what it says.
+#[derive(Clone, Copy)]
+struct PopoverContent {
+    /// An upload symbol. It is hidden while files cannot be dropped.
+    icon: Id,
+    title: Id,
+    /// A second, quieter line. It is hidden when there is nothing to add.
+    detail: Id,
+}
+
 struct StatusItem {
     app: glib::WeakRef<adw::Application>,
     window: glib::WeakRef<Window>,
@@ -45,8 +55,7 @@ struct StatusItem {
     menu: Id,
     button: Id,
     popover: Id,
-    /// The text field in the popover.
-    label: Id,
+    content: PopoverContent,
     /// The popover was opened by [`set_remote`], not by a click.
     hint_open: bool,
     /// Another computer is controlled, so the text says how to return.
@@ -64,7 +73,6 @@ thread_local! {
 
 /// How long a file can be away from the icon and the popover before the popover closes again.
 const SPRING_CLOSE_DELAY: Duration = Duration::from_millis(700);
-const NO_COMPUTER_TEXT: &CStr = c"No computer is connected";
 
 pub fn setup(app: &adw::Application, window: &Window) {
     STATUS_ITEM.with(|item| {
@@ -126,7 +134,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 EVENT_MASK_LEFT_MOUSE_DOWN | EVENT_MASK_RIGHT_MOUSE_DOWN,
             );
 
-            let (popover, label) = build_drop_popover();
+            let (popover, content) = build_drop_popover();
 
             install_reopen_handler(delegate);
 
@@ -139,7 +147,7 @@ pub fn setup(app: &adw::Application, window: &Window) {
                 menu,
                 button,
                 popover,
-                label,
+                content,
                 hint_open: false,
                 remote_active: false,
                 spring_open: false,
@@ -322,13 +330,23 @@ const NS_POPOVER_BEHAVIOR_TRANSIENT: isize = 1;
 /// `NSRectEdgeMinY`: below the button.
 const NS_RECT_EDGE_MIN_Y: usize = 1;
 /// `NSTextAlignmentCenter`
-const NS_TEXT_ALIGNMENT_CENTER: isize = 2;
+///
+/// Center and right have each other's value on Intel Macs.
+const NS_TEXT_ALIGNMENT_CENTER: isize = if cfg!(target_arch = "x86_64") { 2 } else { 1 };
 /// `NSEventTypeRightMouseDown`
 const NS_EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
 /// `NSEventModifierFlagControl`. Control-click counts as a right click.
 const NS_EVENT_MODIFIER_FLAG_CONTROL: usize = 1 << 18;
 
-const DROP_TEXT: &CStr = c"Drop files here to send them to all connected computers";
+const NS_ORIENTATION_VERTICAL: isize = 1;
+const NS_LAYOUT_ATTRIBUTE_CENTER_X: isize = 9;
+const NS_STACK_VIEW_GRAVITY_CENTER: isize = 2;
+const NS_FONT_WEIGHT_REGULAR: c_double = 0.0;
+const NS_FONT_WEIGHT_SEMIBOLD: c_double = 0.3;
+
+const DROP_TITLE: &str = "Drop files to send them";
+const DROP_DETAIL: &str = "They go to all connected computers";
+const NO_COMPUTER_TITLE: &str = "No computer is connected";
 const DEFAULT_TOOLTIP: &CStr = c"Mousehole";
 
 const DROP_ZONE_WIDTH: c_double = 260.0;
@@ -365,6 +383,7 @@ extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
                 button,
             );
         } else {
+            show_drop_prompt();
             toggle_popover(ns_app, popover, button);
         }
     }
@@ -377,22 +396,24 @@ extern "C" fn status_item_clicked(_this: Id, _cmd: Sel, _sender: Id) {
 /// cannot click the icon.
 pub fn set_remote(remote: Option<(String, String)>) {
     // Release the borrow before calling AppKit.
-    let Some((button, popover, label, hint_open)) = STATUS_ITEM.with(|item| {
-        item.borrow()
-            .as_ref()
-            .map(|i| (i.button, i.popover, i.label, i.hint_open))
+    let Some((button, popover, content, hint_open)) = STATUS_ITEM.with(|item| {
+        item.borrow_mut().as_mut().map(|i| {
+            i.remote_active = remote.is_some();
+            (i.button, i.popover, i.content, i.hint_open)
+        })
     }) else {
         return;
     };
-    let is_remote = remote.is_some();
-    let open_by_itself = is_remote && crate::prefs::return_hint_enabled();
+    let open_by_itself = remote.is_some() && crate::prefs::return_hint_enabled();
     unsafe {
         match remote {
             Some((name, bind)) => {
                 let shortcut = mac_shortcut(&bind);
-                set_text(
-                    label,
-                    &format!("Controlling {name}\nPress {shortcut} to return"),
+                set_content(
+                    content,
+                    false,
+                    &format!("Controlling {name}"),
+                    &format!("Press {shortcut} to return"),
                 );
                 set_tooltip(
                     button,
@@ -413,7 +434,7 @@ pub fn set_remote(remote: Option<(String, String)>) {
                 }
             }
             None => {
-                msg_send_void_id(label, sel(c"setStringValue:"), nsstring(DROP_TEXT));
+                show_drop_prompt();
                 msg_send_void_id(button, sel(c"setToolTip:"), nsstring(DEFAULT_TOOLTIP));
                 msg_send_void_isize(popover, sel(c"setBehavior:"), NS_POPOVER_BEHAVIOR_TRANSIENT);
                 if hint_open && msg_send_bool(popover, sel(c"isShown")) != 0 {
@@ -425,9 +446,39 @@ pub fn set_remote(remote: Option<(String, String)>) {
     STATUS_ITEM.with(|item| {
         if let Some(i) = item.borrow_mut().as_mut() {
             i.hint_open = open_by_itself;
-            i.remote_active = is_remote;
         }
     });
+}
+
+/// Say that files can be dropped here, or that there is no computer to send them to. While
+/// another computer is controlled, the text says how to return, and stays.
+fn show_drop_prompt() {
+    let Some((content, window)) = STATUS_ITEM.with(|item| {
+        item.borrow()
+            .as_ref()
+            .filter(|i| !i.remote_active)
+            .map(|i| (i.content, i.window.upgrade()))
+    }) else {
+        return;
+    };
+    let connected = window.is_some_and(|w| w.has_connected_computer());
+    let (title, detail) = if connected {
+        (DROP_TITLE, DROP_DETAIL)
+    } else {
+        (NO_COMPUTER_TITLE, "")
+    };
+    unsafe { set_content(content, connected, title, detail) };
+}
+
+unsafe fn set_content(content: PopoverContent, show_icon: bool, title: &str, detail: &str) {
+    msg_send_void_bool(content.icon, sel(c"setHidden:"), Bool::from(!show_icon));
+    set_text(content.title, title);
+    set_text(content.detail, detail);
+    msg_send_void_bool(
+        content.detail,
+        sel(c"setHidden:"),
+        Bool::from(detail.is_empty()),
+    );
 }
 
 unsafe fn set_text(label: Id, text: &str) {
@@ -494,9 +545,9 @@ unsafe fn toggle_popover(ns_app: Id, popover: Id, button: Id) {
     show_popover(popover, button);
 }
 
-/// The popover with the area to drop files on, and the text field in it.
-unsafe fn build_drop_popover() -> (Id, Id) {
-    let (drop_view, label) = new_drop_view();
+/// The popover with the area to drop files on, and what it shows.
+unsafe fn build_drop_popover() -> (Id, PopoverContent) {
+    let (drop_view, content) = new_drop_view();
 
     let controller = msg_send_id(
         msg_send_id(class(c"NSViewController"), sel(c"alloc")),
@@ -516,10 +567,10 @@ unsafe fn build_drop_popover() -> (Id, Id) {
         DROP_ZONE_WIDTH,
         DROP_ZONE_HEIGHT,
     );
-    (msg_send_id(popover, sel(c"retain")), label)
+    (msg_send_id(popover, sel(c"retain")), content)
 }
 
-unsafe fn new_drop_view() -> (Id, Id) {
+unsafe fn new_drop_view() -> (Id, PopoverContent) {
     let view_class = drop_view_class();
     let view = msg_send_id_rect(
         msg_send_id(view_class, sel(c"alloc")),
@@ -540,31 +591,108 @@ unsafe fn new_drop_view() -> (Id, Id) {
     );
     msg_send_void_id(view, sel(c"registerForDraggedTypes:"), types);
 
-    let label = make_drop_label(DROP_TEXT);
-    msg_send_void_id(view, sel(c"addSubview:"), label);
-    (view, label)
+    // The stack centers the picture and the text as one block, and closes the gap when the
+    // picture is hidden.
+    let stack = msg_send_id(
+        msg_send_id(class(c"NSStackView"), sel(c"alloc")),
+        sel(c"init"),
+    );
+    msg_send_void_isize(stack, sel(c"setOrientation:"), NS_ORIENTATION_VERTICAL);
+    msg_send_void_isize(stack, sel(c"setAlignment:"), NS_LAYOUT_ATTRIBUTE_CENTER_X);
+    msg_send_void_f64(stack, sel(c"setSpacing:"), 4.0);
+    msg_send_void_bool(
+        stack,
+        sel(c"setTranslatesAutoresizingMaskIntoConstraints:"),
+        1,
+    );
+    msg_send_void_rect(
+        stack,
+        sel(c"setFrame:"),
+        NsRect {
+            x: 0.0,
+            y: 0.0,
+            width: DROP_ZONE_WIDTH,
+            height: DROP_ZONE_HEIGHT,
+        },
+    );
+
+    let icon = make_drop_icon();
+    let title = make_label(13.0, NS_FONT_WEIGHT_SEMIBOLD, c"labelColor");
+    let detail = make_label(12.0, NS_FONT_WEIGHT_REGULAR, c"secondaryLabelColor");
+    for part in [icon, title, detail] {
+        msg_send_void_id_isize(
+            stack,
+            sel(c"addView:inGravity:"),
+            part,
+            NS_STACK_VIEW_GRAVITY_CENTER,
+        );
+    }
+    msg_send_void_f64_id(stack, sel(c"setCustomSpacing:afterView:"), 10.0, icon);
+    msg_send_void_id(view, sel(c"addSubview:"), stack);
+
+    let content = PopoverContent {
+        icon,
+        title,
+        detail,
+    };
+    set_content(content, true, DROP_TITLE, DROP_DETAIL);
+    (view, content)
 }
 
-unsafe fn make_drop_label(text: &CStr) -> Id {
+/// An upload symbol in the gray of secondary text. SF Symbols came with macOS 11; on older
+/// versions the view stays empty.
+unsafe fn make_drop_icon() -> Id {
+    let view = msg_send_id(
+        msg_send_id(class(c"NSImageView"), sel(c"alloc")),
+        sel(c"init"),
+    );
+    let ns_image = class(c"NSImage");
+    let symbol_named = sel(c"imageWithSystemSymbolName:accessibilityDescription:");
+    if msg_send_bool_sel(ns_image, sel(c"respondsToSelector:"), symbol_named) == 0 {
+        return view;
+    }
+    let image = msg_send_id_id_id(
+        ns_image,
+        symbol_named,
+        nsstring(c"tray.and.arrow.up"),
+        ptr::null_mut(),
+    );
+    let config = msg_send_id_f64_f64(
+        class(c"NSImageSymbolConfiguration"),
+        sel(c"configurationWithPointSize:weight:"),
+        34.0,
+        NS_FONT_WEIGHT_REGULAR,
+    );
+    msg_send_void_id(view, sel(c"setImage:"), image);
+    msg_send_void_id(view, sel(c"setSymbolConfiguration:"), config);
+    let gray = msg_send_id(class(c"NSColor"), sel(c"secondaryLabelColor"));
+    msg_send_void_id(view, sel(c"setContentTintColor:"), gray);
+    view
+}
+
+unsafe fn make_label(size: c_double, weight: c_double, color: &CStr) -> Id {
     let label = msg_send_id(
         msg_send_id(class(c"NSTextField"), sel(c"alloc")),
         sel(c"init"),
     );
-    msg_send_void_id(label, sel(c"setStringValue:"), nsstring(text));
+    let font = msg_send_id_f64_f64(
+        class(c"NSFont"),
+        sel(c"systemFontOfSize:weight:"),
+        size,
+        weight,
+    );
+    msg_send_void_id(label, sel(c"setFont:"), font);
+    let color = msg_send_id(class(c"NSColor"), sel(color));
+    msg_send_void_id(label, sel(c"setTextColor:"), color);
     msg_send_void_bool(label, sel(c"setEditable:"), 0);
     msg_send_void_bool(label, sel(c"setSelectable:"), 0);
     msg_send_void_bool(label, sel(c"setBezeled:"), 0);
     msg_send_void_bool(label, sel(c"setDrawsBackground:"), 0);
     msg_send_void_isize(label, sel(c"setAlignment:"), NS_TEXT_ALIGNMENT_CENTER);
-    msg_send_void_rect(
+    msg_send_void_f64(
         label,
-        sel(c"setFrame:"),
-        NsRect {
-            x: 16.0,
-            y: 40.0,
-            width: DROP_ZONE_WIDTH - 32.0,
-            height: DROP_ZONE_HEIGHT - 80.0,
-        },
+        sel(c"setPreferredMaxLayoutWidth:"),
+        DROP_ZONE_WIDTH - 48.0,
     );
     label
 }
@@ -639,32 +767,16 @@ unsafe fn make_button_a_drop_target(button: Id) {
 extern "C" fn dragging_entered(_this: Id, _cmd: Sel, _sender: Id) -> usize {
     // Cancels a close that is waiting.
     DRAG_TOKEN.with(|t| t.set(t.get() + 1));
-    let Some((button, popover, label, remote_active, window)) = STATUS_ITEM.with(|item| {
-        item.borrow().as_ref().map(|i| {
-            (
-                i.button,
-                i.popover,
-                i.label,
-                i.remote_active,
-                i.window.upgrade(),
-            )
-        })
-    }) else {
+    let Some((button, popover)) =
+        STATUS_ITEM.with(|item| item.borrow().as_ref().map(|i| (i.button, i.popover)))
+    else {
         return NS_DRAG_OPERATION_COPY;
     };
     unsafe {
         if msg_send_bool(popover, sel(c"isShown")) != 0 {
             return NS_DRAG_OPERATION_COPY;
         }
-        if !remote_active {
-            let connected = window.is_some_and(|w| w.has_connected_computer());
-            let text = if connected {
-                DROP_TEXT
-            } else {
-                NO_COMPUTER_TEXT
-            };
-            msg_send_void_id(label, sel(c"setStringValue:"), nsstring(text));
-        }
+        show_drop_prompt();
         // The popover only gets the drag if the app is active, as when it is opened by a click.
         let ns_app = msg_send_id(class(c"NSApplication"), sel(c"sharedApplication"));
         msg_send_void_bool(ns_app, sel(c"activateIgnoringOtherApps:"), 1);
@@ -860,6 +972,16 @@ extern "C" {
     fn msg_send_id(receiver: Id, selector: Sel) -> Id;
     #[link_name = "objc_msgSend"]
     fn msg_send_id_f64(receiver: Id, selector: Sel, value: c_double) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn msg_send_id_f64_f64(receiver: Id, selector: Sel, a: c_double, b: c_double) -> Id;
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_f64_id(receiver: Id, selector: Sel, a: c_double, b: Id);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_f64(receiver: Id, selector: Sel, value: c_double);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_void_id_isize(receiver: Id, selector: Sel, a: Id, b: isize);
+    #[link_name = "objc_msgSend"]
+    fn msg_send_bool_sel(receiver: Id, selector: Sel, value: Sel) -> Bool;
     #[link_name = "objc_msgSend"]
     fn msg_send_id_id_sel_id(receiver: Id, selector: Sel, a: Id, b: Sel, c: Id) -> Id;
     #[link_name = "objc_msgSend"]

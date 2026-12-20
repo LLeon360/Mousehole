@@ -47,17 +47,17 @@ impl Window {
         }
     }
 
-    /// Whether a drop on the macOS menu bar icon has anywhere to go.
-    #[cfg(target_os = "macos")]
+    /// Whether a drop at the menu bar or tray icon has anywhere to go.
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn has_connected_computer(&self) -> bool {
         use adw::subclass::prelude::*;
 
         !self.imp().connected.borrow().is_empty()
     }
 
-    /// Send files dropped on the macOS menu bar icon to every connected client. A drop
+    /// Send files dropped at the menu bar or tray icon to every connected client. A drop
     /// there does not say which one is meant.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn send_files_to_all(&self, paths: Vec<PathBuf>) {
         use adw::subclass::prelude::*;
 

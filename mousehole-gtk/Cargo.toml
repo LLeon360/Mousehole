@@ -17,7 +17,7 @@ log = "0.4.20"
 mousehole-ipc = { path = "../mousehole-ipc" }
 thiserror = "2.0.0"
 
-# for the tray icon; src/tray.rs explains why it needs tokio
+# for the tray icon; src/tray/linux.rs explains why it needs tokio
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.5"
 # zbus needs the reactors behind `net` and `time`
@@ -25,6 +25,23 @@ tokio = { version = "1.32.0", features = ["rt", "net", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.24", default-features = false }
+# for the small window next to the icon, src/tray/windows/card.rs
+windows = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# the `implement` macro of `windows` generates code that names this crate
+windows-core = "0.61.2"
 
 [build-dependencies]
 glib-build-tools = { version = "0.20.0" }

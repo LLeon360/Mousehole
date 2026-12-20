@@ -269,7 +269,7 @@ impl Window {
         })
     }
 
-    /// Remember which clients are connected, for files dropped on the menu bar icon.
+    /// Remember which clients are connected, for files dropped at the menu bar or tray icon.
     fn track_connected(&self, handle: ClientHandle, connected: bool) {
         let mut set = self.imp().connected.borrow_mut();
         if connected {

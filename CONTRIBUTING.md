@@ -143,15 +143,15 @@ meanwhile, and look through a log before you post it.
 | Choose "Allow Mousehole through the firewall" and refuse the administrator prompt. | A message says that the setup was cancelled or failed. The warning stays. |
 | Choose it again and accept the prompt. | The warning disappears. `mousehole cli doctor` says that the firewall has a rule that allows Mousehole. |
 | **Windows tray icon.** Close the window on a Windows computer. | The icon next to the clock stays, possibly behind the arrow (^). A click on it opens the window again. |
-| Close the window and start Mousehole again. | The same window opens. There is still one icon. |
+| Close the window and start Mousehole again. | The same window opens. There is still one icon, also after crossing to another computer and back. |
 | Restart the Explorer in the Task Manager. | The icon comes back. |
 | Right-click the icon and choose "Quit Mousehole". | The icon disappears, and no `mousehole.exe` is left in the Task Manager. |
 | **macOS permission.** Build the app bundle and open it from the Finder on a Mac where Mousehole has no Accessibility permission. Started from a terminal, it would use the permission of the terminal. | macOS asks for the permission. The Connections page says that input capture is off. |
 | Grant the permission in the system settings. | The page offers to relaunch Mousehole. After the relaunch, the warning is gone. |
 | Take the permission away again while Mousehole runs. | Mousehole quits within a few seconds. The mouse and keyboard of the Mac work normally. |
 | **Linux permission.** On a desktop that asks for permission to capture or control input, refuse it. | The Connections page says that capture or emulation is off. "Turn on" asks again. |
-| **Port in use.** Start Mousehole while Lan Mouse runs on the same port. | The window opens. The Connections page says that other computers can't connect. |
-| Quit Lan Mouse and choose "Try again". | The warning disappears. |
+| **Port in use.** Start Mousehole while another program uses the same port. | The window opens. The Connections page says that other computers can't connect. |
+| Quit that program and choose "Try again". | The warning disappears. |
 | While the window is open, end the `mousehole` process that has `daemon` in its command line. | A message says that Mousehole has stopped. "Quit" closes the window. |
 
 ### Pairing and authorization
@@ -181,6 +181,9 @@ Authorize both computers again for these steps, and open a text editor on B.
 | On A, set the pointer speed of B to 200, and cross to B. Set it to 50 and move the mouse very slowly. | The pointer on B is twice as fast, then half as fast, and also follows slow movement. "Pointer speed of this computer" in the settings of B shows the same number. |
 | Leave the speed of B at 50 and cross from B to A with the mouse of B. | The pointer on A is twice as fast as it is with a speed of 100. |
 | Choose "Suspend switching" in the menu of A and move the pointer against the edge. Turn it off again. | The pointer stays on A while switching is suspended, and crosses afterwards. |
+| **Note at the icon.** With A running macOS or Windows, type in an editor on A, close the Mousehole window, and cross to B. | A note opens next to the icon of A with the name of B and the shortcut. It closes when control returns. The editor on A still has the focus. |
+| Turn off "Show how to return" in the settings of A, and cross to B. | No note opens. |
+| On Windows, repeat the first step with the icon behind the arrow (^), with the taskbar on another side if Windows allows it, and with a second screen that has a different scale. | The note is completely visible next to the icon or the arrow, and its text has the size of other texts. It is not in the taskbar or in Alt+Tab. |
 
 ### When something goes wrong
 
@@ -189,6 +192,7 @@ Control must always come back to A, without anyone touching B.
 | Step | Expected result |
 | --- | --- |
 | While controlling B, disconnect B from the network and keep moving the mouse. | After about two seconds, the pointer is back on A, and A says that it lost the connection. |
+| Do the same on a Mac or Windows computer A while its Mousehole window is closed. | The note next to the icon closes when the pointer is back. On Windows, another one says for a few seconds that the connection was lost. |
 | Do the same while holding the Shift key on A. | Ten seconds later, the keyboard of B types small letters, so Shift is not stuck there. |
 | Connect B to the network again. Move the pointer against the edge, and again after a second. | It crosses to B. |
 | While controlling B, quit Mousehole on B with its own mouse, and keep moving the mouse of A. | The pointer is back on A within a few seconds. |
@@ -207,6 +211,12 @@ Turn the client on for these steps. The pointer does not have to cross.
 | Copy cells in a spreadsheet, which offers both text and an image. | The text arrives. |
 | Run `mousehole cli clipboard-sync manual`, copy text, and then run `mousehole cli sync-clipboard`. Set the mode back to `auto` afterwards. | The text arrives only after the last command. |
 | Send two files with the buttons of the client in the window, and one with `mousehole cli send-files`. | The other computer lists them under "Received files". They are in a new folder in `Mousehole` in the download folder and are identical to the originals. |
+| **Drag to the icon.** On macOS or Windows, drag two files to the Mousehole icon and, on Windows, hold them there for a moment. Drop them in the place that opens. | All connected computers receive them. On Windows, the place says that it sends two files and closes after a few seconds. The originals are still there. |
+| Do it again, but move the files away without dropping them, and then release them somewhere else. | The place closes after about a second. Nothing is sent. |
+| On Windows, do it with the icon behind the arrow (^), and hold the files over the arrow. | The place to drop them opens above the arrow. |
+| On Windows, hold a selected piece of text over the icon, then drop it in the place that opens. | The pointer shows that it cannot be dropped. Nothing is sent. |
+| On Windows, right-click the icon and choose "Send files…". Click the place that opens. Choose it again and drop a file there. | It closes at the click. The file is sent the second time. |
+| Quit Mousehole on the other computers, and drag a file to the icon. | It says that no computer is connected. |
 | Copy two files in the file manager, delete one of them, and run `mousehole cli send-clipboard-files`. | The other one arrives. The message names the deleted file. |
 | Paste in the file manager right after files have arrived. | The received files are pasted. |
 | Copy files in the file manager and run `mousehole cli send-clipboard-files`. | The files arrive. |
@@ -227,10 +237,10 @@ computers.
   system, an order that matters, or why the simpler solution fails. Leave out what the code already
   says and how it used to be. Git keeps the history. Say what the code does, and mention what it
   does not do only if a reader would otherwise expect it or try to change it.
-- `input-capture`, `input-emulation` and `input-event` still receive fixes from
-  [Lan Mouse](https://github.com/feschber/lan-mouse). Keep their files and structure, and keep changes
-  there small, so that these merges stay possible. A fix that is not specific to Mousehole also helps
-  if it is offered to Lan Mouse.
+- `input-capture`, `input-emulation` and `input-event` still receive fixes from the
+  project that Mousehole is based on (see the README). Keep their files and structure, and keep
+  changes there small, so that these merges stay possible. A fix that is not specific to Mousehole
+  also helps if it is offered there.
 - Messages between computers must stay compatible with older versions. The rules are in
   [DOC.md](DOC.md#compatibility-between-versions).
 - A change to what users see belongs in the [README](README.md), and a new option also in

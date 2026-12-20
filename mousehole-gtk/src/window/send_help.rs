@@ -16,6 +16,11 @@ const CLOSE_DELAY: Duration = Duration::from_millis(1000);
 const HOW_TO_SEND: &str = if cfg!(target_os = "macos") {
     "Drag files to the Mousehole icon in the menu bar to send them to all connected computers. To \
      choose one computer, open it under Connections and drop the files there."
+} else if cfg!(windows) {
+    "Drag files to the Mousehole icon next to the clock and hold them there, until a place to drop \
+     them opens. If Windows hides the icon, hold them over the arrow (^). This sends them to all \
+     connected computers. To choose one computer, open it under Connections and drop the files \
+     there."
 } else {
     "Open a computer under Connections and drop files there, send the files you copied, or choose \
      them."

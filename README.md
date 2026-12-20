@@ -20,13 +20,15 @@ is encrypted. There is no account and no server.
 - **Clipboard:** text and images that you copy on one computer can be pasted on the others. You can
   also send the clipboard only when you ask for it.
 - **Files:** drop files on a computer under **Connections**, and paste them in the file manager of that
-  computer. They are also saved in `Mousehole` in its download folder.
+  computer. They are also saved in `Mousehole` in its download folder. On macOS and Windows, you can
+  also drag files to the Mousehole icon in the menu bar or next to the clock, which sends them to all
+  connected computers.
 - **Shelf:** keep several copied items that all your computers can use.
 - **Pairing:** computers find each other on the network and are paired with a 6-digit code.
 
 > [!NOTE]
-> This is the first release of Mousehole. Linux, Windows and macOS all need more testing on different
-> computers. If something does not work, please open an issue.
+> This is the first release of Mousehole. It is mainly tested on Windows and macOS, and much less on
+> Linux. If something does not work for you, please open an issue.
 
 ## Install
 
@@ -46,20 +48,10 @@ Install the same version on all your computers.
 
 Closing the window also stops Mousehole on Linux. On macOS it keeps running behind its icon in the menu
 bar, and on Windows behind its icon next to the clock. Windows may hide the icon behind the arrow (^)
-there. Right-click it to quit.
+there. Drag it from there to the taskbar to keep it visible. Right-click it to quit.
 
 To share without a window, start `mousehole daemon` instead, or on Linux the
 [service](#start-with-the-desktop-on-linux). The window then connects to the one that is running.
-
-### If you have used Lan Mouse
-
-Quit it first, because both programs use port 4242. The first time Mousehole starts, it copies the
-settings and the certificate of Lan Mouse, so your computers and authorizations stay. Lan Mouse's own
-files are not changed.
-
-With Mousehole, both computers have to authorize each other. If only the controlled computer had
-authorized the other one so far, crossing to it does nothing at first, and a message offers to
-authorize it.
 
 ## Connect two computers
 
@@ -80,8 +72,8 @@ Shift, Super (Windows or Command) and Alt keys together. This brings control bac
 computer has crashed.
 
 If the pointer is faster or slower on the other computer, open its entry under **Connections** and
-change **Pointer speed**. If Mousehole can estimate a good value, a button next to it offers it. Both
-computers then use the new value, and it applies in both directions.
+change **Pointer speed**. If Mousehole can estimate a good value, it offers it there and at the top of
+the window. Both computers then use the new value, and it applies in both directions.
 
 If a computer is not listed as nearby, choose **Add** and enter its hostname or IP address. If its name
 is not found, add `.local` to it, which Macs usually need. Then choose **Authorize** on both computers,
@@ -155,10 +147,10 @@ Mousehole saves its settings in `config.toml`:
 - Linux and macOS: `~/.config/mousehole/`
 - Windows: `%LOCALAPPDATA%\mousehole\`
 
-The window changes the port, the pointer speeds, the computers and the authorizations. The other options are set in the
-file, for example other keys for returning control (`release_bind`, `return_bind`), a confirmation
-before files are accepted (`accept_files`), and commands that run when the pointer enters or leaves a
-computer. The example [`config.toml`](config.toml) explains every option.
+The window changes the port, the pointer speeds, the computers and the authorizations. The other
+options are set in the file, for example other keys for returning control (`release_bind`,
+`return_bind`), a confirmation before files are accepted (`accept_files`), and commands that run when
+the pointer enters or leaves a computer. The example [`config.toml`](config.toml) explains every option.
 
 ## Supported systems
 

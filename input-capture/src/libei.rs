@@ -644,7 +644,7 @@ impl Drop for LibeiInputCapture {
     fn drop(&mut self) {
         if !self.terminated {
             // Waiting for the capture task is impossible in `drop`, so it is cancelled and
-            // closes its session in the background (feschber/lan-mouse#386).
+            // closes its session in the background.
             log::error!("libei capture dropped without being terminated");
             self.cancellation_token.cancel();
         }

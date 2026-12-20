@@ -16,12 +16,9 @@ use crate::{layout_grid::LayoutGrid, pointer_speed_row::PointerSpeedRow};
 #[derive(CompositeTemplate, Default)]
 #[template(resource = "/dev/leonliu/Mousehole/window.ui")]
 pub struct Window {
-    // Only used on macOS, where the menu bar icon has the note.
     #[template_child]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub return_hint_group: TemplateChild<PreferencesGroup>,
     #[template_child]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub return_hint_switch: TemplateChild<gtk::Switch>,
     #[template_child]
     pub authorized_placeholder: TemplateChild<ActionRow>,
@@ -102,7 +99,7 @@ pub struct Window {
     pub discovered_rows: RefCell<HashMap<String, ActionRow>>,
     /// The names they announce, by fingerprint.
     pub discovered_names: RefCell<HashMap<String, String>>,
-    /// The clients that are connected: files dropped on the menu bar icon go to them, and the
+    /// The clients that are connected: files dropped at the icon go to them, and the
     /// arrangement grid dims the others.
     pub connected: RefCell<std::collections::HashSet<mousehole_ipc::ClientHandle>>,
 
@@ -313,9 +310,7 @@ impl ObjectImpl for Window {
         self.parent_constructed();
         self.set_port(DEFAULT_PORT);
         let obj = self.obj();
-        #[cfg(target_os = "macos")]
-        {
-            // Only the macOS menu bar icon has this note.
+        if crate::tray::SUPPORTS_RETURN_NOTE {
             self.return_hint_group.set_visible(true);
             self.return_hint_switch
                 .set_active(crate::prefs::return_hint_enabled());

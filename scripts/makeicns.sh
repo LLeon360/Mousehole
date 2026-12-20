@@ -93,7 +93,15 @@ mkdir -p "$(dirname "$icns")"
 # alpha so the artwork reads as a clean silhouette. NSStatusBarButton tints
 # template images to match the menu bar appearance in light and dark modes.
 menubar_template="$(dirname "$icns")/menubar-template.png"
-rsvg-convert -w 44 -h 44 "$svg" -o "$workdir/menubar-44.png"
+#
+# The light that falls out of the door reaches below the M. In the logo it is a
+# glow, but in a silhouette it is a lump under the right leg, so cut it off at
+# the bottom edge of the M (row MENUBAR_BOTTOM of 1024) and center what is left.
+MENUBAR_BOTTOM=947
+rsvg-convert -w 1024 -h 1024 "$svg" -o "$workdir/menubar-1024.png"
+magick "$workdir/menubar-1024.png" -crop "1024x${MENUBAR_BOTTOM}+0+0" +repage \
+    -trim +repage -background none -gravity center -extent 1024x1024 \
+    -resize 44x44 "$workdir/menubar-44.png"
 magick "$workdir/menubar-44.png" -channel RGB -evaluate set 0 +channel \
     "$menubar_template"
 

@@ -804,11 +804,11 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                     <child>
                                       <object class="AdwPreferencesGroup" id="return_hint_group">
                                         <property name="visible">false</property>
-                                        <property name="title" translatable="yes">Menu bar</property>
+                                        <property name="title" translatable="yes">Controlling another computer</property>
                                         <child>
                                           <object class="AdwActionRow">
                                             <property name="title" translatable="yes">Show how to return</property>
-                                            <property name="subtitle" translatable="yes">While this keyboard and mouse control another computer, open a note under the menu bar icon with the shortcut that brings you back</property>
+                                            <property name="subtitle" translatable="yes">Open a note next to the Mousehole icon with the shortcut that brings you back</property>
                                             <property name="activatable-widget">return_hint_switch</property>
                                             <child>
                                               <object class="GtkSwitch" id="return_hint_switch">

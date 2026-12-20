@@ -65,7 +65,7 @@ fn drag_event_type(button: u32) -> CGEventType {
 
 /// Whether "Natural Scrolling" (`com.apple.swipescrolldirection`) is on. Real HID devices get
 /// this applied before their CGEvent exists; synthetic events bypass it, so we replicate it here
-/// to match what a real mouse would do on this Mac. See feschber/lan-mouse#481.
+/// to match what a real mouse would do on this Mac.
 fn natural_scroll_enabled(key: &CFString) -> bool {
     let mut key_exists_and_valid = 0;
     let value = unsafe {
@@ -238,7 +238,7 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
 /// The event MUST carry the modifier's real virtual keycode. A bare
 /// `CGEvent::new()` defaults to keycode 0 (`kVK_ANSI_A`), so every modifier
 /// change arrived in apps as a phantom "A" key event — holding Ctrl registered
-/// as Ctrl+A and shortcut recorders captured "A" (feschber/lan-mouse#450).
+/// as Ctrl+A and shortcut recorders captured "A".
 ///
 /// Carrying the real keycode also matters for consumers that track *physical*
 /// modifier transitions through AppKit's `flagsChanged(with:)` rather than the
@@ -275,7 +275,7 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
 /// Ordinary apps mask incoming events to the device-independent word
 /// (`deviceIndependentFlagsMask`) and ignore these bits, so emitting them is
 /// hardware-faithful and safe for every app — no VM/bundle-id detection is
-/// required. See feschber/lan-mouse#450 and
+/// required. See
 /// https://developer.apple.com/forums/thread/766014
 fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
     // Device-dependent left/right modifier bits (IOLLEvent.h). Mousehole collapses
@@ -643,8 +643,7 @@ impl Emulation for MacOSEmulation {
                         // enter the key-repeat machinery: there is only one repeat
                         // slot, so pressing a second modifier would cancel the first
                         // modifier's repeat task and post a keyUp while it is still
-                        // physically held, tearing chords apart
-                        // (feschber/lan-mouse#450, feschber/lan-mouse#357).
+                        // physically held, tearing chords apart.
                         modifier_key_event(
                             self.event_source.clone(),
                             code,
@@ -753,7 +752,7 @@ fn to_cgevent_flags(depressed: XMods) -> CGEventFlags {
     // Mod1 is Alt. Mod5 is ISO_Level3_Shift (AltGr), which is how the Alt key is
     // reported on many xkb keymaps (including COSMIC's default) in the wholesale
     // Modifiers state events. Map both to Option so Alt/Option chords are not
-    // silently dropped (feschber/lan-mouse#450).
+    // silently dropped.
     if depressed.contains(XMods::Mod1Mask) || depressed.contains(XMods::Mod5Mask) {
         flags |= CGEventFlags::CGEventFlagAlternate;
     }
