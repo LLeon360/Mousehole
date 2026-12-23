@@ -62,6 +62,10 @@ sentences.
 - Documents explain purpose and reasons. Do not list functions or fields that the code shows, because
   such lists become wrong without anyone noticing.
 - If your change makes a sentence in a document wrong, correct it in the same change.
+- Commit subjects have the form `type(scope): what changes`, for example
+  `feat(windows tray): send files dropped on the icon`. The type is `feat`, `fix`, `docs`, `test`,
+  `refactor` or another usual one, and the scope names the part in a word or two. The reader can then
+  tell from the list of commits what kind of change each one is and where it is.
 - Texts in the window are for people who are not developers. They say what happened and what to do
   next.
 
