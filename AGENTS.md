@@ -21,7 +21,7 @@ everything is fine.
   behind the design. Several of them are not visible in the code, and a change that looks like a
   simplification can break them.
 - Before you test or add a backend, read [CONTRIBUTING.md](CONTRIBUTING.md). It explains how to test
-  on one computer and has a checklist for two.
+  on one computer, and [TESTING.md](TESTING.md) has the checklist for two.
 - [README.md](README.md) is for users, and [config.toml](config.toml) describes every option.
 
 ## Principles
@@ -83,5 +83,5 @@ After a change to the clipboard, files, authorization or the command line, also 
 they run on. Ask before you start them. `--capture-backend dummy --emulation-backend dummy` avoids
 this, and the scripts above use it.
 
-In your report, name the steps of the checklist in [CONTRIBUTING.md](CONTRIBUTING.md) that someone has
+In your report, name the steps of the checklist in [TESTING.md](TESTING.md) that someone has
 to try on real computers, because the tests do not cover them.
