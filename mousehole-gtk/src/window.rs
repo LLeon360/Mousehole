@@ -11,6 +11,7 @@ mod firewall_setup;
 mod help;
 mod imp;
 mod input_status;
+mod key_diagram;
 mod keyboard;
 mod nearby_computers;
 mod pairing_dialogs;

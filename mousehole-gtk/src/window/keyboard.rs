@@ -10,24 +10,29 @@ use mousehole_ipc::{
     keyboard::{KeyboardSettings, ModifierLayout, RuleGroup},
 };
 
-use super::{Window, help::help_button};
+use super::{Window, help::help_button, key_diagram::key_diagram};
 
 const MAC: bool = cfg!(target_os = "macos");
 
 /// The choices say which key becomes which, so that the one shown explains itself.
-fn layout_name(layout: ModifierLayout, mac: bool) -> &'static str {
+/// A line each, as the open list cuts off lines of more than about 20 characters.
+pub(super) fn layout_name(layout: ModifierLayout, mac: bool) -> &'static str {
     match (layout, mac) {
         (ModifierLayout::LikeThisKeyboard, false) => {
-            "Ctrl → Command, Alt → Option, Windows → Control"
+            "Ctrl → Command\nAlt → Option\nWindows → Control"
         }
         (ModifierLayout::LikeThisKeyboard, true) => {
-            "Command → Ctrl, Option → Alt, Control → Windows"
+            "Command → Ctrl\nOption → Alt\nControl → Windows"
         }
-        (ModifierLayout::SamePosition, false) => "Alt → Command, Windows → Option, Ctrl → Control",
-        (ModifierLayout::SamePosition, true) => "Command → Alt, Option → Windows, Control → Ctrl",
-        (ModifierLayout::AsLabelled, false) => "Windows → Command, Alt → Option, Ctrl → Control",
-        (ModifierLayout::AsLabelled, true) => "Command → Windows, Option → Alt, Control → Ctrl",
+        (ModifierLayout::SamePosition, false) => "Alt → Command\nWindows → Option\nCtrl → Control",
+        (ModifierLayout::SamePosition, true) => "Command → Alt\nOption → Windows\nControl → Ctrl",
+        (ModifierLayout::AsLabelled, false) => "Windows → Command\nAlt → Option\nCtrl → Control",
+        (ModifierLayout::AsLabelled, true) => "Command → Windows\nOption → Alt\nControl → Ctrl",
     }
+}
+
+fn chosen_layout(row: &adw::ComboRow) -> ModifierLayout {
+    ModifierLayout::ALL[(row.selected() as usize).min(ModifierLayout::ALL.len() - 1)]
 }
 
 /// The rows of one direction.
@@ -167,6 +172,27 @@ impl Window {
             .build();
         modifiers.add_suffix(&help_button("the modifier keys", layout_help(mac)));
         section.add(&modifiers);
+        let diagram = key_diagram(
+            mac,
+            clone!(
+                #[weak]
+                modifiers,
+                #[upgrade_or_default]
+                move || chosen_layout(&modifiers)
+            ),
+        );
+        modifiers.connect_selected_notify(clone!(
+            #[weak]
+            diagram,
+            move |_| diagram.queue_draw()
+        ));
+        // for those who cannot see it, the row above says the same
+        let picture = adw::PreferencesRow::builder()
+            .activatable(false)
+            .focusable(false)
+            .child(&diagram)
+            .build();
+        section.add(&picture);
 
         let system = adw::ExpanderRow::builder()
             .title("System shortcuts")
@@ -289,10 +315,8 @@ impl Window {
             // the file and the daemon have the rest
             let mut settings = rows.settings.clone();
             for rows in &rows.directions {
-                let selected = rows.modifiers.selected() as usize;
                 let direction = settings.from_keyboard_mut(rows.mac);
-                direction.modifiers =
-                    ModifierLayout::ALL[selected.min(ModifierLayout::ALL.len() - 1)];
+                direction.modifiers = chosen_layout(&rows.modifiers);
                 direction.system_shortcuts = rows.system_shortcuts.enables_expansion();
                 // a group without a row stays as it is
                 for (group, switch) in &rows.groups {
