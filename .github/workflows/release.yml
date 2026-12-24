@@ -124,37 +124,6 @@ jobs:
         name: mousehole-windows-x86_64
         path: mousehole-windows-x86_64.zip
 
-  macos-release-build:
-    runs-on: macos-15-intel
-    steps:
-    - uses: actions/checkout@v6
-    - name: install dependencies
-      run: |
-        brew install --cask inkscape
-        brew install gtk4 libadwaita adwaita-icon-theme imagemagick librsvg
-    - name: Release Build
-      run: |
-        cargo build --release
-        cp target/release/mousehole mousehole-macos-intel
-    - name: Make icns
-      run: scripts/makeicns.sh
-    - name: Install cargo bundle
-      run: cargo install cargo-bundle
-    - name: Bundle
-      run: |
-        cargo bundle --release
-        scripts/copy-macos-dylib.sh "target/release/bundle/osx/Mousehole.app/Contents/MacOS/mousehole"
-    - name: Zip bundle
-      run: |
-        cp LICENSE target/release/bundle/osx
-        cd target/release/bundle/osx
-        zip -r "mousehole-macos-intel.zip" "Mousehole.app" LICENSE
-    - name: Upload build artifact
-      uses: actions/upload-artifact@v6
-      with:
-        name: mousehole-macos-intel
-        path: target/release/bundle/osx/mousehole-macos-intel.zip
-
   macos-arm64-release-build:
     runs-on: macos-15
     steps:
@@ -188,7 +157,7 @@ jobs:
 
   release:
     name: "Release"
-    needs: [windows-release-build, linux-release-build, linux-arm64-release-build, macos-release-build, macos-arm64-release-build]
+    needs: [windows-release-build, linux-release-build, linux-arm64-release-build, macos-arm64-release-build]
     runs-on: "ubuntu-latest"
     permissions:
       contents: write # to create the release
@@ -214,7 +183,6 @@ jobs:
           mousehole-linux-arm64/mousehole-linux-arm64
           mousehole-linux-arm64/target/release/bundle/deb/mousehole_*.deb
           mousehole-linux-arm64/target/release/bundle/appimage/mousehole_*.AppImage
-          mousehole-macos-intel/mousehole-macos-intel.zip
           mousehole-macos-arm64/mousehole-macos-arm64.zip
           mousehole-windows-x86_64/mousehole-windows-x86_64.zip
     - name: Create Tagged Release
@@ -231,6 +199,5 @@ jobs:
           mousehole-linux-arm64/mousehole-linux-arm64
           mousehole-linux-arm64/target/release/bundle/deb/mousehole_*.deb
           mousehole-linux-arm64/target/release/bundle/appimage/mousehole_*.AppImage
-          mousehole-macos-intel/mousehole-macos-intel.zip
           mousehole-macos-arm64/mousehole-macos-arm64.zip
           mousehole-windows-x86_64/mousehole-windows-x86_64.zip
