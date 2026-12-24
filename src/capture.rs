@@ -882,7 +882,7 @@ impl CaptureTask {
             // we release the capture
             if !self.is_default_capture_at(pos) {
                 log::info!("releasing capture: no active client at this position");
-                capture.release().await?;
+                capture.release_in_place().await?;
             }
             // we dont care about events from incoming handles except for releasing the capture
             return Ok(());
@@ -896,9 +896,9 @@ impl CaptureTask {
                 .filter(|jump| jump.source == handle && jump.asked_at.elapsed() < JUMP_BEGIN);
             // The pointer of another computer is here, and that one decides where it goes.
             if jump.is_none() && self.driven {
-                return self
-                    .release_capture(capture, "another computer is controlling this one")
+                self.forget_capture(capture, "another computer is controlling this one")
                     .await;
+                return capture.release_in_place().await;
             }
             let (target, entry) = jump.map_or_else(
                 || (handle, from_proto_pos(to_proto_pos(pos.opposite()))),
@@ -1132,11 +1132,16 @@ impl CaptureTask {
         capture: &mut InputCapture,
         reason: &str,
     ) -> Result<(), CaptureError> {
+        self.forget_capture(capture, reason).await;
+        capture.release().await
+    }
+
+    /// Everything of [`Self::release_capture`] that comes before the backend lets go.
+    async fn forget_capture(&mut self, capture: &mut InputCapture, reason: &str) {
         self.pending_jump = None;
         self.jump = None;
         self.source = None;
         self.cleanup_active_client(capture, reason).await;
-        capture.release().await
     }
 }
 

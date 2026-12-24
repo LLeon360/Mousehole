@@ -73,7 +73,10 @@ struct InputCaptureState {
 
 #[derive(Debug)]
 enum ProducerEvent {
-    Release,
+    Release {
+        /// move the cursor away from the edge, as this computer's own user gets it back
+        step_in: bool,
+    },
     Enter(Position),
     SetShortcuts(Vec<Shortcut>, UnboundedSender<Shortcut>),
     Create(Position),
@@ -269,9 +272,11 @@ impl InputCaptureState {
     ) -> Result<(), CaptureError> {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
-            ProducerEvent::Release => {
+            ProducerEvent::Release { step_in } => {
                 if let Some(pos) = self.current_pos {
-                    self.step_off_edge(pos);
+                    if step_in {
+                        self.step_off_edge(pos);
+                    }
                     self.show_cursor()?;
                     self.current_pos = None;
                 }
@@ -971,7 +976,20 @@ impl Capture for MacOSInputCapture {
         let notify_tx = self.notify_tx.clone();
         tokio::task::spawn_local(async move {
             log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
+            let _ = notify_tx
+                .send(ProducerEvent::Release { step_in: true })
+                .await;
+        });
+        Ok(())
+    }
+
+    async fn release_in_place(&mut self) -> Result<(), CaptureError> {
+        let notify_tx = self.notify_tx.clone();
+        tokio::task::spawn_local(async move {
+            log::debug!("notifying Release in place");
+            let _ = notify_tx
+                .send(ProducerEvent::Release { step_in: false })
+                .await;
         });
         Ok(())
     }

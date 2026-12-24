@@ -191,6 +191,14 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// Like [`Self::release`], but leave the pointer at the edge it reached. For giving back the
+    /// pointer of another computer, which only passed through here.
+    pub async fn release_in_place(&mut self) -> Result<(), CaptureError> {
+        self.pressed_keys.clear();
+        self.held = Modifiers::none();
+        self.capture.release_in_place().await
+    }
+
     /// Capture the input at an edge as if the pointer had crossed it. There must be a client.
     /// Returns `false` if the backend can only do that when the pointer really crosses.
     pub async fn enter(&mut self, pos: Position) -> Result<bool, CaptureError> {
@@ -352,6 +360,11 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;
+
+    /// See [`InputCapture::release_in_place`]. Most backends never move the pointer on release.
+    async fn release_in_place(&mut self) -> Result<(), CaptureError> {
+        self.release().await
+    }
 
     /// Capture the input as if the pointer had crossed this edge, see [`InputCapture::enter`].
     async fn enter(&mut self, _pos: Position) -> Result<bool, CaptureError> {
