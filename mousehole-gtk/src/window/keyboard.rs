@@ -14,12 +14,19 @@ use super::{Window, help::help_button};
 
 const MAC: bool = cfg!(target_os = "macos");
 
+/// The choices say which key becomes which, so that the one shown explains itself.
 fn layout_name(layout: ModifierLayout, mac: bool) -> &'static str {
     match (layout, mac) {
-        (ModifierLayout::LikeThisKeyboard, false) => "Ctrl works like Command",
-        (ModifierLayout::LikeThisKeyboard, true) => "Command works like Ctrl",
-        (ModifierLayout::SamePosition, _) => "Same finger position",
-        (ModifierLayout::AsLabelled, _) => "As labelled",
+        (ModifierLayout::LikeThisKeyboard, false) => {
+            "Ctrl → Command, Alt → Option, Windows → Control"
+        }
+        (ModifierLayout::LikeThisKeyboard, true) => {
+            "Command → Ctrl, Option → Alt, Control → Windows"
+        }
+        (ModifierLayout::SamePosition, false) => "Alt → Command, Windows → Option, Ctrl → Control",
+        (ModifierLayout::SamePosition, true) => "Command → Alt, Option → Windows, Control → Ctrl",
+        (ModifierLayout::AsLabelled, false) => "Windows → Command, Alt → Option, Ctrl → Control",
+        (ModifierLayout::AsLabelled, true) => "Command → Windows, Option → Alt, Control → Ctrl",
     }
 }
 
@@ -55,17 +62,15 @@ fn switch_row(title: &str, subtitle: &str) -> (adw::ActionRow, gtk::Switch) {
 
 fn layout_help(mac: bool) -> &'static str {
     if mac {
-        "Chooses what your Command, Option and Control keys send to a PC.\n\nCommand works like \
-         Ctrl: Command is sent as Ctrl, so Command+C copies on the PC. Control is sent as the \
-         Windows key.\n\nSame finger position: Command is sent as Alt and Option as the Windows \
-         key. You copy with Control+C.\n\nAs labelled: Command is sent as the Windows key and \
-         Option as Alt. You copy with Control+C."
+        "Chooses which key on the PC each of your Command, Option and Control keys acts as.\n\n\
+         Command → Ctrl: Command+C copies on the PC, as it does on this Mac.\n\nCommand → Alt: \
+         the key next to the space bar is Alt, as on a PC keyboard. You copy with Control+C.\n\n\
+         Command → Windows: every key does what is printed on it. You copy with Control+C."
     } else {
-        "Chooses what your Ctrl, Alt and Windows keys send to a Mac.\n\nCtrl works like Command: \
-         Ctrl is sent as Command, so Ctrl+C copies on the Mac. The Windows key is sent as \
-         Control.\n\nSame finger position: Alt is sent as Command and the Windows key as Option. \
-         You copy with Alt+C.\n\nAs labelled: Ctrl is sent as Control and the Windows key as \
-         Command. You copy with Windows+C."
+        "Chooses which key on the Mac each of your Ctrl, Alt and Windows keys acts as.\n\n\
+         Ctrl → Command: Ctrl+C copies on the Mac, as it does on this PC.\n\nAlt → Command: \
+         the key next to the space bar is Command, as on a Mac keyboard. You copy with Alt+C.\n\n\
+         Windows → Command: every key does what is printed on it. You copy with Windows+C."
     }
 }
 
@@ -149,14 +154,16 @@ impl Window {
             .map(|layout| layout_name(layout, mac))
             .to_vec();
         let modifiers = adw::ComboRow::builder()
-            .title(if mac {
-                "Command, Option and Control keys"
-            } else {
-                "Ctrl, Alt and Windows keys"
-            })
+            .title("Modifier key mapping")
             .model(&gtk::StringList::new(&names))
             // the choice goes under the title: beside it, it is cut off in a narrow window
             .use_subtitle(true)
+            // without this the line under the title stays empty
+            .expression(gtk::PropertyExpression::new(
+                gtk::StringObject::static_type(),
+                None::<gtk::Expression>,
+                "string",
+            ))
             .build();
         modifiers.add_suffix(&help_button("the modifier keys", layout_help(mac)));
         section.add(&modifiers);
@@ -172,12 +179,12 @@ impl Window {
                 "Some commands use different keys on a Mac and a PC. For each row that is on, the \
                  shortcut you press on a Mac keyboard runs the same command on the PC. The switch \
                  turns all rows on or off.\n\nWhen it is off, your keys are sent with only the \
-                 change chosen for the Command, Option and Control keys."
+                 modifier key mapping above."
             } else {
                 "Some commands use different keys on a Mac and a PC. For each row that is on, the \
                  shortcut you press on a PC keyboard runs the same command on the Mac. The switch \
                  turns all rows on or off.\n\nWhen it is off, your keys are sent with only the \
-                 change chosen for the Ctrl, Alt and Windows keys."
+                 modifier key mapping above."
             },
         ));
         let groups: Vec<_> = RuleGroup::ALL
