@@ -14,7 +14,7 @@ impl ClientObject {
             .property("handle", handle)
             .property("hostname", client.hostname)
             .property("port", client.port as u32)
-            .property("position", client.pos.to_string())
+            .property("position", client.slot.to_string())
             .property("active", state.active)
             .property(
                 "ips",

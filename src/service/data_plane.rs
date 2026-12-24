@@ -1,9 +1,9 @@
 //! The TCP connections to peers that carry the clipboard, files and requests to lock the screen.
 
-use super::Service;
+use super::{Service, clients::from_edge_pos};
 use crate::lock::lock_session;
 use mousehole_ipc::{
-    ClientHandle, DEFAULT_PORT, FileOffer, FileOfferExpiredReason, FrontendEvent, ShelfItem,
+    ClientHandle, DEFAULT_PORT, FileOffer, FileOfferExpiredReason, FrontendEvent, ShelfItem, Slot,
 };
 use mousehole_share::{FileOfferExpiredReason as ShareFileOfferExpiredReason, ShareEvent};
 use std::{
@@ -30,7 +30,12 @@ impl Service {
                 log::info!("data connection opened: {fingerprint} ({addr})");
                 self.share_peers.insert(fingerprint.clone(), addr.ip());
                 self.update_data_connected();
-                // the layout may have changed on either side while the two were apart
+                // The layout may have changed on either side while the two were apart. The shared
+                // map goes first, so that the claim of a position does not come before what it is
+                // derived from.
+                self.refresh_desk();
+                self.send_desk(&fingerprint);
+                self.send_keyboard(&fingerprint);
                 if let Some(handle) = self.client_of_share_peer(&fingerprint) {
                     self.send_position_claim(handle);
                 }
@@ -116,7 +121,34 @@ impl Service {
                 fingerprint,
                 pos,
                 changed_at,
-            } => self.apply_position_claim(&fingerprint, pos, changed_at),
+            } => {
+                let slot = Slot::adjacent(from_edge_pos(pos));
+                self.apply_position_claim(&fingerprint, slot, changed_at)
+            }
+            ShareEvent::SlotClaimReceived {
+                fingerprint,
+                x,
+                y,
+                changed_at,
+            } => self.apply_position_claim(&fingerprint, Slot::new(x, y), changed_at),
+            ShareEvent::KeyTranslationReceived {
+                fingerprint,
+                from_mac,
+                value,
+                changed_at,
+            } => self.apply_key_translation(&fingerprint, from_mac, value, changed_at),
+            ShareEvent::DeskModeReceived {
+                fingerprint,
+                shared,
+                changed_at,
+            } => self.apply_desk_mode(&fingerprint, shared, changed_at),
+            ShareEvent::DeskPlaceReceived {
+                fingerprint,
+                computer,
+                x,
+                y,
+                changed_at,
+            } => self.apply_desk_place(&fingerprint, computer, Slot::new(x, y), changed_at),
             ShareEvent::ReciprocalPositionReceived { fingerprint, pos } => {
                 self.apply_position_from_peer(&fingerprint, pos);
             }
@@ -191,6 +223,9 @@ impl Service {
         }
         self.adopt_known_peer_speeds(&changed);
         self.adopt_known_peer_shortcuts(&changed);
+        if !changed.is_empty() {
+            self.refresh_desk();
+        }
         self.update_pointer_suggestions();
     }
 

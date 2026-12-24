@@ -7,17 +7,22 @@
 //! The crate also holds what both frontends need to behave alike: the [`firewall`] setup
 //! commands and the [pairing code](sas).
 
+pub mod arrangement;
 mod client;
 mod connect;
 mod connect_async;
 mod error;
 mod fingerprint;
 pub mod firewall;
+pub mod keyboard;
 mod listen;
 mod messages;
 mod paths;
 pub mod sas;
+mod shortcuts;
 
+pub use arrangement::Slot;
+pub use arrangement::SlotParseError;
 pub use client::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, POINTER_SPEED_RANGE, Position,
     PositionParseError,
@@ -30,11 +35,12 @@ pub use input_event::shortcut::{Shortcut, ShortcutError};
 pub use listen::AsyncFrontendListener;
 pub use messages::{
     DeviceLostReason, FileOffer, FileOfferExpiredReason, FrontendEvent, FrontendRequest, ShelfItem,
-    ShortcutSettings, Status,
+    Status,
 };
 #[cfg(unix)]
 pub use paths::default_socket_path;
 pub use paths::{SocketPathError, config_base_dir, config_dir};
+pub use shortcuts::{ShortcutScheme, ShortcutSettings};
 
 /// The port Mousehole uses unless configured otherwise: UDP for keyboard and mouse, TCP for the
 /// clipboard and files.

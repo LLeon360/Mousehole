@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env::VarError;
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -17,7 +17,7 @@ use toml;
 use mousehole_cli::CliArgs;
 use mousehole_ipc::{
     DEFAULT_POINTER_SPEED, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, Shortcut, ShortcutError,
-    ShortcutSettings, parse_fingerprint,
+    ShortcutScheme, ShortcutSettings, Slot, keyboard::KeyboardSettings, parse_fingerprint,
 };
 
 use input_event::scancode::{
@@ -63,6 +63,21 @@ struct ConfigToml {
     /// when the user chose `pointer_speed`, in milliseconds since the Unix epoch
     pointer_speed_changed_at: Option<u64>,
     shortcuts: Option<TomlShortcuts>,
+    /// how keys are changed on their way to a Mac from another computer, or from a Mac
+    keyboard: Option<KeyboardSettings>,
+    /// where the computers are on the shared desk map
+    desk_map: Option<Vec<TomlPlace>>,
+}
+
+/// The place of one computer on the shared desk map.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TomlPlace {
+    /// certificate fingerprint of the computer
+    pub computer: String,
+    /// column and row, see [`Slot`]
+    pub slot: [i8; 2],
+    /// when a user chose it, in milliseconds since the Unix epoch, 0 for a guess
+    pub changed_at: u64,
 }
 
 /// A shortcut in the file. An empty text turns it off, while a missing entry means the default.
@@ -91,30 +106,53 @@ impl From<ShortcutChoice> for String {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct TomlShortcuts {
     enabled: Option<bool>,
+    /// missing in files from before there was a choice
+    scheme: Option<ShortcutScheme>,
+    /// whether all computers use one desk map, off by default
+    shared_desk_map: Option<bool>,
+    /// when the user chose `shared_desk_map`, in milliseconds since the Unix epoch
+    shared_desk_map_changed_at: Option<u64>,
     home: Option<ShortcutChoice>,
     home_changed_at: Option<u64>,
     game_mode: Option<ShortcutChoice>,
+    middle: Option<ShortcutChoice>,
     left: Option<ShortcutChoice>,
     right: Option<ShortcutChoice>,
     top: Option<ShortcutChoice>,
     bottom: Option<ShortcutChoice>,
+    /// places further from the middle. A table, so it has to stay last.
+    slots: Option<BTreeMap<Slot, ShortcutChoice>>,
 }
+
+/// The places next to the middle, which have their own entries in the file.
+const SIDES: [Slot; 4] = [Slot::LEFT, Slot::RIGHT, Slot::TOP, Slot::BOTTOM];
 
 impl TomlShortcuts {
     fn new(settings: &ShortcutSettings, home_changed_at: u64) -> Self {
-        let at = |pos| {
-            let shortcut = settings.positions.get(&pos).copied();
-            shortcut.map(|s| ShortcutChoice(Some(s)))
-        };
+        // "" for one that is off, because a missing entry means the default
+        let at = |slot| Some(ShortcutChoice(settings.positions.get(&slot).copied()));
+        let [left, right, top, bottom] = SIDES.map(at);
+        let others: BTreeMap<_, _> = settings
+            .positions
+            .iter()
+            .filter(|(slot, _)| **slot != Slot::MIDDLE && !SIDES.contains(slot))
+            .map(|(slot, s)| (*slot, ShortcutChoice(Some(*s))))
+            .collect();
         Self {
             enabled: Some(settings.enabled),
+            scheme: Some(settings.scheme),
+            shared_desk_map: Some(settings.shared_desk_map),
+            // kept by `Config::set_shortcuts`
+            shared_desk_map_changed_at: None,
             home: Some(ShortcutChoice(settings.home)),
             home_changed_at: (home_changed_at != 0).then_some(home_changed_at),
             game_mode: Some(ShortcutChoice(settings.game_mode)),
-            left: at(Position::Left),
-            right: at(Position::Right),
-            top: at(Position::Top),
-            bottom: at(Position::Bottom),
+            middle: at(Slot::MIDDLE),
+            left,
+            right,
+            top,
+            bottom,
+            slots: (!others.is_empty()).then_some(others),
         }
     }
 }
@@ -122,20 +160,58 @@ impl TomlShortcuts {
 impl From<&TomlShortcuts> for ShortcutSettings {
     fn from(toml: &TomlShortcuts) -> Self {
         let default = Self::default();
-        let positions = [
-            (Position::Left, toml.left),
-            (Position::Right, toml.right),
-            (Position::Top, toml.top),
-            (Position::Bottom, toml.bottom),
-        ];
+        let sides = [toml.left, toml.right, toml.top, toml.bottom];
+        // Before there was a choice, shortcuts for edges were only there if the user had set
+        // them. They stay in use then, exactly as they were, and count from this computer.
+        let had_edges =
+            toml.scheme.is_none() && sides.iter().any(|c| c.is_some_and(|c| c.0.is_some()));
+        let scheme = toml.scheme.unwrap_or(if had_edges {
+            ShortcutScheme::Position
+        } else {
+            default.scheme
+        });
+        let shared_desk_map = toml
+            .shared_desk_map
+            .unwrap_or(toml.scheme == Some(ShortcutScheme::Position));
+        let home = toml.home.map_or(default.home, |choice| choice.0);
+        let game_mode = toml.game_mode.map_or(default.game_mode, |choice| choice.0);
+        // the shortcut for this computer was also the one for the middle
+        let middle = toml.middle.or(toml.home);
+
+        let mut positions = BTreeMap::new();
+        let others = toml
+            .slots
+            .iter()
+            .flatten()
+            .map(|(slot, c)| (*slot, Some(*c)));
+        let next = SIDES.into_iter().zip(sides);
+        // the entries with a name come last, so that they win
+        for (slot, choice) in others.chain([(Slot::MIDDLE, middle)]).chain(next) {
+            if let Some(shortcut) = choice.and_then(|c| c.0) {
+                positions.insert(slot, shortcut);
+            }
+        }
+        for (slot, shortcut) in default.positions {
+            let chosen = match slot {
+                Slot::MIDDLE => middle.is_some(),
+                Slot::LEFT => had_edges || toml.left.is_some(),
+                Slot::RIGHT => had_edges || toml.right.is_some(),
+                Slot::TOP => had_edges || toml.top.is_some(),
+                _ => had_edges || toml.bottom.is_some(),
+            };
+            // a default must not take a shortcut away from what the user gave it to
+            let used = game_mode == Some(shortcut) || positions.values().any(|s| *s == shortcut);
+            if !chosen && !used {
+                positions.insert(slot, shortcut);
+            }
+        }
         Self {
             enabled: toml.enabled.unwrap_or(default.enabled),
-            home: toml.home.map_or(default.home, |choice| choice.0),
-            game_mode: toml.game_mode.map_or(default.game_mode, |choice| choice.0),
-            positions: positions
-                .into_iter()
-                .filter_map(|(pos, choice)| Some((pos, choice?.0?)))
-                .collect(),
+            scheme,
+            shared_desk_map,
+            home,
+            game_mode,
+            positions,
         }
     }
 }
@@ -146,6 +222,9 @@ struct TomlClient {
     ips: Option<Vec<IpAddr>>,
     port: Option<u16>,
     position: Option<Position>,
+    /// `[x, y]` for a place further away than the next screen, which `position` cannot express.
+    /// It replaces `position`, which is then only there for older builds.
+    slot: Option<[i8; 2]>,
     /// when the user chose `position`, in milliseconds since the Unix epoch
     position_changed_at: Option<u64>,
     /// like the options of the same name for this computer
@@ -383,7 +462,7 @@ pub struct ConfigClient {
     pub ips: HashSet<IpAddr>,
     pub hostname: Option<String>,
     pub port: u16,
-    pub pos: Position,
+    pub slot: Slot,
     pub pos_changed_at: u64,
     pub pointer_speed: u16,
     pub pointer_speed_changed_at: u64,
@@ -425,13 +504,17 @@ impl From<TomlClient> for ConfigClient {
         let hostname = toml.hostname;
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
-        let pos = toml.position.unwrap_or_default();
+        let slot = toml
+            .slot
+            .map(|[x, y]| Slot::new(x, y))
+            .filter(|slot| slot.is_valid() && *slot != Slot::MIDDLE)
+            .unwrap_or_else(|| Slot::adjacent(toml.position.unwrap_or_default()));
         let pos_changed_at = toml.position_changed_at.unwrap_or(0);
         Self {
             ips,
             hostname,
             port,
-            pos,
+            slot,
             pos_changed_at,
             pointer_speed: pointer_speed_from_toml(toml.pointer_speed),
             pointer_speed_changed_at: toml.pointer_speed_changed_at.unwrap_or(0),
@@ -456,7 +539,12 @@ impl From<ConfigClient> for TomlClient {
         } else {
             Some(client.port)
         };
-        let position = Some(client.pos);
+        let position = Some(client.slot.nearest_edge());
+        let slot = client
+            .slot
+            .edge()
+            .is_none()
+            .then_some([client.slot.x, client.slot.y]);
         let position_changed_at = (client.pos_changed_at != 0).then_some(client.pos_changed_at);
         let (pointer_speed, pointer_speed_changed_at) =
             pointer_speed_to_toml(client.pointer_speed, client.pointer_speed_changed_at);
@@ -468,6 +556,7 @@ impl From<ConfigClient> for TomlClient {
             ips,
             port,
             position,
+            slot,
             position_changed_at,
             pointer_speed,
             pointer_speed_changed_at,
@@ -561,8 +650,16 @@ const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
 
 impl Config {
     pub fn new() -> Result<Self, ConfigError> {
-        let args = Args::parse();
+        Self::from_args(Args::parse())
+    }
 
+    /// The configuration as if this command line had been given.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn from_command_line(line: &[&str]) -> Result<Self, ConfigError> {
+        Self::from_args(Args::parse_from(line))
+    }
+
+    fn from_args(args: Args) -> Result<Self, ConfigError> {
         let default_dir = mousehole_ipc::config_dir()?;
 
         // --config <file> overrules default location
@@ -841,7 +938,54 @@ impl Config {
     }
 
     pub fn set_shortcuts(&mut self, settings: &ShortcutSettings, home_changed_at: u64) {
-        self.toml_mut().shortcuts = Some(TomlShortcuts::new(settings, home_changed_at));
+        let old = self.toml_mut().shortcuts.take().unwrap_or_default();
+        self.toml_mut().shortcuts = Some(TomlShortcuts {
+            shared_desk_map_changed_at: old.shared_desk_map_changed_at,
+            ..TomlShortcuts::new(settings, home_changed_at)
+        });
+    }
+
+    /// whether all computers use one desk map, and when the user chose that (0 if never)
+    pub fn shared_desk_map(&self) -> (bool, u64) {
+        let toml = self.config_toml.as_ref();
+        let shortcuts = toml.and_then(|c| c.shortcuts.as_ref());
+        (
+            // the default depends on the kind of shortcuts, see `ShortcutSettings::from`
+            self.shortcuts().shared_desk_map,
+            shortcuts
+                .and_then(|s| s.shared_desk_map_changed_at)
+                .unwrap_or(0),
+        )
+    }
+
+    /// the places on the shared desk map
+    pub fn desk_map(&self) -> Vec<TomlPlace> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.desk_map.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_desk_map(&mut self, shared: bool, changed_at: u64, places: Vec<TomlPlace>) {
+        let toml = self.toml_mut();
+        if shared || changed_at != 0 {
+            let shortcuts = toml.shortcuts.get_or_insert_default();
+            shortcuts.shared_desk_map = Some(shared);
+            shortcuts.shared_desk_map_changed_at = (changed_at != 0).then_some(changed_at);
+        }
+        toml.desk_map = (!places.is_empty()).then_some(places);
+    }
+
+    pub fn keyboard(&self) -> KeyboardSettings {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.keyboard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_keyboard(&mut self, settings: &KeyboardSettings) {
+        self.toml_mut().keyboard =
+            (*settings != KeyboardSettings::default()).then(|| settings.clone());
     }
 
     /// set configured clients
@@ -1164,7 +1308,7 @@ mod tests {
         };
         settings
             .positions
-            .insert(Position::Left, "Ctrl+Alt+Left".parse().unwrap());
+            .insert(Slot::new(2, -1), "F14".parse().unwrap());
         toml.shortcuts = Some(TomlShortcuts::new(&settings, 5));
         let text = toml::to_string_pretty(&toml).unwrap();
         assert!(text.contains("game_mode = \"\""), "{text}");
@@ -1179,5 +1323,80 @@ mod tests {
         assert_eq!(settings.home, Some("F13".parse().unwrap()));
         assert_eq!(settings.game_mode, ShortcutSettings::default().game_mode);
         assert!(settings.enabled);
+        assert_eq!(settings.scheme, ShortcutScheme::Computer);
+        // the middle follows the shortcut that was chosen for this computer
+        assert_eq!(
+            settings.positions.get(&Slot::MIDDLE),
+            settings.home.as_ref()
+        );
+        assert_eq!(settings.positions.len(), 5);
+    }
+
+    fn shortcuts_of(text: &str) -> ShortcutSettings {
+        let read: ConfigToml = toml::from_str(&format!("[shortcuts]\n{text}")).unwrap();
+        ShortcutSettings::from(&read.shortcuts.unwrap())
+    }
+
+    #[test]
+    fn shortcuts_for_edges_from_an_older_file_stay_in_use() {
+        let settings = shortcuts_of("left = \"F13\"\nhome = \"F15\"");
+        assert_eq!(settings.scheme, ShortcutScheme::Position);
+        assert!(!settings.shared_desk_map);
+        let expected = [(Slot::LEFT, "F13"), (Slot::MIDDLE, "F15")];
+        let expected = expected.map(|(slot, s)| (slot, s.parse().unwrap()));
+        assert_eq!(settings.positions, BTreeMap::from(expected));
+        // and stay so after saving
+        let toml = ConfigToml {
+            shortcuts: Some(TomlShortcuts::new(&settings, 0)),
+            ..Default::default()
+        };
+        let read: ConfigToml = toml::from_str(&toml::to_string_pretty(&toml).unwrap()).unwrap();
+        assert_eq!(ShortcutSettings::from(&read.shortcuts.unwrap()), settings);
+    }
+
+    #[test]
+    fn chosen_positions_come_with_defaults_and_the_shared_map() {
+        let settings = shortcuts_of("scheme = \"position\"\nleft = \"Ctrl+Alt+Up\"\nright = \"\"");
+        assert!(settings.shared_desk_map);
+        let at = |slot| settings.positions.get(&slot).map(ToString::to_string);
+        assert_eq!(at(Slot::LEFT).as_deref(), Some("Ctrl+Alt+Up"));
+        assert_eq!(at(Slot::RIGHT), None);
+        // its default is taken
+        assert_eq!(at(Slot::TOP), None);
+        assert_eq!(at(Slot::BOTTOM).as_deref(), Some("Ctrl+Alt+Down"));
+        assert!(!shortcuts_of("scheme = \"position\"\nshared_desk_map = false").shared_desk_map);
+    }
+
+    #[test]
+    fn places_further_out_can_be_given_in_the_file() {
+        let settings = shortcuts_of("[shortcuts.slots]\n\"1,-1\" = \"F13\"");
+        assert_eq!(
+            settings.positions.get(&Slot::new(1, -1)),
+            Some(&"F13".parse().unwrap())
+        );
+        // it is not one of the edges of an older file
+        assert_eq!(settings.scheme, ShortcutScheme::Computer);
+    }
+
+    #[test]
+    fn a_place_further_away_is_saved_with_an_edge_for_older_builds() {
+        let save = |text: &str| {
+            let client: TomlClient = toml::from_str(text).unwrap();
+            let client = ConfigClient::from(client);
+            let slot = client.slot;
+            (slot, toml::to_string(&TomlClient::from(client)).unwrap())
+        };
+        // a file from before slots
+        let (slot, text) = save("position = \"right\"");
+        assert_eq!(slot, Slot::new(1, 0));
+        assert!(!text.contains("slot"), "{text}");
+
+        let (slot, text) = save("position = \"left\"\nslot = [2, -1]");
+        assert_eq!(slot, Slot::new(2, -1));
+        assert!(text.contains("position = \"right\""), "{text}");
+        assert!(text.contains("slot = [2, -1]"), "{text}");
+
+        // the middle is this computer
+        assert_eq!(save("slot = [0, 0]").0, Slot::new(-1, 0));
     }
 }

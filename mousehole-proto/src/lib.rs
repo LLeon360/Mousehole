@@ -81,7 +81,23 @@ pub enum ProtoEvent {
     /// before each `Pong(false)` while it is, and once when it ends. It only explains the
     /// `Pong(false)`, so it does no harm if it is lost or not understood.
     GameMode(bool),
+    /// Which system the sender runs, see [`SYSTEM_WINDOWS`] and the others. The connecting side
+    /// sends it a few times on a new connection, and the listening side answers with its own. It decides
+    /// how keys are translated, so a peer that does not send it gets them unchanged.
+    System(u8),
+    /// The controlling computer lists the edges of the controlled one behind which its arrangement
+    /// has another computer, one bit for each [`Position`]. It repeats this while it has control. A
+    /// controlled computer that receives it reports those edges with [`ProtoEvent::EdgeReached`]
+    /// and does not move on to computers of its own.
+    Onward(u8),
+    /// The pointer on the controlled computer reached one of the edges listed by
+    /// [`ProtoEvent::Onward`]. The controlling computer decides where control goes.
+    EdgeReached(Position),
 }
+
+pub const SYSTEM_WINDOWS: u8 = 1;
+pub const SYSTEM_MAC: u8 = 2;
+pub const SYSTEM_LINUX: u8 = 3;
 
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -103,6 +119,9 @@ impl Display for ProtoEvent {
                 write!(f, "Hello({s})")
             }
             ProtoEvent::GameMode(on) => write!(f, "GameMode({on})"),
+            ProtoEvent::System(system) => write!(f, "System({system})"),
+            ProtoEvent::Onward(edges) => write!(f, "Onward({edges:#06b})"),
+            ProtoEvent::EdgeReached(pos) => write!(f, "EdgeReached({pos})"),
         }
     }
 }
@@ -124,6 +143,9 @@ pub enum EventType {
     Ack,
     Hello,
     GameMode,
+    System,
+    Onward,
+    EdgeReached,
 }
 
 impl ProtoEvent {
@@ -148,6 +170,9 @@ impl ProtoEvent {
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
             ProtoEvent::GameMode(_) => EventType::GameMode,
+            ProtoEvent::System(_) => EventType::System,
+            ProtoEvent::Onward(_) => EventType::Onward,
+            ProtoEvent::EdgeReached(_) => EventType::EdgeReached,
         }
     }
 }
@@ -210,6 +235,9 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 Ok(Self::Hello { commit })
             }
             EventType::GameMode => Ok(Self::GameMode(decode_u8(&mut buf)? != 0)),
+            EventType::System => Ok(Self::System(decode_u8(&mut buf)?)),
+            EventType::Onward => Ok(Self::Onward(decode_u8(&mut buf)?)),
+            EventType::EdgeReached => Ok(Self::EdgeReached(decode_u8(&mut buf)?.try_into()?)),
         }
     }
 }
@@ -272,6 +300,9 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
                 ProtoEvent::GameMode(on) => encode_u8(buf, len, on as u8),
+                ProtoEvent::System(system) => encode_u8(buf, len, system),
+                ProtoEvent::Onward(edges) => encode_u8(buf, len, edges),
+                ProtoEvent::EdgeReached(pos) => encode_u8(buf, len, pos as u8),
                 ProtoEvent::Enter(pos) => encode_u8(buf, len, pos as u8),
                 ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
@@ -333,7 +364,7 @@ mod tests {
     fn messages_keep_their_encoding() {
         let pointer = |event| ProtoEvent::Input(InputEvent::Pointer(event));
         let keyboard = |event| ProtoEvent::Input(InputEvent::Keyboard(event));
-        let messages: [(ProtoEvent, &[u8]); 13] = [
+        let messages: [(ProtoEvent, &[u8]); 16] = [
             (
                 pointer(PointerEvent::Motion {
                     time: 0x01020304,
@@ -398,6 +429,9 @@ mod tests {
                 b"\x0bc3b5d20f",
             ),
             (ProtoEvent::GameMode(true), &[12, 1]),
+            (ProtoEvent::System(SYSTEM_MAC), &[13, 2]),
+            (ProtoEvent::Onward(0b0101), &[14, 5]),
+            (ProtoEvent::EdgeReached(Position::Top), &[15, 2]),
         ];
         for (message, bytes) in messages {
             let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = message.into();

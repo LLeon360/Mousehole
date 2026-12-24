@@ -12,12 +12,12 @@ use thiserror::Error;
 
 use input_event::shortcut::Shortcut;
 
-use crate::DEFAULT_PORT;
+use crate::{DEFAULT_PORT, Slot};
 
 /// Identifies a client for as long as the daemon runs.
 pub type ClientHandle = u64;
 
-/// The edge of this computer's screen behind which a client sits.
+/// An edge of a screen.
 #[derive(Debug, Default, Eq, Hash, PartialEq, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Position {
@@ -40,9 +40,15 @@ impl Position {
 }
 
 #[derive(Debug, Error)]
-#[error("not a valid position: {pos} (expected left, right, top or bottom)")]
+#[error("not a valid position: {pos} (expected left, right, top, bottom or x,y)")]
 pub struct PositionParseError {
     pos: String,
+}
+
+impl PositionParseError {
+    pub(crate) fn new(pos: &str) -> Self {
+        Self { pos: pos.into() }
+    }
 }
 
 impl FromStr for Position {
@@ -85,9 +91,9 @@ pub struct ClientConfig {
     pub fix_ips: Vec<IpAddr>,
     /// port that Mousehole uses on the client
     pub port: u16,
-    /// position of the client relative to this computer's screen
-    pub pos: Position,
-    /// When the user last chose `pos`, in milliseconds since the Unix epoch, or 0 if never.
+    /// where the client is relative to this computer
+    pub slot: Slot,
+    /// When the user last chose `slot`, in milliseconds since the Unix epoch, or 0 if never.
     /// Two computers that disagree on their layout keep the newer choice.
     pub pos_changed_at: u64,
     /// The pointer speed of the client in percent, see [`DEFAULT_POINTER_SPEED`].
@@ -114,7 +120,7 @@ impl Default for ClientConfig {
             port: DEFAULT_PORT,
             hostname: Default::default(),
             fix_ips: Default::default(),
-            pos: Default::default(),
+            slot: Slot::adjacent(Position::default()),
             pos_changed_at: 0,
             pointer_speed: DEFAULT_POINTER_SPEED,
             pointer_speed_changed_at: 0,

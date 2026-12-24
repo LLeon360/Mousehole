@@ -59,6 +59,14 @@ Authorize both computers again for these steps, and open a text editor on B.
 | Hold a letter key while controlling B, and press the release shortcut without letting go of it. | B does not go on typing the letter. |
 | Move B to another edge under "Arrangement" on A. B must have A as a client for this; add it with "Add". | The pointer crosses at the new edge. On B, A has moved to the opposite edge. |
 | Move B to another edge on A while B is closed, then open B. | Once they are connected, B shows A at the opposite edge, without anything being done on B. |
+| With a third computer C that A has as a client, put C to the right of B under "Arrangement" on A. Move the pointer from A through B and on past the right edge of B. | It appears at the left edge of C, and the keyboard types on C. Nothing is left pressed on B. |
+| Move back past the left edge of C, and on past the left edge of B. | It goes to B, then to A. |
+| Cross to C again, then disconnect B from the network and move past the left edge of C. | Control returns to A. |
+| Drag a window on B to its right edge, with the button held. | The pointer stays on B. |
+| Put B on the right of A and C above B. Press the shortcut of C. | A controls C, and the pointer leaves C past its bottom edge to B. |
+| Turn B off on A, with C two places to the right. Move past the right edge of A. | The pointer goes to C. |
+| Let B have C as a client on its right. Control B from A and move past the right edge of B while A has nothing there. | The pointer stays on B. Nothing is typed on C. |
+| Turn on the shared desk map on A (`shared_desk_map = true` under `[shortcuts]` in `config.toml`), with B and C set up on each other too. Move C under "Arrangement" on B. | A, B and C show C in the same place relative to each other. |
 | On A, set the pointer speed of B to 200, and cross to B. Set it to 50 and move the mouse very slowly. | The pointer on B is twice as fast, then half as fast, and also follows slow movement. "Pointer speed of this computer" in the settings of B shows the same number. |
 | Leave the speed of B at 50 and cross from B to A with the mouse of B. | The pointer on A is twice as fast as it is with a speed of 100. |
 | Choose "Game mode" in the menu of A and move the pointer against the edge. Turn it off again. | The pointer stays on A while game mode is on, and crosses afterwards. |
@@ -84,9 +92,29 @@ the same on A and B.
 | Press Ctrl+Alt and the number of B while dragging a window on A. | Nothing happens, and the window can be dropped. |
 | On Windows with a keyboard that has AltGr, type `@` and `{` with it. | The characters are typed, and control does not move. |
 | In the settings of A, give B another number. | B shows it too, and it works on both. |
-| In the settings of A, open "Screen edges" and choose a shortcut for the edge of B. Move B to another edge and press it. | It goes to B, and after the move to nobody. |
+| Under **Keyboard** on A, choose "A shortcut for each position", with B to the right. Press Ctrl+Alt+Right, then Ctrl+Alt+1. | A row "Shared desk map" appears, turned on. Control moves to B and back. The number of B does nothing now. |
+| Also choose positions on B, keep the shared map on, and press the same position shortcuts with the keyboard of each. | Each shortcut leads to the same computer from both. Moving a computer in the arrangement of one moves it on the other. |
+| Move B to the left edge and press Ctrl+Alt+Right in a program that uses it, then Ctrl+Alt+Left. | The program gets Ctrl+Alt+Right. Ctrl+Alt+Left goes to B. |
+| With positions chosen, on each system try Ctrl+Alt and the arrows with a computer on that side: on Windows with the graphics driver installed, on macOS with a window manager if you use one, and from Linux while controlling a GNOME computer. | Control moves. The screen does not turn and no window or workspace moves. |
+| Choose "A shortcut for each computer" again. | The numbers work again, and Ctrl+Alt and the arrows reach programs. |
+| Start the new version with a `config.toml` of an older one that sets `left` under `[shortcuts]`. | Positions are chosen, the shortcut for the left edge works as before, and the shared desk map is off. |
 | Press Ctrl+Alt+0 while another program is in front, then the number of B. Press Ctrl+Alt+0 again. | A message says that game mode is on and how to end it. The number of B reaches the program, and the pointer does not cross. Both work again afterwards. |
 | On Linux, cross to B with the pointer and press the number of this computer. | Control returns. |
+
+## Key translation
+
+A and B are a Mac and a PC. Do each step with the keyboard of each.
+
+| Step | Expected result |
+| --- | --- |
+| Copy and paste in an editor on B with the keys you use on A. | They work. No modifier stays pressed afterwards. |
+| Switch browser tabs with Ctrl+Tab (Control+Tab), then close one. | The tabs switch and the tab closes. |
+| Change a switch under **Mac keyboard controlling a PC** on the PC, and one under **PC keyboard controlling a Mac** on the Mac. Look at **Keyboard** on both. | Both computers show both changes. The other section does not change with either. |
+| Under **Shortcuts for both keyboards**, turn on **Quit a program** with everything off. Press Alt+F4 on the PC to the Mac, and Command+Q on the Mac to the PC. | Each quits the program. The other switches of both sections are still off. |
+| With system shortcuts on, open two windows of one program on the Mac and press Alt+` on the PC keyboard. Then press Ctrl+` in a code editor. | The windows switch. The editor opens its terminal. |
+| Under **Keyboard** on A, turn on **System shortcuts** for that keyboard. Hold Alt (Command), press Tab twice, then add Shift. | The program switcher of B stays open while the key is held, and goes back with Shift. |
+| Try each of the other switches on the page. | Each does what its row says, and does not when it is off. Note any that A never receives, in particular Command+Space, Command+Tab and Control+arrows on a Mac keyboard. |
+| Hold Ctrl and a letter while you cross back to A. | Nothing stays pressed on B. |
 
 ## When something goes wrong
 

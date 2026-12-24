@@ -12,9 +12,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use input_event::{scancode, shortcut::Shortcut};
+use input_event::shortcut::Shortcut;
 
-use crate::{ClientConfig, ClientHandle, ClientState, Position};
+use crate::{
+    ClientConfig, ClientHandle, ClientState, Position, ShortcutSettings, Slot,
+    keyboard::KeyboardSettings,
+};
 
 /// Sent by the daemon to its frontends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,10 +90,18 @@ pub enum FrontendEvent {
     },
     /// Files could not be sent. See [`FrontendEvent::FilesSent`] about several frontends.
     FilesSendFailed(String),
+    /// Whether the desk map is shared, and where this computer is on it. A computer is shown at
+    /// its [`ClientConfig::slot`] plus `this_computer`, which is (0, 0) without a shared map.
+    DeskMap {
+        shared: bool,
+        this_computer: Slot,
+    },
     /// whether the pointer may cross to other computers (`false` while suspended)
     SwitchingEnabled(bool),
-    /// the shortcuts that do not belong to a client
+    /// the shortcuts that do not belong to a client, and which kind of shortcuts is in use
     Shortcuts(ShortcutSettings),
+    /// how keys are changed on their way to computers of another kind
+    Keyboard(KeyboardSettings),
     /// the pointer speed of this computer in percent, see [`crate::DEFAULT_POINTER_SPEED`]
     PointerSpeed(u16),
     /// a peer was discovered on the local network via mDNS
@@ -161,7 +172,12 @@ pub enum FrontendRequest {
     ResolveDns(ClientHandle),
     UpdateHostname(ClientHandle, Option<String>),
     UpdatePort(ClientHandle, u16),
-    UpdatePosition(ClientHandle, Position),
+    /// move a client to a slot relative to this computer, like [`ClientConfig::slot`]
+    UpdatePosition(ClientHandle, Slot),
+    /// move this computer on the shared desk map, to a place of the map
+    PlaceThisComputer(Slot),
+    /// Use one desk map on all computers, in which (0, 0) is the same computer from everywhere.
+    SetSharedDeskMap(bool),
     /// change the pointer speed of a client, or of this computer (`None`), in percent
     SetPointerSpeed(Option<ClientHandle>, u16),
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
@@ -188,6 +204,8 @@ pub enum FrontendRequest {
     SetSwitchingEnabled(bool),
     /// change the shortcuts that do not belong to a client
     SetShortcuts(ShortcutSettings),
+    /// change how keys are changed on their way to computers of another kind
+    SetKeyboard(KeyboardSettings),
     /// change the shortcut that moves control to a client, or remove it
     SetClientShortcut(ClientHandle, Option<Shortcut>),
     /// Ignore all shortcuts (`true`) while the user chooses one, so that those already in use
@@ -243,31 +261,6 @@ pub enum FrontendRequest {
     },
     /// copy files that were already received to the clipboard, to be pasted in a file manager
     CopyFilesToClipboard(Vec<PathBuf>),
-}
-
-/// The shortcuts of this computer, except for those of the clients, see
-/// [`ClientConfig::shortcut`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShortcutSettings {
-    /// whether any shortcuts are in use, also those of the clients
-    pub enabled: bool,
-    /// moves control back to this computer
-    pub home: Option<Shortcut>,
-    /// turns game mode on and off
-    pub game_mode: Option<Shortcut>,
-    /// moves control to whichever client is at this edge
-    pub positions: HashMap<Position, Shortcut>,
-}
-
-impl Default for ShortcutSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            home: Some(Shortcut::ctrl_alt(scancode::Linux::Key1)),
-            game_mode: Some(Shortcut::ctrl_alt(scancode::Linux::Key0)),
-            positions: HashMap::new(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -369,7 +362,7 @@ mod tests {
             hostname: Some("laptop".into()),
             fix_ips: vec![addr.ip()],
             port: 5000,
-            pos: Position::Top,
+            slot: Slot::new(2, -1),
             pos_changed_at: 1_700_000_000_000,
             pointer_speed: 150,
             pointer_speed_changed_at: 1_700_000_000_000,
@@ -422,6 +415,10 @@ mod tests {
                 reason: DeviceLostReason::Unreachable,
             },
             FrontendEvent::Pong(u64::MAX),
+            FrontendEvent::DeskMap {
+                shared: true,
+                this_computer: Slot::new(-1, 1),
+            },
             FrontendEvent::ShelfUpdated(vec![ShelfItem {
                 id: 3,
                 kind: "text".into(),
@@ -456,7 +453,9 @@ mod tests {
             FrontendRequest::Enumerate(),
             FrontendRequest::Activate(0, true),
             FrontendRequest::UpdateHostname(0, None),
-            FrontendRequest::UpdatePosition(0, Position::Bottom),
+            FrontendRequest::UpdatePosition(0, Slot::new(2, -1)),
+            FrontendRequest::PlaceThisComputer(Slot::MIDDLE),
+            FrontendRequest::SetSharedDeskMap(true),
             FrontendRequest::UpdateFixIps(0, vec!["::1".parse().unwrap()]),
             FrontendRequest::SendFilesTo(0, vec!["/tmp/a\nb".into()]),
             FrontendRequest::Ping(u64::MAX),

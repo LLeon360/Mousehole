@@ -52,8 +52,8 @@ both. See [Trust](#trust).
 
 Some words have a fixed meaning in the code:
 
-- A **client** is another computer as it is set up on this one: its address, the edge it is placed
-  on, and whether it is turned on ("active"). A `ClientHandle` is its number in the daemon.
+- A **client** is another computer as it is set up on this one: its address, the slot it is placed
+  in (see [Arrangement](#arrangement)), and whether it is turned on ("active"). A `ClientHandle` is its number in the daemon.
 - A **peer** is the computer at the other end of a connection. It does not have to be a client: a
   computer that only controls this one needs no entry here, only authorization.
 - **Capture** reads the local keyboard and mouse and keeps the local system from reacting to them.
@@ -217,12 +217,52 @@ sequenceDiagram
 So a computer needs a working capture backend even if it is only ever controlled. Without one, the
 pointer can cross to it, but only the release shortcut brings it back.
 
-The pointer can also go from one client directly to another one at a different edge. The first client
-then gets the key-up events and `Leave` as in the last step above, while capture continues.
-
-Only one client can be active at each edge, and turning on a second one turns off the first. A client
-and an `EnterOnly` capture can still share an edge, which is why `InputCapture` keeps a list of
+Only one client can be active in each slot, and turning on a second one turns off the first. A client
+and an `EnterOnly` capture can share a screen edge, which is why `InputCapture` keeps a list of
 handles for each edge and sets up one barrier in the backend for all of them.
+
+### From one computer to the next
+
+Computers further away than one screen are reached through the ones in between. Only the first active
+client in each direction has a capture at an edge of this computer's screen. Where there is a gap,
+for example because the computer in between is turned off, the next one behind it takes its place,
+so that nothing is cut off.
+
+The pointer then moves on a screen that this computer only sends events to, so only the controlled
+computer can tell when it reaches an edge:
+
+1. The controlling computer sends `ProtoEvent::Onward`, the edges of the other screen behind which
+   the arrangement has something. It repeats it, and it leaves out the edge of entry.
+2. The controlled computer watches these edges with `EnterOnly` captures, and answers with
+   `EdgeReached` when the pointer gets to one.
+3. The controlling computer, which alone knows the arrangement, looks up what is behind that edge. It
+   sends the key-ups and `Leave` to the computer the pointer is on, and `Enter` to the next one. The
+   local capture continues, so the keyboard never goes back to this computer in between.
+
+`Leave` from the controlled computer still means that the pointer left over the edge it came in on.
+That leads to the previous computer, which is not always this one.
+
+The controlled computer never chooses where input goes. The controlling one only moves on to clients
+of its own, over connections whose certificates it has checked. While a controlled computer has such
+a list, its own edges do not lead to its own clients: the pointer on its screen belongs to another
+computer, and crossing over would pass that computer's input on to a third one. Its jump shortcuts
+still work.
+
+Control stays on the current computer while a mouse button is held, because a drag cannot continue on
+another screen. Edges are also ignored for a quarter of a second after a move from one client to the
+next, because a backend can report an edge that the pointer already rests at, which would move it
+back and forth. If the next computer is not connected, the connection is started and the move waits
+for up to a second. If it cannot take the pointer, the pointer stays. The exception is the way back:
+if the edge leads towards this computer and the client in between cannot be reached, control returns
+here directly.
+
+A list is forgotten after two seconds without repetition, on `Leave` and when the connection closes,
+so a lost `Leave` does not leave a computer unable to use its own edges. A controlling computer with
+an older version sends no list. Its `Leave` can be lost too, so a controlled computer that has sent
+`Leave` and hears nothing about the pointer for a second takes it to be gone. The user of that
+computer gets their edges back with one push towards the computer that had it. A controlled computer with
+an older version ignores `Onward`. Its pointer only leaves over the edge it came in on, so a chain
+can end at such a computer or be passed on the way back through it, but not continue beyond it.
 
 ### How control always returns
 
@@ -237,6 +277,9 @@ matters more than any feature, so control returns in all of these cases:
   whatever `release_bind` says. The main loop reads the keys from a queue, so if it is stuck, only
   the hook can still end the capture.
 - The other computer sends `Leave`.
+- The connection is replaced, for example because Mousehole was restarted on the other computer.
+  Nothing is sent over the new one without a new `Enter`: the other computer would not watch for
+  the pointer to come back.
 - No `Ack` arrives within a second.
 - The connection is lost. Each outgoing connection sends a `Ping` every half second and is closed
   after four in a row without an answer, so after about two seconds. The next input event then cannot
@@ -277,25 +320,46 @@ given up, for example because the controlled computer itself was suspended, the 
 
 ### Shortcuts
 
-The user can move control to a computer with a key combination, such as Ctrl+Alt+2. A shortcut belongs
-to one computer, wherever it is in the layout, or to an edge, for whichever computer is there. The
-daemon decides what each one does (`src/service/shortcuts.rs`). The capture backends only recognize the
-combinations that it gives them.
+The user can move control to a computer with a key combination, such as Ctrl+Alt+2. There are two
+kinds, and the user chooses one (`ShortcutScheme`). A shortcut belongs either to a computer, wherever
+it is in the arrangement, or to a position, for whichever computer is there, also beyond the screen
+edges. Positions are those the arrangement shows: of the shared desk map if that is on, and counted
+from the computer that is typed on otherwise. Choosing positions turns the map on, so that a position
+means the same computer on every keyboard. Only the shortcuts of the chosen kind are registered, and
+each computer chooses its kind for itself. The daemon decides what each one does
+(`src/service/shortcuts.rs`). The capture backends only recognize the combinations that it gives them.
 
 The shortcut for a computer is the same on all computers. Otherwise Ctrl+Alt+1 would mean this computer
 on every one of them, and the user would have to think about whose keyboard they are using. The
-shortcuts are exchanged like [pointer speeds](#pointer-speed), with `DataMsg::Shortcut`. All computers
-start with number 1, so when two of them meet, the one that has had it for less time takes the next free
-number. Shortcuts for edges and for game mode are not exchanged, because every computer has its own
-layout.
+shortcuts are exchanged like [pointer speeds](#pointer-speed), with `DataMsg::Shortcut`, also while
+positions are chosen, because another computer may still go by numbers. All computers start with number
+1, so when two of them meet, the one that has had it for less time takes the next free number. Shortcuts
+for positions and for game mode are not exchanged.
 
-A jump uses the capture at the edge where the client is:
+A position is a column and a row (`Slot`), with the middle at 0,0. `ShortcutSettings::slot_of` is the
+only function that says which computer is where. It counts from the computer that is typed on, so the
+middle is that computer and the four places next to it are the edges of its screen. The setting
+`shared_desk_map` records that the user wants one map for all computers, so that a position means the
+same computer on every keyboard. It is turned on when positions are chosen. The map itself is a matter
+of the arrangement, and until there is one, positions are counted from this computer either way.
+
+A shortcut for a position is only registered while a computer is there, so it reaches other programs
+otherwise. The defaults are Ctrl+Alt and the arrows. Some programs use these too: GNOME switches
+workspaces with them, window managers for macOS such as Rectangle move windows, VS Code on Windows adds
+cursors with Up and Down, and some graphics drivers on Windows turn the screen. Every other combination
+of modifiers with the arrows is at least as widely used.
+
+Files from before there was a choice have no `scheme`. If they set a shortcut for an edge, positions are
+chosen for them, with the edges as they were, without the shared map, and with the shortcut for this
+computer in the middle. Otherwise computers are chosen.
+
+A jump enters the computer from the side that the pointer would come from. It uses the capture at
+the edge where the way to the computer starts:
 
 - If nothing is captured, the backend starts to capture as if the pointer had crossed that edge, but
   leaves the pointer where it is. It comes back there. Nothing happens while a mouse button is held,
   because the program under the pointer would never see its release.
-- If another client is controlled, the backend already captures. `InputCapture` then only passes the
-  input to the other edge.
+- If another client is controlled, the input is captured already and only has to go elsewhere.
 - A connection is only made when it is needed. If there is none yet, the jump waits for it for up to
   five seconds, and the input stays where it is until then.
 
@@ -320,6 +384,33 @@ answers `Enter` with `Leave`, and answers pings with `Pong(false)`, which keeps 
 A user who forgot that game mode is on sees a pointer that does not cross and shortcuts that do nothing.
 The icon in the menu bar or next to the clock therefore shows a game controller the whole time. Its
 tooltip names the shortcut that turns game mode off, and the menu of the icon can do it too.
+
+### Key translation
+
+A Mac and a PC disagree on which key does what. The controlling computer translates before it sends
+(`src/key_translation.rs`), so the receiver needs no settings and the user sets up the keyboard they
+are typing on. It only translates once the other computer has said with `ProtoEvent::System` that it
+is of the other kind. A computer with an older version says nothing and gets every key unchanged.
+The release shortcut and Mousehole's own shortcuts are recognized before the translation, on the
+physical keys.
+
+There are two layers. The layout decides what Ctrl, Alt and Command become: by default Ctrl and
+Command change places, because that keeps the habits of the keyboard in use. The system shortcuts
+are pairs such as Alt+Tab and Command+Tab that no exchange of modifiers produces. They are off by
+default, can be turned off one group at a time, and the user can add rules in `config.toml`. Cycling
+the windows of one program (Command+` on a Mac) has no counterpart on Windows, so only the direction
+from a PC to a Mac has a rule, Alt+`.
+
+Layout and system shortcuts are set for each direction, a Mac keyboard that controls a PC and a PC
+keyboard that controls a Mac, because they are about different habits. All computers keep both
+directions in step (`src/service/keyboard.rs`, `DataMsg::KeyTranslation`), so either can be set from
+any of them. The window can also turn one group on in both directions at once, which only sets the
+two. The user's own rules stay with their computer.
+
+The translator keeps what is held here apart from what the other computer was told is down, and
+makes the second match the rules after every key. A key is therefore released under the code it was
+pressed with. A program switcher closes when its modifier is released, so the modifiers of such a
+rule stay until the user lets go.
 
 ## Trust
 
@@ -353,7 +444,10 @@ is whichever authorized computer answers there.
 ### What authorization allows
 
 Authorization is all or nothing. An authorized computer can control the keyboard and mouse, replace
-the clipboard, send files, add to the shelf, change which edge it is placed on, and lock the screen.
+the clipboard, send files, add to the shelf, change where it is placed, and lock the screen. With the
+shared desk map, it can also change where other computers that are set up here are placed. A computer
+that is being controlled can report that the pointer reached an edge, which moves control to another
+computer that the controlling one has set up there.
 Finer permissions would protect little, since control over the keyboard and mouse already allows
 everything the user can do.
 
@@ -470,20 +564,45 @@ The shelf is a short list of texts and images that the user adds with a button o
 it contains only what the user put there, so it does not collect passwords. Entry numbers, pins and
 removals are separate on each computer.
 
-### Positions
+### Arrangement
+
+A computer's place is a `Slot`: a column and a row, with (0, 0) in the middle. The daemon keeps each
+client's slot relative to this computer. The rules for what is next to what are in
+`mousehole-ipc/src/arrangement.rs`, which the daemon and the window share.
 
 If A has B on its right, B must have A on its left, or the pointer comes back in the wrong place.
+The two computers agree through `DataMsg::PositionClaim`, or `SlotClaim` for slots further away,
+which builds from before it ignore. Each client stores `pos_changed_at`, the time the user last chose
+its place. A claim is sent when the user moves a computer and whenever two computers connect. The
+receiver keeps the newer choice, answers with its own if that is newer, and leaves it alone if
+another computer already uses the slot. Equal times are decided in favour of the computer with the
+smaller certificate fingerprint on both sides. The older `ReciprocalPosition` is still sent and
+understood for builds without claims. A computer that does not have the other as a client ignores its
+claims.
 
-The two computers agree through `DataMsg::PositionClaim`. Each
-client stores `pos_changed_at`, the time the user last chose its position. A claim is sent when the
-user moves a computer and whenever two computers connect. The receiver keeps the newer choice,
-answers with its own if that is newer, and leaves it alone if another computer already uses the
-edge. Equal times, which happen for settings from before the field existed, are decided in favour of
-the computer with the smaller certificate fingerprint on both sides. The clocks of the two computers
-are compared, so a clock that is off by minutes can make an older choice win. The older
-`ReciprocalPosition` is still sent and understood for builds without claims. A computer that does not
-have the other as a client ignores its claims, so the layout is only synchronized when both list each
-other.
+The rule "the newer choice wins" for this and other settings that computers keep in step is written
+once, in `src/synced.rs`. The times come from the clocks of different computers, so a clock that is
+off by minutes can make an older choice win.
+
+#### The shared desk map
+
+Claims only concern the two computers that exchange them. With `shared_desk_map` on, all computers
+use one map, in which each has the same place seen from everywhere, and (0, 0) is whichever computer
+is in the middle of the desk. It starts as what the computer on which it is turned on shows, with
+that computer in the middle, and the user changes the middle by moving computers, including this one.
+
+- The map is a place for each computer, keyed by certificate fingerprint, with the time it was chosen.
+  A client's slot is its place minus this computer's place, and is saved as usual, so turning the map
+  off keeps the arrangement.
+- On connecting, two computers exchange the whole map (`DeskMode` and `DeskPlace`). A computer passes
+  on every entry that is news to it, and only those, so entries also reach computers that are not
+  connected to the one that chose them, and cannot go around in a circle.
+- An entry never adds or authorizes a computer. It only moves computers that the receiver has set up.
+- A computer that nobody has placed gets a guess with the time 0, which any choice replaces.
+- Two moves made on computers that were apart can put two computers in one place. The newer one gets
+  the slot, and no computer is turned off to make room.
+- A build without the map only sends position claims. A claim that is accepted is put on the map.
+- A computer added by hand is not on the map until it has connected once and its certificate is known.
 
 ### Pointer speed
 

@@ -17,6 +17,13 @@ impl Window {
                 self.update_client_state(handle, state);
             }
             FrontendEvent::Enumerate(clients) => self.update_client_list(clients),
+            FrontendEvent::DeskMap {
+                shared,
+                this_computer,
+            } => {
+                self.imp().desk_map.set((shared, this_computer));
+                self.refresh_layout();
+            }
 
             FrontendEvent::PortChanged(port, error) => self.update_port(port, error),
             FrontendEvent::PairingUnanswered { fingerprint } => {
@@ -28,6 +35,7 @@ impl Window {
             FrontendEvent::EmulationStatus(s) => self.set_emulation(s.into()),
             FrontendEvent::SwitchingEnabled(enabled) => self.set_switching_enabled(enabled),
             FrontendEvent::Shortcuts(settings) => self.set_shortcuts(settings),
+            FrontendEvent::Keyboard(settings) => self.show_keyboard(settings),
             FrontendEvent::PointerSpeed(percent) => {
                 self.imp().own_pointer_speed.show_speed(percent)
             }

@@ -68,6 +68,8 @@ windows = { version = "0.61.2", features = [
 ] }
 
 [features]
+# lets the tests of the daemon stand in for the screen and the input devices
+scripted = []
 default = ["layer_shell", "x11", "libei"]
 layer_shell = [
     "dep:wayland-client",

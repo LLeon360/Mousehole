@@ -2,7 +2,7 @@
 
 use super::Service;
 use crate::{capture::CaptureType, emulation::EmulationEvent};
-use mousehole_ipc::{ClientHandle, FrontendEvent, Position, Status};
+use mousehole_ipc::{ClientHandle, FrontendEvent, Position, Slot, Status};
 use std::net::SocketAddr;
 
 /// Capture handles from here on belong to incoming connections, lower ones to clients.
@@ -15,6 +15,8 @@ pub(super) struct Incoming {
     fingerprint: String,
     pub(super) addr: SocketAddr,
     pub(super) pos: Position,
+    /// whether its pointer is on this computer now, from its `Enter` until its `Leave`
+    here: bool,
 }
 
 impl Service {
@@ -42,6 +44,7 @@ impl Service {
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
                 }
+                self.set_here(addr, true);
             }
             EmulationEvent::Disconnected { addr, reason } => {
                 let name = self.incoming_name(addr);
@@ -50,7 +53,9 @@ impl Service {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
             }
+            EmulationEvent::Onward { addr, edges } => self.update_watches(addr, edges),
             EmulationEvent::Left { addr } => {
+                self.set_here(addr, false);
                 log::info!(
                     "{} stopped controlling this computer",
                     self.incoming_name(addr)
@@ -125,7 +130,8 @@ impl Service {
     fn add_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
         let handle = ENTER_HANDLE_BEGIN + self.next_trigger_handle;
         self.next_trigger_handle += 1;
-        self.capture.create(handle, pos, CaptureType::EnterOnly);
+        self.capture
+            .create(handle, Slot::adjacent(pos), CaptureType::EnterOnly);
         self.incoming_conns.insert(addr);
         self.incoming_conn_info.insert(
             handle,
@@ -133,6 +139,7 @@ impl Service {
                 fingerprint,
                 addr,
                 pos,
+                here: false,
             },
         );
     }
@@ -155,12 +162,79 @@ impl Service {
         }
     }
 
+    /// Watch the edges behind which the arrangement of a controlling computer has something,
+    /// and stop doing so for `None`. The edge it entered at is watched in any case.
+    fn update_watches(&mut self, addr: SocketAddr, edges: Option<u8>) {
+        let Some(incoming) = self
+            .incoming_conn_info
+            .values_mut()
+            .find(|i| i.addr == addr)
+        else {
+            return;
+        };
+        // `None` means that it left, or has not repeated its list for a while
+        incoming.here = edges.is_some();
+        let entry = incoming.pos;
+        // the bits are numbered like the positions of the messages
+        let wanted: Vec<Position> = [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|&(bit, pos)| pos != entry && edges.is_some_and(|e| e & (1 << bit) != 0))
+        .map(|(_, pos)| pos)
+        .collect();
+
+        let stale: Vec<_> = self
+            .watches
+            .iter()
+            .filter(|(_, (a, pos))| *a == addr && !wanted.contains(pos))
+            .map(|(&handle, _)| handle)
+            .collect();
+        for handle in stale {
+            self.watches.remove(&handle);
+            self.capture.destroy(handle);
+        }
+        for pos in wanted {
+            if self.watches.values().any(|&w| w == (addr, pos)) {
+                continue;
+            }
+            let handle = ENTER_HANDLE_BEGIN + self.next_trigger_handle;
+            self.next_trigger_handle += 1;
+            self.watches.insert(handle, (addr, pos));
+            self.capture
+                .create(handle, Slot::adjacent(pos), CaptureType::EnterOnly);
+        }
+        self.update_driven();
+    }
+
+    /// Note that the pointer of the computer at `addr` is here, or that it is gone. While it is
+    /// here, crossing an edge with it only gives control back: without that, this computer would
+    /// take control of the other one with the other one's pointer, and both bounce to and fro.
+    fn set_here(&mut self, addr: SocketAddr, here: bool) {
+        for incoming in self.incoming_conn_info.values_mut() {
+            if incoming.addr == addr {
+                incoming.here = here;
+            }
+        }
+        self.update_driven();
+    }
+
+    fn update_driven(&mut self) {
+        self.capture
+            .set_driven(self.incoming_conn_info.values().any(|i| i.here));
+    }
+
     fn remove_incoming(&mut self, addr: SocketAddr) -> Option<SocketAddr> {
         let handle = self
             .incoming_conn_info
             .iter()
             .find(|(_, incoming)| incoming.addr == addr)
             .map(|(k, _)| *k)?;
+        self.update_watches(addr, None);
         self.capture.destroy(handle);
         self.incoming_conns.remove(&addr);
         self.incoming_conn_info

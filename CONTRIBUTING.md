@@ -95,6 +95,22 @@ after a change to `src/discovery.rs`:
 cargo test -p mousehole -- --ignored
 ```
 
+### Several computers in one process
+
+Three computers are hard to try by hand, so [`src/simulation.rs`](src/simulation.rs) runs that many
+daemons inside one test, connected over localhost. Each has a virtual screen in place of the capture
+and emulation backends, which behaves at the edges as Windows, macOS or the Wayland layer shell do.
+The tests move the pointer across them, lose and delay messages, and stop computers. They are part of
+`cargo test` on Linux. They show that the daemons act correctly on what a backend reports,
+not that a real backend reports it.
+
+One of them moves the pointer at random on a bad network. Run more of it after a change to how
+control moves between computers:
+
+```sh
+MOUSEHOLE_SIM_SEEDS=40 cargo test -p mousehole --lib bad_network -- --nocapture
+```
+
 ### A second daemon that only logs input
 
 On Linux, you can cross to a second daemon on your own computer. It uses the `dummy` emulation

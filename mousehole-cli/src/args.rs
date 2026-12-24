@@ -3,7 +3,10 @@
 use std::{net::IpAddr, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mousehole_ipc::{ClientHandle, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, parse_fingerprint};
+use mousehole_ipc::{
+    ClientHandle, DEFAULT_PORT, POINTER_SPEED_RANGE, ShortcutScheme, Slot,
+    arrangement::parse_place, keyboard::ModifierLayout, parse_fingerprint,
+};
 
 /// Shown at the end of `mousehole cli help`. The main program replaces the description of
 /// [`CliArgs`] with that of its `cli` subcommand, so this text would be lost there.
@@ -83,12 +86,39 @@ pub(crate) enum DaemonCommand {
         /// The port Mousehole uses on that computer
         port: u16,
     },
-    /// Set on which side of this screen a client is
+    /// Set where a client is relative to this screen
     SetPosition {
         /// Id of the client, as shown by `list`
         id: ClientHandle,
-        /// left, right, top or bottom
-        pos: Position,
+        /// left, right, top or bottom, or column,row for a place further away, such as 2,0.
+        /// Columns grow to the right and rows downwards
+        #[arg(allow_hyphen_values = true, value_parser = parse_place)]
+        pos: Slot,
+    },
+    /// Choose how keys are changed between a Mac and other computers. The rest is in the
+    /// `[keyboard]` section of config.toml
+    SetKeyboard {
+        /// Which keyboards the choice is for: those of Macs, which control PCs, or those of
+        /// PCs, which control Macs. That of this computer if left out
+        #[arg(long)]
+        from: Option<KeyboardKind>,
+        /// What Ctrl, Alt and the Windows or Command key become
+        #[arg(long)]
+        modifiers: Option<Modifiers>,
+        /// Whether system shortcuts such as Alt+Tab and Command+Tab stand for each other
+        #[arg(long)]
+        system_shortcuts: Option<bool>,
+    },
+    /// Choose what the shortcuts that move control are bound to. The keys are set in the window
+    /// or in the `[shortcuts]` section of config.toml
+    SetShortcuts {
+        /// A shortcut for each computer, or for each position
+        #[arg(long)]
+        scheme: Option<Scheme>,
+        /// Whether a position means the same computer on every keyboard. Choosing positions
+        /// turns this on
+        #[arg(long)]
+        shared_desk_map: Option<bool>,
     },
     /// Set how fast the pointer is on a computer, so that it feels the same on all of them
     SetPointerSpeed {
@@ -299,4 +329,42 @@ mod tests {
             DaemonCommand::SetIps { id: 0, ips }
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Modifiers {
+    LikeThisKeyboard,
+    SamePosition,
+    AsLabelled,
+}
+
+impl From<Modifiers> for ModifierLayout {
+    fn from(modifiers: Modifiers) -> Self {
+        match modifiers {
+            Modifiers::LikeThisKeyboard => Self::LikeThisKeyboard,
+            Modifiers::SamePosition => Self::SamePosition,
+            Modifiers::AsLabelled => Self::AsLabelled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Scheme {
+    Computer,
+    Position,
+}
+
+impl From<Scheme> for ShortcutScheme {
+    fn from(scheme: Scheme) -> Self {
+        match scheme {
+            Scheme::Computer => Self::Computer,
+            Scheme::Position => Self::Position,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum KeyboardKind {
+    Mac,
+    Pc,
 }

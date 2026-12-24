@@ -1,9 +1,13 @@
 //! Adding, changing and activating clients, and finding their addresses.
 
 use super::Service;
-use crate::{capture::CaptureType, dns::DnsEvent};
-use mousehole_ipc::{ClientHandle, FrontendEvent, Position};
-use mousehole_share::EdgePosition;
+use crate::{
+    capture::CaptureType,
+    dns::DnsEvent,
+    synced::{Synced, Tie, Verdict, judge, time_of_choice},
+};
+use mousehole_ipc::{ClientHandle, FrontendEvent, Position, Slot};
+use mousehole_share::{DataMsg, EdgePosition};
 use std::net::IpAddr;
 
 impl Service {
@@ -66,22 +70,22 @@ impl Service {
 
         self.resolve(handle);
 
-        // only one client can be active at each edge
-        let Some(pos) = self.client_manager.get_pos(handle) else {
+        // only one client can be active in each slot
+        let Some(slot) = self.client_manager.get_slot(handle) else {
             return;
         };
 
-        if let Some(other) = self.client_manager.client_at(pos) {
+        if let Some(other) = self.client_manager.client_at(slot) {
             if other != handle {
                 self.deactivate_client(other);
             }
         }
 
         if self.client_manager.activate_client(handle) {
-            self.capture.create(handle, pos, CaptureType::Default);
+            self.capture.create(handle, slot, CaptureType::Default);
             self.update_shortcuts();
             self.broadcast_client(handle);
-            log::info!("activated client {handle} ({pos})");
+            log::info!("activated client {handle} ({slot})");
 
             self.ensure_share_peer(handle);
         }
@@ -115,17 +119,18 @@ impl Service {
         self.broadcast_client(handle);
     }
 
-    /// The user moved a client to another edge. Returns whether that changed anything.
-    pub(super) fn update_pos(&mut self, handle: ClientHandle, pos: Position) -> bool {
-        if !self.move_client(handle, pos) {
+    /// The user moved a client to another slot, relative to this computer. Returns whether that
+    /// changed anything.
+    pub(super) fn update_pos(&mut self, handle: ClientHandle, slot: Slot) -> bool {
+        if !self.move_client(handle, slot) {
             return false;
         }
         self.note_position_choice(handle);
-        // the peer then places us at its opposite edge, so that both screens fit together
-        if let Some(fp) = self.share_peer(handle) {
+        // the peer then places us on the opposite side, so that both screens fit together
+        if let (Some(fp), Some(edge)) = (self.share_peer(handle), slot.edge()) {
             // builds from before the claim know only this message
             self.share
-                .send_reciprocal_position(fp, to_edge_pos(pos).opposite());
+                .send_reciprocal_position(fp, to_edge_pos(edge).opposite());
         }
         self.send_position_claim(handle);
         true
@@ -141,39 +146,56 @@ impl Service {
     /// own choice if that is newer and answers with it. Nothing is sent if it is not connected;
     /// the claim is sent again when it connects.
     pub(super) fn send_position_claim(&mut self, handle: ClientHandle) {
-        let (Some(fp), Some(pos), Some(changed_at)) = (
+        let (Some(fp), Some(slot), Some(changed_at)) = (
             self.share_peer(handle),
-            self.client_manager.get_pos(handle),
+            self.client_manager.get_slot(handle),
             self.client_manager.get_pos_changed_at(handle),
         ) else {
             return;
         };
-        self.share
-            .send_position_claim(fp, to_edge_pos(pos).opposite(), changed_at);
+        let back = Slot::MIDDLE - slot;
+        match back.edge() {
+            Some(edge) => self
+                .share
+                .send_position_claim(fp, to_edge_pos(edge), changed_at),
+            // older builds cannot express this, and keep the place they had
+            None => self.share.send_layout(
+                fp,
+                DataMsg::SlotClaim {
+                    x: back.x,
+                    y: back.y,
+                    changed_at,
+                },
+            ),
+        }
     }
 
     /// A peer was moved to another edge of our screen by its own user, with a build from before
     /// position claims. Telling it about the change in turn would keep both computers answering
     /// each other.
-    pub(super) fn apply_position_from_peer(&mut self, fingerprint: &str, pos: EdgePosition) {
+    pub(super) fn apply_position_from_peer(&mut self, fingerprint: &str, edge: EdgePosition) {
         let Some(handle) = self.client_of_share_peer(fingerprint) else {
             log::debug!("received a position from {fingerprint}, which is not a client");
             return;
         };
-        let pos = from_edge_pos(pos);
-        if self.move_client(handle, pos) {
-            log::info!("peer {fingerprint} set its position to {pos}");
+        let slot = Slot::adjacent(from_edge_pos(edge));
+        if self.move_client(handle, slot) {
+            log::info!("peer {fingerprint} set its position to {slot}");
             self.note_position_choice(handle);
+            if let Some(changed_at) = self.client_manager.get_pos_changed_at(handle) {
+                self.record_claim(fingerprint, slot, changed_at);
+            }
             self.save_config();
         }
     }
 
-    /// A peer said where it wants to sit on our screen. Both computers keep the newer of the
-    /// two choices, so that a move made while they were apart is carried over when they connect.
+    /// A peer said where it wants to sit relative to our screen. Both computers keep the newer of
+    /// the two choices, so that a move made while they were apart is carried over when they
+    /// connect.
     pub(super) fn apply_position_claim(
         &mut self,
         fingerprint: &str,
-        edge: EdgePosition,
+        claimed: Slot,
         changed_at: u64,
     ) {
         let Some(handle) = self.client_of_share_peer(fingerprint) else {
@@ -181,21 +203,33 @@ impl Service {
             return;
         };
         let (Some(ours), Some(our_changed_at)) = (
-            self.client_manager.get_pos(handle),
+            self.client_manager.get_slot(handle),
             self.client_manager.get_pos_changed_at(handle),
         ) else {
             return;
         };
-        let claimed = from_edge_pos(edge);
-        let we_win_ties = self.public_key_fingerprint.as_str() < fingerprint;
-        match judge_claim(ours, our_changed_at, claimed, changed_at, we_win_ties) {
-            Claim::Agree => {}
-            Claim::Assert => {
-                log::info!("peer {fingerprint} has an older position, sending ours ({ours})");
+        if claimed == Slot::MIDDLE || !claimed.is_valid() {
+            return;
+        }
+        // Equal times, which happen for settings that never recorded one, go to the computer with
+        // the smaller fingerprint.
+        let tie = if self.public_key_fingerprint.as_str() < fingerprint {
+            Tie::Ours
+        } else {
+            Tie::Theirs
+        };
+        let ours = Synced::new(ours, our_changed_at);
+        match judge(&ours, &Synced::new(claimed, changed_at), tie) {
+            Verdict::Agree => {}
+            Verdict::Assert => {
+                log::info!(
+                    "peer {fingerprint} has an older position, sending ours ({})",
+                    ours.value
+                );
                 self.send_position_claim(handle);
             }
-            Claim::Adopt => {
-                // An edge already used by another computer is left alone. Taking it would turn
+            Verdict::Adopt => {
+                // A slot already used by another computer is left alone. Taking it would turn
                 // that one off without the user having done anything on this computer.
                 if self
                     .client_manager
@@ -211,6 +245,7 @@ impl Service {
                     log::info!("peer {fingerprint} sits at {claimed}, as it chose last");
                 }
                 self.client_manager.set_pos_changed_at(handle, changed_at);
+                self.record_claim(fingerprint, claimed, changed_at);
                 self.save_config();
             }
         }
@@ -222,12 +257,12 @@ impl Service {
             .and_then(|&ip| self.client_manager.client_of_peer(fingerprint, ip))
     }
 
-    fn move_client(&mut self, handle: ClientHandle, pos: Position) -> bool {
-        if self.client_manager.get_pos(handle) == Some(pos) {
+    fn move_client(&mut self, handle: ClientHandle, slot: Slot) -> bool {
+        if self.client_manager.get_slot(handle) == Some(slot) {
             return false;
         }
-        // activating the client again moves its capture to the new edge
-        if self.client_manager.set_pos(handle, pos) {
+        // activating the client again moves its capture to the new slot
+        if self.client_manager.set_slot(handle, slot) {
             self.deactivate_client(handle);
             self.activate_client(handle);
         }
@@ -324,48 +359,6 @@ impl Service {
     }
 }
 
-/// What to do with the position that a peer claims for itself.
-#[derive(Debug, PartialEq, Eq)]
-enum Claim {
-    /// both computers already agree
-    Agree,
-    /// the peer chose later: do as it says
-    Adopt,
-    /// we chose later: tell the peer
-    Assert,
-}
-
-/// Decides between two layouts that differ by when the user last chose them. A tie, which
-/// happens for settings that never recorded a time, goes to one of the two computers, the same
-/// one on both sides, so that they do not keep answering each other.
-fn judge_claim(
-    ours: Position,
-    our_changed_at: u64,
-    claimed: Position,
-    claimed_at: u64,
-    we_win_ties: bool,
-) -> Claim {
-    if ours == claimed {
-        return Claim::Agree;
-    }
-    match claimed_at.cmp(&our_changed_at) {
-        std::cmp::Ordering::Greater => Claim::Adopt,
-        std::cmp::Ordering::Less => Claim::Assert,
-        std::cmp::Ordering::Equal if we_win_ties => Claim::Assert,
-        std::cmp::Ordering::Equal => Claim::Adopt,
-    }
-}
-
-/// The time to save for a setting that the user has just changed, in milliseconds since the Unix
-/// epoch. It is later than `previous`, the time of the last change: that one may come from a
-/// computer whose clock was ahead, and would win over every change until then otherwise.
-pub(super) fn time_of_choice(previous: u64) -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    now.max(previous.saturating_add(1))
-}
-
 fn to_edge_pos(pos: Position) -> EdgePosition {
     match pos {
         Position::Left => EdgePosition::Left,
@@ -375,7 +368,7 @@ fn to_edge_pos(pos: Position) -> EdgePosition {
     }
 }
 
-fn from_edge_pos(pos: EdgePosition) -> Position {
+pub(super) fn from_edge_pos(pos: EdgePosition) -> Position {
     match pos {
         EdgePosition::Left => Position::Left,
         EdgePosition::Right => Position::Right,
@@ -387,26 +380,6 @@ fn from_edge_pos(pos: EdgePosition) -> Position {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_newer_layout_wins_and_ties_are_settled_the_same_way_on_both_sides() {
-        use Position::{Left, Right};
-        assert_eq!(judge_claim(Left, 5, Left, 9, true), Claim::Agree);
-        assert_eq!(judge_claim(Left, 5, Right, 9, true), Claim::Adopt);
-        assert_eq!(judge_claim(Left, 9, Right, 5, false), Claim::Assert);
-        // neither side has a time: exactly one of the two gives way
-        assert_eq!(judge_claim(Left, 0, Right, 0, true), Claim::Assert);
-        assert_eq!(judge_claim(Right, 0, Left, 0, false), Claim::Adopt);
-    }
-
-    #[test]
-    fn a_choice_is_newer_than_the_last_one_even_if_that_is_in_the_future() {
-        let now = time_of_choice(0);
-        assert!(now > 1_700_000_000_000);
-        let future = now + 1_000_000_000;
-        assert_eq!(time_of_choice(future), future + 1);
-        assert_eq!(time_of_choice(u64::MAX), u64::MAX);
-    }
 
     #[test]
     fn edge_positions_are_converted_both_ways() {

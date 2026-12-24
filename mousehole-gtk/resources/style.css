@@ -47,7 +47,14 @@ separator.sidebar-divider {
     padding: 10px 16px;
 }
 
-.layout-chip.selected {
+.layout-grid.compact .layout-edge {
+    min-width: 56px;
+    min-height: 40px;
+    padding: 3px;
+}
+
+.layout-chip.selected,
+.layout-center.selected {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
 }
@@ -56,6 +63,11 @@ separator.sidebar-divider {
 .layout-chip.offline {
     opacity: 0.55;
     border: 1px dashed alpha(currentColor, 0.4);
+}
+
+/* A computer that the pointer cannot get to. */
+.layout-chip.unreachable {
+    border: 2px dashed @warning_color;
 }
 
 /* The guided tour. The outline's shadow dims everything around the widget it highlights. */

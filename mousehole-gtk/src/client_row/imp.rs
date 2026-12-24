@@ -6,7 +6,7 @@ use glib::subclass::InitializingObject;
 use gtk::glib::subclass::Signal;
 use gtk::glib::{SignalHandlerId, clone};
 use gtk::{Button, CompositeTemplate, DropTarget, Entry, EventControllerFocus, gdk, glib};
-use mousehole_ipc::{DEFAULT_PORT, Position};
+use mousehole_ipc::{DEFAULT_PORT, Slot};
 use std::sync::OnceLock;
 
 use crate::{
@@ -263,8 +263,8 @@ impl ClientRow {
         self.port.set_position(position);
     }
 
-    pub(super) fn set_position(&self, pos: Position) {
-        self.client().set_position(pos.to_string());
+    pub(super) fn set_position(&self, slot: Slot) {
+        self.client().set_position(slot.to_string());
     }
 
     pub(super) fn set_active(&self, active: bool) {

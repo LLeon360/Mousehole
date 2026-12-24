@@ -15,19 +15,29 @@ is encrypted. There is no account and no server.
   <img src="screenshots/connections.png" alt="The Mousehole window, with a second computer placed to the right of this one" width="720">
 </p>
 
-- **Keyboard and mouse:** cross to another computer at any edge of the screen.
-- **Shortcuts:** every computer has a number. Press Ctrl+Alt and the number, for example Ctrl+Alt+1, to
-  go to it without moving the mouse there. **Game mode** (Ctrl+Alt+0) keeps your mouse on this
-  computer, keeps other computers from controlling it, and leaves the other shortcuts to the game. You
-  can change the shortcuts or turn them off in the settings.
-- **Clipboard:** text and images that you copy on one computer can be pasted on the others. You can
-  also send the clipboard only when you ask for it.
-- **Files:** drop files on a computer under **Connections**, and paste them in the file manager of that
-  computer. They are also saved in `Mousehole` in its download folder. On macOS and Windows, you can
-  also drag files to the Mousehole icon in the menu bar or next to the clock, which sends them to all
-  connected computers.
-- **Shelf:** keep several copied items that all your computers can use.
-- **Pairing:** computers find each other on the network and are paired with a 6-digit code.
+- **Keyboard and Mouse Sharing:** cross to another computer at any edge of the screen, and from there
+  on to the next one, so that the computers on your desk work like one large arrangement of screens.
+- **Native Hotkey Translation:** use your PC hotkeys on a Mac, and your Mac hotkeys on a PC. Ctrl+C on
+  a PC keyboard copies on the Mac, and with system shortcuts turned on under **Keyboard**, Alt+Tab
+  switches apps there too.
+- **Computer Switching Hotkeys:** move control without moving the mouse there. Under **Keyboard** you
+  choose what they are bound to:
+  - a computer (the default): every computer has a number, and Ctrl+Alt and the number goes to it,
+    wherever it is in the arrangement;
+  - a position: Ctrl+Alt and an arrow goes to whichever computer is on that side of the middle, and
+    Ctrl+Alt+1 to the middle. All computers then share one map of the desk, unless you turn that off.
+
+  **Game mode** (Ctrl+Alt+0) keeps your mouse on this computer, keeps other computers from
+  controlling it, and leaves the other shortcuts to the game. You can change all shortcuts or turn
+  them off. A shortcut that Mousehole uses does not reach other programs, so change it if you need
+  the keys for something else.
+- **Shared Clipboard and History:** what you copy on one computer is shared with the others
+  automatically. Save items to the shelf to keep a history that all your computers can use.
+- **Drag & Drop File Sharing:** drop files on a computer under **Connections**, and paste them in the
+  file manager of that computer. They are also saved in `Mousehole` in its download folder. On macOS
+  and Windows, you can also drag files to the Mousehole icon in the menu bar or next to the clock,
+  which sends them to all connected computers.
+- **Easy Pairing:** computers find each other on the network and are paired with a 6-digit code.
 
 > [!NOTE]
 > This is the first release of Mousehole. It is mainly tested on Windows and macOS, and much less on
@@ -66,12 +76,16 @@ To share without a window, start `mousehole daemon` instead, or on Linux the
 2. On one computer, choose **Pair** next to the other one. It shows a 6-digit code.
 3. On the other computer, select the same code. Then choose **Confirm** on the first one. Now each
    computer has authorized the other.
-4. Under **Arrangement**, drag the other computer to the edge of the screen where it sits.
+4. Under **Arrangement**, drag the other computer to where it sits. Once a place is filled, more places
+   appear next to it for further computers.
 5. Under **Connections**, turn on its switch, and move the pointer past that edge. The first time, the
    pointer stays, because Mousehole only connects then. Move it against the edge again to cross.
 
 To control the first computer from the second one as well, choose **Add** on the second one and enter
 the hostname of the first.
+
+With three or more computers, set them all up on the one whose keyboard and mouse you use. To reach
+the third one in a row, move on past the far edge of the second.
 
 Move the pointer back over the same edge to return. If that does not work, press the left Ctrl,
 Shift, Super (Windows or Command) and Alt keys together. This brings control back even if the other
@@ -133,7 +147,7 @@ mousehole cli authorize-key laptop <fingerprint of the other computer>
 
 # on the computer whose keyboard and mouse you use
 mousehole cli add-client --hostname laptop       # prints an id, such as 0
-mousehole cli set-position 0 right
+mousehole cli set-position 0 right             # or a column and row, such as 2,0
 mousehole cli activate 0
 mousehole cli set-pointer-speed 150 --id 0       # if the pointer is too slow there
 

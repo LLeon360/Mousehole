@@ -6,7 +6,7 @@ use gtk::{
     prelude::*,
 };
 
-use crate::layout::LayoutClient;
+use crate::layout::Arrangement;
 
 glib::wrapper! {
     pub struct LayoutGrid(ObjectSubclass<imp::LayoutGrid>)
@@ -19,8 +19,8 @@ impl LayoutGrid {
         Object::builder().build()
     }
 
-    pub fn set_clients(&self, clients: &[LayoutClient]) {
-        self.imp().set_clients(clients);
+    pub fn set_arrangement(&self, arrangement: Arrangement) {
+        self.imp().set_arrangement(arrangement);
     }
 
     /// Show the shortcut that leads to this computer, or none.

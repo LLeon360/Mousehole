@@ -59,14 +59,30 @@ pointer_speed = 100
 # are those in input-event/src/scancode.rs without `Key`. "" turns a shortcut off.
 [shortcuts]
 enabled = true
-# to this computer. Connected computers keep the same shortcut for this one, like
-# `pointer_speed`. If two of them have the same, one changes to the next free number.
+# What shortcuts are bound to. Only those of the chosen kind work.
+#   "computer" (default): each computer has one (`home` here, `shortcut` of each client)
+#   "position": each place has one (`middle`, `left`, `right`, `top`, `bottom`)
+scheme = "computer"
+# with "computer": to this computer. Connected computers keep the same shortcut for this
+# one, like `pointer_speed`. If two of them have the same, one changes to the next free number.
 home = "Ctrl+Alt+1"
 # Game mode keeps the pointer on this computer and ignores all other shortcuts.
 game_mode = "Ctrl+Alt+0"
-# to whichever computer is at this edge of the screen: left, right, top, bottom.
-# Not set by default.
+# with "position": to whichever computer is at this place. `middle` is the same as `home` if left
+# out. The sides default to Ctrl+Alt and the arrow, the corners have no default.
+# middle = "Ctrl+Alt+1"
 # left = "Ctrl+Alt+Left"
+# right = "Ctrl+Alt+Right"
+# top = "Ctrl+Alt+Up"
+# bottom = "Ctrl+Alt+Down"
+# Whether all computers share one map of the desk, so that a place means the same computer on every
+# keyboard and moving a computer on one of them moves it on all. If left out, it is on with
+# scheme = "position" and off otherwise.
+# shared_desk_map = true
+# Places further out are given as "column,row", with the middle at "0,0", columns growing to
+# the right and rows downwards. This table has to come after the other entries.
+# [shortcuts.slots]
+# "1,-1" = "Ctrl+Alt+PageUp"
 
 # Certificate fingerprints of the computers that may control this one and that
 # this one may send input to, each with a name of your choice. This one is an
@@ -74,10 +90,37 @@ game_mode = "Ctrl+Alt+0"
 [authorized_fingerprints]
 "bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
 
+# How keys are changed when this keyboard controls a Mac from another computer, or another computer
+# from a Mac. Computers of the same kind get every key unchanged.
+[keyboard]
+# Your own rules, tried first: pressing `from` here presses `to` there. `system` ("mac", "windows"
+# or "linux") limits a rule to one kind of computer.
+custom = [{ from = "Alt+F", to = "Cmd+F", system = "mac" }]
+
+# There is one table for Mac keyboards that control PCs and one for PC keyboards that control Macs.
+# All computers keep both in step, and Mousehole writes `changed_at` for that.
+[keyboard.mac_to_pc]
+# "like-this-keyboard" (default): Ctrl and Command change places. "same-position": Alt and Command
+# change places. "as-labelled": nothing changes.
+modifiers = "like-this-keyboard"
+# translate system shortcuts such as Command+Tab (default: false)
+system_shortcuts = false
+# groups that stay off: "app_switch", "window_switch", "close", "launcher", "line_ends", "word_jump", "desktops"
+off = []
+
+[keyboard.pc_to_mac]
+modifiers = "like-this-keyboard"
+system_shortcuts = false
+off = []
+
 # One [[clients]] section for each computer to control
 [[clients]]
 # screen edge that leads to this computer: "left" (default), "right", "top" or "bottom"
 position = "right"
+# for a place further away than the next screen, as [column, row] counted from this computer.
+# Columns grow to the right and rows downwards, so [2, 0] is behind the computer on the right.
+# It replaces `position`.
+# slot = [2, 0]
 # pointer speed of this client, like `pointer_speed` above
 pointer_speed = 150
 # moves control to this client. The next free number is taken if this is left out.

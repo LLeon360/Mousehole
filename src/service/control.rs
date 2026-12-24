@@ -23,6 +23,8 @@ impl Service {
                         self.incoming_name(incoming.addr)
                     );
                     self.emulation.send_leave_event(incoming.addr);
+                } else if let Some(&(addr, pos)) = self.watches.get(&handle) {
+                    self.emulation.send_edge_reached(addr, pos);
                 }
             }
             ICaptureEvent::CaptureDisabled => {

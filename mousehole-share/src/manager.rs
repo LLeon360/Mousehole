@@ -73,6 +73,35 @@ pub enum ShareEvent {
         pos: EdgePosition,
         changed_at: u64,
     },
+    /// see [`DataMsg::SlotClaim`]
+    SlotClaimReceived {
+        fingerprint: String,
+        x: i8,
+        y: i8,
+        changed_at: u64,
+    },
+    /// see [`DataMsg::DeskPlace`]
+    DeskPlaceReceived {
+        fingerprint: String,
+        computer: String,
+        x: i8,
+        y: i8,
+        changed_at: u64,
+    },
+    /// see [`DataMsg::KeyTranslation`]
+    KeyTranslationReceived {
+        fingerprint: String,
+        from_mac: bool,
+        /// layout, whether system shortcuts are on, and the groups that are off
+        value: (u8, bool, u32),
+        changed_at: u64,
+    },
+    /// see [`DataMsg::DeskMode`]
+    DeskModeReceived {
+        fingerprint: String,
+        shared: bool,
+        changed_at: u64,
+    },
     /// see [`DataMsg::PointerSpeed`]
     PointerSpeedReceived {
         fingerprint: String,
@@ -200,6 +229,25 @@ impl ShareManager {
             clipboard_sync_mode,
         };
         Self::start(settings, clipboard)
+    }
+
+    /// Like [`ShareManager::new`], but never touches the clipboard of this computer. For tests
+    /// that run whole daemons.
+    pub fn without_clipboard(
+        port: u16,
+        fingerprint: String,
+        server_config: Arc<ServerConfig>,
+        client_config: Arc<ClientConfig>,
+    ) -> Self {
+        let settings = Settings {
+            port,
+            fingerprint,
+            server_config,
+            client_config,
+            prompt_incoming: false,
+            clipboard_sync_mode: ClipboardSyncMode::default(),
+        };
+        Self::start(settings, None)
     }
 
     fn start(settings: Settings, clipboard: Option<Clipboard>) -> Self {
@@ -333,6 +381,12 @@ impl ShareManager {
             edge: pos,
             changed_at,
         };
+        self.send(ShareCmd::SendTo(fingerprint, msg));
+    }
+
+    /// Send one of the messages about the arrangement to a connected peer:
+    /// [`DataMsg::SlotClaim`], [`DataMsg::DeskPlace`] or [`DataMsg::DeskMode`].
+    pub fn send_layout(&self, fingerprint: String, msg: DataMsg) {
         self.send(ShareCmd::SendTo(fingerprint, msg));
     }
 

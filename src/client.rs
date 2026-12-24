@@ -7,8 +7,8 @@ use std::{
 
 use input_event::scancode::Linux;
 use mousehole_ipc::{
-    ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, Position, Shortcut,
-    ShortcutSettings,
+    ClientConfig, ClientHandle, ClientState, DEFAULT_POINTER_SPEED, Shortcut, ShortcutSettings,
+    Slot, keyboard::System,
 };
 
 use crate::config::ConfigClient;
@@ -30,6 +30,8 @@ pub struct ClientManager {
     /// The pointer speed of this computer. It is kept with those of the clients, because movement
     /// for a client depends on both.
     own_pointer_speed: Rc<Cell<u16>>,
+    /// What each client said it runs. Handles are never used again, so nothing goes stale.
+    peer_systems: Rc<RefCell<HashMap<ClientHandle, System>>>,
     /// clients that get a shortcut from [`ClientManager::assign_shortcuts`]
     without_shortcut: Rc<RefCell<Vec<ClientHandle>>>,
 }
@@ -40,6 +42,7 @@ impl Default for ClientManager {
             clients: Default::default(),
             next_handle: Default::default(),
             own_pointer_speed: Rc::new(Cell::new(DEFAULT_POINTER_SPEED)),
+            peer_systems: Default::default(),
             without_shortcut: Default::default(),
         }
     }
@@ -56,7 +59,7 @@ impl ClientManager {
             hostname: config_client.hostname,
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
-            pos: config_client.pos,
+            slot: config_client.slot,
             pos_changed_at: config_client.pos_changed_at,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
@@ -103,7 +106,8 @@ impl ClientManager {
         self.without_shortcut.borrow().contains(&handle)
     }
 
-    /// The shortcuts of all clients, if necessary without one of them, and of `settings`.
+    /// The shortcuts of all clients, if necessary without one of them, and those of `settings` that
+    /// are in use together with them. Those for places never are.
     pub(crate) fn used_shortcuts(
         &self,
         settings: &ShortcutSettings,
@@ -116,7 +120,6 @@ impl ClientManager {
             .filter_map(|(_, (c, _))| c.shortcut)
             .chain(settings.home)
             .chain(settings.game_mode)
-            .chain(settings.positions.values().copied())
             .collect()
     }
 
@@ -141,13 +144,14 @@ impl ClientManager {
         }
     }
 
-    /// The clients that control can move to, with their shortcuts and positions.
-    pub(crate) fn jump_targets(&self) -> Vec<(ClientHandle, Option<Shortcut>, Position)> {
+    /// The clients that control can move to, with their shortcuts and their slots relative to
+    /// this computer.
+    pub(crate) fn jump_targets(&self) -> Vec<(ClientHandle, Option<Shortcut>, Slot)> {
         self.clients
             .borrow()
             .iter()
             .filter(|(_, (_, s))| s.active)
-            .map(|(handle, (c, _))| (*handle, c.shortcut, c.pos))
+            .map(|(handle, (c, _))| (*handle, c.shortcut, c.slot))
             .collect()
     }
 
@@ -241,10 +245,10 @@ impl ClientManager {
             .map(|(k, _)| *k)
     }
 
-    /// get the client at the given position
-    pub fn client_at(&self, pos: Position) -> Option<ClientHandle> {
+    /// The active client in a slot, relative to this computer.
+    pub fn client_at(&self, slot: Slot) -> Option<ClientHandle> {
         self.clients.borrow().iter().find_map(|(k, (c, s))| {
-            if s.active && c.pos == pos {
+            if s.active && c.slot == slot {
                 Some(*k)
             } else {
                 None
@@ -259,9 +263,9 @@ impl ClientManager {
             .and_then(|(c, _)| c.hostname.clone())
     }
 
-    /// get the position of the corresponding client
-    pub(crate) fn get_pos(&self, handle: ClientHandle) -> Option<Position> {
-        self.clients.borrow().get(&handle).map(|(c, _)| c.pos)
+    /// Where the client is relative to this computer.
+    pub(crate) fn get_slot(&self, handle: ClientHandle) -> Option<Slot> {
+        self.clients.borrow().get(&handle).map(|(c, _)| c.slot)
     }
 
     /// remove a client from the list
@@ -366,13 +370,13 @@ impl ClientManager {
         }
     }
 
-    /// update the position of the client
-    /// returns true, if a change in capture position is required (pos changed & client is active)
-    pub(crate) fn set_pos(&self, handle: ClientHandle, pos: Position) -> bool {
+    /// update the slot of the client
+    /// returns true, if its captures have to be updated (slot changed & client is active)
+    pub(crate) fn set_slot(&self, handle: ClientHandle, slot: Slot) -> bool {
         match self.clients.borrow_mut().get_mut(&handle) {
-            Some((c, s)) if c.pos != pos => {
-                log::info!("update pos {handle} {} -> {}", c.pos, pos);
-                c.pos = pos;
+            Some((c, s)) if c.slot != slot => {
+                log::info!("client {handle} moved from {} to {slot}", c.slot);
+                c.slot = slot;
                 s.active
             }
             _ => false,
@@ -551,6 +555,18 @@ impl ClientManager {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn peer_system(&self, handle: ClientHandle) -> Option<System> {
+        self.peer_systems.borrow().get(&handle).copied()
+    }
+
+    pub(crate) fn set_peer_system(&self, handle: ClientHandle, system: Option<System>) {
+        let mut systems = self.peer_systems.borrow_mut();
+        match system {
+            Some(system) => systems.insert(handle, system),
+            None => systems.remove(&handle),
+        };
     }
 
     pub(crate) fn set_peer_commit(&self, handle: ClientHandle, commit: Option<[u8; 8]>) {

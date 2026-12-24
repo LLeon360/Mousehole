@@ -4,7 +4,7 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::glib::{self, Object};
 
-use mousehole_ipc::{DEFAULT_PORT, Position};
+use mousehole_ipc::{DEFAULT_PORT, Slot};
 
 use super::ClientObject;
 
@@ -93,8 +93,8 @@ impl ClientRow {
         self.imp().set_port(port);
     }
 
-    pub fn set_position(&self, pos: Position) {
-        self.imp().set_position(pos);
+    pub fn set_position(&self, slot: Slot) {
+        self.imp().set_position(slot);
     }
 
     pub fn set_pointer_speed(&self, percent: u16) {

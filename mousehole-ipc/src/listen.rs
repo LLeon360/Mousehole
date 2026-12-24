@@ -41,22 +41,24 @@ pub struct AsyncFrontendListener {
 impl AsyncFrontendListener {
     pub async fn new() -> Result<Self, IpcListenerCreationError> {
         #[cfg(unix)]
-        let socket_path = crate::default_socket_path()?;
-        #[cfg(unix)]
-        let bound = {
-            remove_stale_socket(&socket_path).await?;
-            IpcListener::bind(&socket_path)
-        };
+        return Self::bind_to(crate::default_socket_path()?).await;
         #[cfg(windows)]
-        let bound = IpcListener::bind(crate::paths::IPC_ADDR).await;
+        {
+            let bound = IpcListener::bind(crate::paths::IPC_ADDR).await;
+            Ok(Self {
+                listener: bound.map_err(bind_error)?,
+                requests: SelectAll::new(),
+                tx_streams: vec![],
+            })
+        }
+    }
 
-        let listener = bound.map_err(|e| match e.kind() {
-            ErrorKind::AddrInUse => IpcListenerCreationError::AlreadyRunning,
-            _ => IpcListenerCreationError::Bind(e),
-        })?;
+    /// Listen on a socket file other than the usual one. For tests that run several daemons.
+    #[cfg(unix)]
+    pub async fn bind_to(socket_path: PathBuf) -> Result<Self, IpcListenerCreationError> {
+        remove_stale_socket(&socket_path).await?;
         Ok(Self {
-            listener,
-            #[cfg(unix)]
+            listener: IpcListener::bind(&socket_path).map_err(bind_error)?,
             socket_path,
             requests: SelectAll::new(),
             tx_streams: vec![],
@@ -82,6 +84,13 @@ impl AsyncFrontendListener {
                 }
             }
         }
+    }
+}
+
+fn bind_error(error: std::io::Error) -> IpcListenerCreationError {
+    match error.kind() {
+        ErrorKind::AddrInUse => IpcListenerCreationError::AlreadyRunning,
+        _ => IpcListenerCreationError::Bind(error),
     }
 }
 

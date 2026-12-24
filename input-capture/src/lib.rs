@@ -43,6 +43,9 @@ mod x11;
 /// fallback input capture (does not produce events)
 mod dummy;
 
+#[cfg(feature = "scripted")]
+pub mod scripted;
+
 pub type CaptureHandle = u64;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -137,15 +140,11 @@ pub struct InputCapture {
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
-    /// the edge at which the backend captures input now
-    captured: Option<Position>,
-    /// The edge that gets the input instead of `captured`, after control has moved on to
-    /// another computer without the pointer.
-    redirect: Option<Position>,
     /// recognizes shortcuts for a backend that does not do it itself
     shortcuts: ShortcutFilter,
     /// The modifiers that are down, for `shortcuts`. In contrast to `pressed_keys` this is kept
-    /// when control moves on, so that several shortcuts can be pressed without letting go.
+    /// when control moves to another computer, so that several shortcuts can be pressed without
+    /// letting go.
     held: Modifiers,
 }
 
@@ -178,10 +177,6 @@ impl InputCapture {
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {
-            if self.captured == Some(pos) {
-                self.captured = None;
-                self.redirect = None;
-            }
             log::debug!("destroying capture @ {pos} - no remaining ids");
             self.position_map.remove(&pos);
             self.capture.destroy(pos).await?;
@@ -192,8 +187,6 @@ impl InputCapture {
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
-        self.captured = None;
-        self.redirect = None;
         self.held = Modifiers::none();
         self.capture.release().await
     }
@@ -201,21 +194,7 @@ impl InputCapture {
     /// Capture the input at an edge as if the pointer had crossed it. There must be a client.
     /// Returns `false` if the backend can only do that when the pointer really crosses.
     pub async fn enter(&mut self, pos: Position) -> Result<bool, CaptureError> {
-        if self.captured.is_none() {
-            return self.capture.enter(pos).await;
-        }
-        // The input is captured already and only has to go elsewhere.
-        self.redirect = Some(pos);
-        let ids = self.position_map.get(&pos).into_iter().flatten();
-        self.pending
-            .extend(ids.map(|&id| (id, CaptureEvent::Begin)));
-        Ok(true)
-    }
-
-    /// Whether the capture ends when the last client at this edge is destroyed, even though the
-    /// input may go to a client at another edge.
-    pub fn depends_on(&self, pos: Position) -> bool {
-        self.captured == Some(pos)
+        self.capture.enter(pos).await
     }
 
     /// Report each of these shortcuts to `pressed_tx` when it is pressed, and hide it from
@@ -262,8 +241,6 @@ impl InputCapture {
             pending: Default::default(),
             position_map: Default::default(),
             pressed_keys: HashSet::new(),
-            captured: None,
-            redirect: None,
             shortcuts: Default::default(),
             held: Default::default(),
         })
@@ -327,14 +304,6 @@ impl Stream for InputCapture {
             Ok(e) => e,
             Err(e) => return Poll::Ready(Some(Err(e))),
         };
-        let pos = if event == CaptureEvent::Begin {
-            self.captured = Some(pos);
-            self.redirect = None;
-            pos
-        } else {
-            self.redirect.unwrap_or(pos)
-        };
-
         // handle key presses
         if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
             if self.is_shortcut(key, state) {
@@ -420,7 +389,13 @@ async fn create_backend(
         Backend::Windows => Ok(Box::new(windows::WindowsInputCapture::new())),
         #[cfg(target_os = "macos")]
         Backend::MacOs => Ok(Box::new(macos::MacOSInputCapture::new().await?)),
-        Backend::Dummy => Ok(Box::new(dummy::DummyInputCapture::new())),
+        Backend::Dummy => {
+            #[cfg(feature = "scripted")]
+            if let Some(capture) = scripted::installed() {
+                return Ok(Box::new(capture));
+            }
+            Ok(Box::new(dummy::DummyInputCapture::new()))
+        }
     }
 }
 
@@ -511,39 +486,12 @@ mod tests {
             pending: Default::default(),
             position_map: Default::default(),
             pressed_keys: Default::default(),
-            captured: None,
-            redirect: None,
             shortcuts: Default::default(),
             held: Default::default(),
         };
         capture.create(1, Position::Left).await.unwrap();
         capture.create(2, Position::Right).await.unwrap();
         capture
-    }
-
-    #[tokio::test]
-    async fn control_can_move_on_to_a_client_at_another_edge() {
-        use scancode::Linux::KeyA;
-        let mut capture = capture([CaptureEvent::Begin, key(KeyA, 1), key(KeyA, 0)]).await;
-        assert!(
-            !capture.enter(Position::Right).await.unwrap(),
-            "not captured"
-        );
-        assert_eq!(
-            capture.next().await.unwrap().unwrap(),
-            (1, CaptureEvent::Begin)
-        );
-
-        assert!(capture.enter(Position::Right).await.unwrap());
-        assert!(capture.depends_on(Position::Left));
-        assert_eq!(
-            capture.next().await.unwrap().unwrap(),
-            (2, CaptureEvent::Begin)
-        );
-        assert_eq!(capture.next().await.unwrap().unwrap(), (2, key(KeyA, 1)));
-        capture.release().await.unwrap();
-        assert!(!capture.depends_on(Position::Left));
-        assert_eq!(capture.next().await.unwrap().unwrap(), (1, key(KeyA, 0)));
     }
 
     #[tokio::test]

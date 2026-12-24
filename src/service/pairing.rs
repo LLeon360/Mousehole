@@ -2,7 +2,7 @@
 
 use super::Service;
 use crate::{config::ConfigClient, connect::pairing_probe, discovery::DiscoveryEvent};
-use mousehole_ipc::{DEFAULT_POINTER_SPEED, FrontendEvent, Position, parse_fingerprint};
+use mousehole_ipc::{DEFAULT_POINTER_SPEED, FrontendEvent, Position, Slot, parse_fingerprint};
 use std::{collections::HashMap, net::IpAddr};
 use tokio::task::spawn_local;
 
@@ -110,7 +110,7 @@ impl Service {
             ips: addrs.into_iter().collect(),
             hostname: Some(name),
             port,
-            pos: Position::default(),
+            slot: Slot::adjacent(Position::default()),
             pos_changed_at: 0,
             pointer_speed: DEFAULT_POINTER_SPEED,
             pointer_speed_changed_at: 0,

@@ -1,7 +1,10 @@
 //! Saving and reloading the configuration file.
 
 use super::Service;
-use crate::config::{ConfigChange, ConfigClient, ShortcutChoice};
+use crate::{
+    config::{ConfigChange, ConfigClient, ShortcutChoice},
+    desk::Desk,
+};
 use mousehole_ipc::FrontendEvent;
 use mousehole_share::ClipboardSyncMode;
 use std::collections::HashSet;
@@ -24,7 +27,7 @@ impl Service {
                 ips: HashSet::from_iter(c.fix_ips),
                 hostname: c.hostname,
                 port: c.port,
-                pos: c.pos,
+                slot: c.slot,
                 pos_changed_at: c.pos_changed_at,
                 pointer_speed: c.pointer_speed,
                 pointer_speed_changed_at: c.pointer_speed_changed_at,
@@ -39,6 +42,9 @@ impl Service {
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
+        let mode = self.desk.mode;
+        self.config
+            .set_desk_map(mode.value, mode.changed_at, self.desk.to_config());
         let problem = self.config.problem().map(str::to_owned);
         if let Err(e) = self.config.write_back() {
             log::warn!("failed to write config: {e}");
@@ -59,9 +65,25 @@ impl Service {
             return self.notify_config_problem();
         }
         let previous_home = self.previous_home_shortcut;
+        // The same for the desk map. The user writes only the setting and not the time, so it is
+        // switched below like in the window, once the clients of the file are there.
+        let previous_mode = self.desk.mode;
+        let (shared, changed_at) = self.config.shared_desk_map();
+        let mode_edited = shared != previous_mode.value && changed_at == previous_mode.changed_at;
+        let mode = if mode_edited {
+            (previous_mode.value, previous_mode.changed_at)
+        } else {
+            (shared, changed_at)
+        };
+        self.desk = Desk::new(
+            self.public_key_fingerprint.clone(),
+            mode,
+            self.config.desk_map(),
+        );
         // First, because some of the steps below save the configuration, which would otherwise
         // write the previous authorizations over the edited ones.
         self.replace_authorized_keys(self.config.authorized_fingerprints());
+        let previous_places = self.client_slots();
         let mut previous_speeds = HashSet::new();
         let mut previous_shortcuts = HashSet::new();
         for h in self.client_manager.registered_clients() {
@@ -74,6 +96,7 @@ impl Service {
             .map(|c| self.client_manager.add_with_config(c))
             .collect();
         let shortcuts_edited = self.note_edited_shortcuts(previous_home, &previous_shortcuts);
+        self.set_keyboard(self.config.keyboard());
         self.assign_client_shortcuts();
         for handle in added {
             log::info!("added client {handle}");
@@ -83,6 +106,12 @@ impl Service {
         let speeds_edited = self.note_edited_speeds(&previous_speeds);
         self.activate_configured_clients();
         self.update_data_connected();
+        self.note_edited_places(&previous_places);
+        if mode_edited {
+            self.set_shared_desk_map(shared);
+        } else {
+            self.refresh_desk();
+        }
 
         self.capture.set_release_bind(self.config.release_bind());
         self.capture.set_return_bind(self.config.return_bind());
@@ -91,6 +120,8 @@ impl Service {
         for fingerprint in self.share_peers.keys().cloned().collect::<Vec<_>>() {
             self.send_pointer_speeds(&fingerprint);
             self.send_shortcuts(&fingerprint);
+            self.send_desk(&fingerprint);
+            self.send_keyboard(&fingerprint);
         }
         self.update_pointer_suggestions();
         // Only if necessary, because saving removes the user's comments from the file.

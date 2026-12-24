@@ -76,6 +76,8 @@ windows = { version = "0.61.2", features = [
 ] }
 
 [features]
+# lets the tests of the daemon stand in for the screen and the input devices
+scripted = []
 default = ["wlroots", "x11", "remote_desktop_portal", "libei"]
 wlroots = [
     "dep:wayland-client",

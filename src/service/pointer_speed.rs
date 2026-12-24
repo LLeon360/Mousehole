@@ -4,7 +4,8 @@
 //! passes the change on. Only the computer that a speed belongs to passes it on, and only if it is
 //! newer than what it had, so a change cannot go around in a circle.
 
-use super::{Service, clients::time_of_choice};
+use super::Service;
+use crate::synced::{Synced, Tie, supersedes, time_of_choice};
 use mousehole_ipc::{ClientHandle, FrontendEvent, POINTER_SPEED_RANGE};
 use std::collections::HashSet;
 
@@ -166,7 +167,13 @@ fn clamped(percent: u16) -> u16 {
 /// speeds from the same time occur if they were written into the configuration files by hand. The
 /// computer that the speed belongs to is right then, which both sides can tell.
 fn replaces(ours: TimedSpeed, received: TimedSpeed, sent_by_owner: bool) -> bool {
-    received.1 > ours.1 || (sent_by_owner && received.1 == ours.1 && received.0 != ours.0)
+    let synced = |(percent, changed_at): TimedSpeed| Synced::new(percent, changed_at);
+    let tie = if sent_by_owner {
+        Tie::Theirs
+    } else {
+        Tie::Ours
+    };
+    supersedes(&synced(ours), &synced(received), tie)
 }
 
 /// Whether the speed of a client in the configuration file was just written by the user. A client

@@ -5,7 +5,7 @@ use crate::config::local_commit;
 use crate::crypto;
 use crate::listen::VerifyPeerCertificateFn;
 use local_channel::mpsc::{Receiver, Sender, channel};
-use mousehole_ipc::{ClientHandle, DEFAULT_PORT, DeviceLostReason};
+use mousehole_ipc::{ClientHandle, DEFAULT_PORT, DeviceLostReason, keyboard::System};
 use mousehole_proto::{MAX_EVENT_SIZE, ProtoEvent, ProtocolError};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -301,6 +301,11 @@ impl ClientConnections {
     }
 
     #[cfg(test)]
+    pub(crate) fn client_manager(&self) -> &ClientManager {
+        &self.shared.client_manager
+    }
+
+    #[cfg(test)]
     pub(crate) async fn connection(&self, handle: ClientHandle) -> ArcConn {
         self.shared.conns.lock().await[&handle].1.clone()
     }
@@ -346,6 +351,11 @@ impl ClientConnections {
         self.shared.client_manager.pointer_factor(handle)
     }
 
+    /// What the client said it runs, if it did.
+    pub(crate) fn peer_system(&self, handle: ClientHandle) -> Option<System> {
+        self.shared.client_manager.peer_system(handle)
+    }
+
     /// Send an event to a client. If there is no connection yet, the event is
     /// dropped, connecting starts in the background and [`ConnectionError::Connecting`]
     /// is returned.
@@ -364,6 +374,10 @@ impl ClientConnections {
                     None => return Err(ConnectionError::Connecting),
                 }
                 let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+                #[cfg(test)]
+                if crate::testing::faults::take(&event, &conn, &buf[..len]) {
+                    return Ok(());
+                }
                 if let Err(e) = conn.send(&buf[..len]).await {
                     log::warn!("client {handle} failed to send: {e}");
                     shared.disconnect(handle, addr, &conn).await;
@@ -483,6 +497,10 @@ impl Shared {
                 ProtoEvent::Hello { commit } => {
                     self.client_manager.set_peer_commit(handle, Some(commit));
                 }
+                ProtoEvent::System(system) => {
+                    let system = system_from_wire(system);
+                    self.client_manager.set_peer_system(handle, system);
+                }
                 event => {
                     if self.event_tx.send((handle, event)).is_err() {
                         break; // the daemon is shutting down
@@ -532,6 +550,7 @@ impl Shared {
         }
         self.client_manager.set_active_addr(handle, None);
         self.client_manager.set_peer_commit(handle, None);
+        self.client_manager.set_peer_system(handle, None);
         self.set_game_mode(handle, false);
         self.set_alive(handle, None);
     }
@@ -556,12 +575,35 @@ impl Shared {
     }
 }
 
+/// How often a new connection is told which system this computer runs.
+const SYSTEM_REPEATS: u32 = 10;
+
 /// Ping a client until it stops answering. The receiver of the answers sets `answered`.
 async fn ping_until_silent(addr: SocketAddr, conn: &ArcConn, answered: &Cell<bool>) {
     let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+    let system = ProtoEvent::System(local_system());
+    let (system, system_len): ([u8; MAX_EVENT_SIZE], usize) = system.into();
     let mut missed = 0;
+    let mut told = 0;
     while missed < MAX_MISSED_PINGS {
-        if let Err(e) = conn.send(&buf[..len]).await {
+        // A datagram can get lost, so say more than once what this computer is. The other side
+        // answers each with what it is.
+        if told < SYSTEM_REPEATS {
+            told += 1;
+            if let Err(e) = conn.send(&system[..system_len]).await {
+                log::debug!("system send to {addr} failed: {e}");
+            }
+        }
+        #[cfg(test)]
+        let lost = crate::testing::faults::take(&ProtoEvent::Ping, conn, &buf[..len]);
+        #[cfg(not(test))]
+        let lost = false;
+        let sent = if lost {
+            Ok(len)
+        } else {
+            conn.send(&buf[..len]).await
+        };
+        if let Err(e) = sent {
             return log::warn!("{addr}: send error `{e}`, closing connection");
         }
         log::trace!("PING >->->->->- {addr}");
@@ -573,6 +615,24 @@ async fn ping_until_silent(addr: SocketAddr, conn: &ArcConn, answered: &Cell<boo
         };
     }
     log::warn!("{addr} did not respond, closing connection");
+}
+
+/// This computer's system, as [`ProtoEvent::System`] names it.
+pub(crate) fn local_system() -> u8 {
+    match System::local() {
+        System::Windows => mousehole_proto::SYSTEM_WINDOWS,
+        System::Mac => mousehole_proto::SYSTEM_MAC,
+        System::Linux => mousehole_proto::SYSTEM_LINUX,
+    }
+}
+
+fn system_from_wire(system: u8) -> Option<System> {
+    match system {
+        mousehole_proto::SYSTEM_WINDOWS => Some(System::Windows),
+        mousehole_proto::SYSTEM_MAC => Some(System::Mac),
+        mousehole_proto::SYSTEM_LINUX => Some(System::Linux),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

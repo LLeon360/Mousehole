@@ -5,9 +5,14 @@
 //! pointer speed (see `pointer_speed`). All computers start with the same default, so the first time
 //! two of them meet, one gives way and takes the next free number.
 
-use super::{Service, clients::time_of_choice};
-use crate::client::free_shortcut;
-use mousehole_ipc::{ClientHandle, FrontendEvent, Shortcut, ShortcutSettings};
+use super::Service;
+use crate::{
+    client::free_shortcut,
+    synced::{Synced, Tie, supersedes, time_of_choice},
+};
+use mousehole_ipc::{
+    ClientHandle, FrontendEvent, Shortcut, ShortcutScheme, ShortcutSettings, Slot,
+};
 use std::{cmp::Ordering, collections::HashSet};
 
 /// A shortcut, and when it was chosen in milliseconds since the Unix epoch, 0 if it is the one that
@@ -20,6 +25,47 @@ enum Action {
     ToggleGameMode,
     ReturnHome,
     JumpTo(ClientHandle),
+}
+
+/// The shortcuts that move control, of the kind that is in use. `targets` are the clients that
+/// control can move to.
+fn scheme_actions(
+    settings: &ShortcutSettings,
+    targets: &[(ClientHandle, Option<Shortcut>, Slot)],
+    // where this computer is, as the user sees the arrangement
+    own: Slot,
+) -> Vec<(Shortcut, Action)> {
+    match settings.scheme {
+        ShortcutScheme::Computer => {
+            let home = settings.home.map(|s| (s, Action::ReturnHome));
+            let of_clients = targets
+                .iter()
+                .filter_map(|(handle, shortcut, _)| Some(((*shortcut)?, Action::JumpTo(*handle))));
+            home.into_iter().chain(of_clients).collect()
+        }
+        ShortcutScheme::Position => {
+            let at = |slot: Slot| {
+                if slot == own {
+                    return Some(Action::ReturnHome);
+                }
+                let client = targets
+                    .iter()
+                    .find(|(_, _, relative)| own + *relative == slot);
+                client.map(|(handle, ..)| Action::JumpTo(*handle))
+            };
+            let mut actions: Vec<_> = settings
+                .positions
+                .iter()
+                .filter_map(|(slot, shortcut)| Some((*slot != own, *shortcut, at(*slot)?)))
+                .collect();
+            // the way back comes first, so that it counts if a shortcut was given twice
+            actions.sort_by_key(|(elsewhere, ..)| *elsewhere);
+            actions
+                .into_iter()
+                .map(|(_, s, action)| (s, action))
+                .collect()
+        }
+    }
 }
 
 impl Service {
@@ -54,18 +100,9 @@ impl Service {
             return game_mode.into_iter().collect();
         }
         let targets = self.client_manager.jump_targets();
-        let of_clients = targets
-            .iter()
-            .filter_map(|(handle, shortcut, _)| Some(((*shortcut)?, Action::JumpTo(*handle))));
-        let of_positions = targets.iter().filter_map(|(handle, _, pos)| {
-            let shortcut = settings.positions.get(pos)?;
-            Some((*shortcut, Action::JumpTo(*handle)))
-        });
         game_mode
             .into_iter()
-            .chain(settings.home.map(|s| (s, Action::ReturnHome)))
-            .chain(of_clients)
-            .chain(of_positions)
+            .chain(scheme_actions(&settings, &targets, self.desk.own_place()))
             .collect()
     }
 
@@ -98,6 +135,7 @@ impl Service {
             self.config.set_shortcuts(&settings, changed_at);
             self.send_own_shortcut(None);
         }
+        self.set_shared_desk_map(settings.shared_desk_map);
         self.shortcuts_changed();
     }
 
@@ -143,7 +181,7 @@ impl Service {
         };
         let received = (shortcut, changed_at);
         if !of_sender {
-            if changed_at > self.own_shortcut().1 {
+            if supersedes(&synced(self.own_shortcut()), &synced(received), Tie::Ours) {
                 log::info!("{fingerprint} set the shortcut for this computer to {text:?}");
                 self.set_own_shortcut(received, Some(fingerprint));
             }
@@ -217,7 +255,7 @@ impl Service {
             return;
         };
         // between equally old ones, the computer that the shortcut belongs to is right
-        let newer = received.1 > ours.1 || (received.1 == ours.1 && received.0 != ours.0);
+        let newer = supersedes(&synced(ours), &synced(received), Tie::Theirs);
         let (Some(shortcut), true) = (received.0, newer) else {
             if newer {
                 self.set_client_shortcuts(vec![(handle, received)]);
@@ -230,9 +268,7 @@ impl Service {
         }
         let mut used = self.used_shortcuts(Some(handle));
         used.insert(shortcut);
-        let used_here = settings.game_mode == Some(shortcut)
-            || settings.positions.values().any(|s| *s == shortcut);
-        if used_here {
+        if settings.game_mode == Some(shortcut) {
             if ours.0.is_none() {
                 let free = free_shortcut(&used);
                 self.set_client_shortcuts(vec![(handle, (free, ours.1))]);
@@ -350,6 +386,10 @@ impl Service {
     }
 }
 
+fn synced((shortcut, changed_at): TimedShortcut) -> Synced<Option<Shortcut>> {
+    Synced::new(shortcut, changed_at)
+}
+
 fn to_text(shortcut: Option<Shortcut>) -> String {
     shortcut.map(String::from).unwrap_or_default()
 }
@@ -375,6 +415,38 @@ fn keeps_shortcut(ours: u64, theirs: u64, we_win_ties: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_shortcuts_of_the_chosen_kind_are_used() {
+        let s = |text: &str| text.parse::<Shortcut>().unwrap();
+        let targets = [(7, Some(s("Ctrl+Alt+2")), Slot::LEFT)];
+        let mut settings = ShortcutSettings::default();
+        assert_eq!(
+            scheme_actions(&settings, &targets, Slot::MIDDLE),
+            [
+                (s("Ctrl+Alt+1"), Action::ReturnHome),
+                (s("Ctrl+Alt+2"), Action::JumpTo(7)),
+            ]
+        );
+        settings.scheme = ShortcutScheme::Position;
+        // nobody is at the other places, so their shortcuts are left to the programs
+        assert_eq!(
+            scheme_actions(&settings, &targets, Slot::MIDDLE),
+            [
+                (s("Ctrl+Alt+1"), Action::ReturnHome),
+                (s("Ctrl+Alt+Left"), Action::JumpTo(7)),
+            ]
+        );
+        // On a shared map with this computer on the right of the middle, the other one is in the
+        // middle, and the right is here.
+        assert_eq!(
+            scheme_actions(&settings, &targets, Slot::RIGHT),
+            [
+                (s("Ctrl+Alt+Right"), Action::ReturnHome),
+                (s("Ctrl+Alt+1"), Action::JumpTo(7)),
+            ]
+        );
+    }
 
     #[test]
     fn exactly_one_of_two_computers_gives_way() {

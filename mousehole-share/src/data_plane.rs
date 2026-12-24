@@ -274,6 +274,43 @@ impl DataPlane {
             DataMsg::PointerScale(scale) => {
                 self.emit(ShareEvent::PointerScaleReceived { fingerprint, scale })
             }
+            DataMsg::SlotClaim { x, y, changed_at } => {
+                self.emit(ShareEvent::SlotClaimReceived {
+                    fingerprint,
+                    x,
+                    y,
+                    changed_at,
+                });
+            }
+            DataMsg::DeskPlace {
+                computer,
+                x,
+                y,
+                changed_at,
+            } => self.emit(ShareEvent::DeskPlaceReceived {
+                fingerprint,
+                computer,
+                x,
+                y,
+                changed_at,
+            }),
+            DataMsg::KeyTranslation {
+                from_mac,
+                modifiers,
+                system_shortcuts,
+                off,
+                changed_at,
+            } => self.emit(ShareEvent::KeyTranslationReceived {
+                fingerprint,
+                from_mac,
+                value: (modifiers, system_shortcuts, off),
+                changed_at,
+            }),
+            DataMsg::DeskMode { shared, changed_at } => self.emit(ShareEvent::DeskModeReceived {
+                fingerprint,
+                shared,
+                changed_at,
+            }),
             DataMsg::PositionClaim { edge, changed_at } => {
                 self.emit(ShareEvent::PositionClaimReceived {
                     fingerprint,

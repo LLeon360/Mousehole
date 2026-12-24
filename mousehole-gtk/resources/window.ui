@@ -148,6 +148,13 @@
                         </child>
                         <child>
                           <object class="AdwActionRow">
+                            <property name="name">keyboard</property>
+                            <property name="title" translatable="yes">Keyboard</property>
+                            <property name="icon-name">input-keyboard-symbolic</property>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow">
                             <property name="name">settings</property>
                             <property name="title" translatable="yes">Settings</property>
                             <property name="icon-name">emblem-system-symbolic</property>
@@ -391,7 +398,7 @@
                                     <child>
                                       <object class="AdwPreferencesGroup" id="layout_group">
                                         <property name="title" translatable="yes">Arrangement</property>
-                                        <property name="description" translatable="yes">Drag each computer to the edge of the screen where it sits. Moving the mouse past that edge takes you to it. With the keyboard, focus a computer and press an arrow key.</property>
+                                        <property name="description" translatable="yes">Drag each computer to where it sits. Moving the mouse past a screen edge takes you to the computer on that side, and on from there to the next one. With the keyboard, focus a computer and press an arrow key.</property>
                                       </object>
                                     </child>
                                     <child>
@@ -664,6 +671,72 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                 <!-- Settings page -->
                 <child>
                   <object class="AdwViewStackPage">
+                    <property name="name">keyboard</property>
+                    <property name="title" translatable="yes">Keyboard</property>
+                    <property name="child">
+                      <object class="GtkBox">
+                        <property name="orientation">vertical</property>
+                        <child>
+                          <object class="AdwHeaderBar">
+                            <property name="show-start-title-buttons">false</property>
+                            <property name="title-widget">
+                              <object class="AdwWindowTitle">
+                                <property name="title" translatable="yes">Keyboard</property>
+                              </object>
+                            </property>
+                            <style><class name="flat"/></style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="GtkScrolledWindow">
+                            <property name="vexpand">true</property>
+                            <property name="hscrollbar-policy">never</property>
+                            <property name="child">
+                              <object class="AdwClamp">
+                                <property name="maximum-size">600</property>
+                                <property name="tightening-threshold">0</property>
+                                <property name="margin-top">16</property>
+                                <property name="margin-bottom">16</property>
+                                <property name="margin-start">12</property>
+                                <property name="margin-end">12</property>
+                                <property name="child">
+                                  <object class="GtkBox">
+                                    <property name="orientation">vertical</property>
+                                    <property name="spacing">12</property>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="shortcuts_group">
+                                        <property name="title" translatable="yes">Shortcuts</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="shortcut_targets_group"/>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="game_mode_group"/>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="both_ways_group">
+                                        <property name="title" translatable="yes">Between a Mac and a PC</property>
+                                      </object>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="translation_group"/>
+                                    </child>
+                                    <child>
+                                      <object class="AdwPreferencesGroup" id="system_shortcuts_group"/>
+                                    </child>
+                                  </object>
+                                </property>
+                              </object>
+                            </property>
+                          </object>
+                        </child>
+                      </object>
+                    </property>
+                  </object>
+                </child>
+                <child>
+                  <object class="AdwViewStackPage">
                     <property name="name">settings</property>
                     <property name="title" translatable="yes">Settings</property>
                     <property name="child">
@@ -799,11 +872,6 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                             </child>
                                           </object>
                                         </child>
-                                      </object>
-                                    </child>
-                                    <child>
-                                      <object class="AdwPreferencesGroup" id="shortcuts_group">
-                                        <property name="title" translatable="yes">Shortcuts</property>
                                       </object>
                                     </child>
                                     <child>

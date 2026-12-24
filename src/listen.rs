@@ -184,6 +184,10 @@ impl PeerListener {
         let conns = self.conns.lock().await;
         for (a, conn) in conns.iter() {
             if *a == addr {
+                #[cfg(test)]
+                if crate::testing::faults::take(&event, conn, &buf[..len]) {
+                    continue;
+                }
                 let _ = conn.send(&buf[..len]).await;
             }
         }

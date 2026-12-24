@@ -22,6 +22,10 @@ impl Emulation for DummyEmulation {
         client_handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
         log::info!("received event: ({client_handle}) {event}");
+        #[cfg(feature = "scripted")]
+        if let Some(sink) = crate::scripted::installed() {
+            sink.consume(event);
+        }
         Ok(())
     }
     async fn create(&mut self, _: EmulationHandle) {}

@@ -5,6 +5,7 @@
 //! time. The handlers are grouped by subject:
 //! - `clients`: adding, changing and activating clients, and finding their addresses
 //! - `control`: the pointer moving to a client and back
+//! - `desk`: where the computers are, and the desk map that they can share
 //! - `incoming`: other computers controlling this one
 //! - `pairing`: discovered computers and authorized certificates
 //! - `data_plane`: the connections for the clipboard and files
@@ -15,9 +16,10 @@
 use crate::{
     capture::Capture,
     client::ClientManager,
-    config::{AcceptFiles, Config},
+    config::Config,
     connect::{ClientConnections, ConnectFailure},
     crypto,
+    desk::Desk,
     discovery::{ANNOUNCE_INTERVAL, Discovery},
     dns::DnsResolver,
     emulation::Emulation,
@@ -28,7 +30,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use log;
 use mousehole_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, ShelfItem, Shortcut, Status,
+    IpcListenerCreationError, Position, ShelfItem, Shortcut, Status,
 };
 use mousehole_share::ShareManager;
 use std::{
@@ -47,13 +49,16 @@ use tokio::{
 mod clients;
 mod control;
 mod data_plane;
+mod desk;
 mod incoming;
+mod keyboard;
 mod pairing;
 mod pointer_speed;
 mod pointer_suggestion;
 mod settings;
 mod shortcuts;
 
+use desk::Computer;
 use incoming::Incoming;
 use pointer_suggestion::PointerScales;
 
@@ -71,6 +76,8 @@ pub enum ServiceError {
 }
 
 pub struct Service {
+    /// the key translation settings in use, to tell a change in the file from what was saved
+    keyboard: mousehole_ipc::keyboard::KeyboardSettings,
     config: Config,
     /// input capture
     capture: Capture,
@@ -120,6 +127,10 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// Edges that another computer controlling this one wants to hear about, by capture handle.
+    watches: HashMap<ClientHandle, (SocketAddr, Position)>,
+    /// which computers are where, if all share one map
+    desk: Desk,
     /// addresses of the peers with a data connection, by certificate fingerprint
     share_peers: HashMap<String, IpAddr>,
     /// The pointer speeds that the connected peers sent for themselves, by fingerprint. Also kept
@@ -164,7 +175,12 @@ impl Service {
         let public_key_fingerprint = crypto::certificate_fingerprint(&cert);
 
         // create frontend communication adapter, exit if already running
+        #[cfg(not(all(test, target_os = "linux")))]
         let frontend_listener = AsyncFrontendListener::new().await?;
+        // tests run several daemons at once, each with its own socket next to its configuration
+        #[cfg(all(test, target_os = "linux"))]
+        let frontend_listener =
+            AsyncFrontendListener::bind_to(config.config_path().with_extension("sock")).await?;
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         // listener + connection
@@ -197,30 +213,44 @@ impl Service {
             config.return_bind(),
             shortcut_tx,
         );
+        let keyboard = config.keyboard();
+        capture.set_keyboard(keyboard.clone());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
         let emulation = Emulation::new(emulation_backend, listener);
 
         // clipboard and files
         let share_server_config = crypto::rustls_server_config(&cert, authorized_keys.clone())?;
         let share_client_config = crypto::rustls_client_config(&cert, authorized_keys.clone())?;
+        #[cfg(not(test))]
         let share = ShareManager::new(
             config.port(),
             public_key_fingerprint.clone(),
             share_server_config,
             share_client_config,
-            config.accept_files() == AcceptFiles::Prompt,
+            config.accept_files() == crate::config::AcceptFiles::Prompt,
             settings::clipboard_sync_mode(config.clipboard_auto_sync()),
         )
         .await;
+        // a test must not read or replace the clipboard of the person who runs it
+        #[cfg(test)]
+        let share = ShareManager::without_clipboard(
+            config.port(),
+            public_key_fingerprint.clone(),
+            share_server_config,
+            share_client_config,
+        );
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
 
-        let instance_name = gethostname::gethostname().to_string_lossy().to_string();
+        #[cfg(test)]
+        let discovery = Discovery::disabled();
+        // tests do not announce themselves on the network
+        #[cfg(not(test))]
         let discovery = Discovery::new(
             config.port(),
             public_key_fingerprint.clone(),
-            &instance_name,
+            &gethostname::gethostname().to_string_lossy(),
         )
         .unwrap_or_else(|e| {
             // some containers have no multicast; clients can still be added by hand
@@ -229,7 +259,15 @@ impl Service {
         });
 
         let port = config.port();
+        let desk = Desk::new(
+            public_key_fingerprint.clone(),
+            config.shared_desk_map(),
+            config.desk_map(),
+        );
         let service = Self {
+            keyboard,
+            desk,
+            watches: Default::default(),
             config,
             capture,
             emulation,
@@ -371,15 +409,17 @@ impl Service {
                 self.update_port(handle, port);
                 self.save_config();
             }
-            FrontendRequest::UpdatePosition(handle, pos) => {
-                if self.update_pos(handle, pos) {
-                    self.save_config();
-                }
+            FrontendRequest::UpdatePosition(handle, relative) => {
+                let slot = self.desk.own_place() + relative;
+                self.place_computer(Computer::Client(handle), slot)
             }
+            FrontendRequest::PlaceThisComputer(slot) => self.place_computer(Computer::This, slot),
+            FrontendRequest::SetSharedDeskMap(shared) => self.set_shared_desk_map(shared),
             FrontendRequest::SetPointerSpeed(handle, percent) => {
                 self.set_pointer_speed(handle, percent)
             }
             FrontendRequest::SetShortcuts(settings) => self.set_shortcuts(settings),
+            FrontendRequest::SetKeyboard(settings) => self.set_keyboard(settings),
             FrontendRequest::SetClientShortcut(handle, shortcut) => {
                 self.set_client_shortcut(handle, shortcut)
             }
@@ -459,6 +499,7 @@ impl Service {
 
     /// Send the whole current state to the frontends.
     fn sync_frontend(&mut self) {
+        self.notify_desk();
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
@@ -471,6 +512,7 @@ impl Service {
         ));
         self.notify_frontend(FrontendEvent::PointerSpeed(self.config.pointer_speed()));
         self.notify_frontend(FrontendEvent::Shortcuts(self.config.shortcuts()));
+        self.notify_frontend(FrontendEvent::Keyboard(self.config.keyboard()));
         self.notify_authorized_keys();
         self.notify_frontend(FrontendEvent::ShelfUpdated(self.shelf.clone()));
         self.notify_control_status();

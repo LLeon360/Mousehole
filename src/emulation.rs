@@ -62,6 +62,12 @@ pub(crate) enum EmulationEvent {
     EmulationEnabled,
     /// capture should be released
     ReleaseNotify,
+    /// The computer at `addr`, which controls this one, wants to hear about these edges, see
+    /// [`ProtoEvent::Onward`]. `None` once it does not say so any more.
+    Onward {
+        addr: SocketAddr,
+        edges: Option<u8>,
+    },
     /// A peer told us which build it runs. If we have no connection to the peer
     /// ourselves, this is the only way to learn it.
     PeerHello {
@@ -94,6 +100,16 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(4);
 /// how often to check whether [`PEER_TIMEOUT`] has passed for a peer
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The edges that a peer listed are forgotten if it has not repeated the list for this long, which
+/// happens if its `Leave` was lost. It repeats it every [`crate::capture::ONWARD_INTERVAL`].
+const ONWARD_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A peer that was told its pointer has left, and has sent nothing about it for this long, does
+/// not have it here. Builds that list their neighbors stop doing so instead, see
+/// [`ONWARD_TIMEOUT`], but older ones say `Leave` only once, and that one can get lost. This
+/// computer's edges would stay blocked for its own user.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The connected computers.
 #[derive(Default)]
 struct Peers(HashMap<SocketAddr, Peer>);
@@ -103,6 +119,12 @@ struct Peer {
     /// the edge at which its pointer last entered this computer
     entered_at: Option<Position>,
     given_up: bool,
+    /// the list from its last [`ProtoEvent::Onward`], and when that arrived
+    onward: Option<(u8, Instant)>,
+    /// when it was told that its pointer has left, if it has not reacted yet
+    sent_back: Option<Instant>,
+    /// it did not react in time, so it is taken to be gone until it sends input
+    taken_as_gone: bool,
 }
 
 impl Peers {
@@ -115,23 +137,92 @@ impl Peers {
                 last_seen: now,
                 entered_at: None,
                 given_up: false,
+                onward: None,
+                sent_back: None,
+                taken_as_gone: false,
             });
     }
 
-    fn entered(&mut self, addr: SocketAddr, pos: Position) {
+    /// The peer was told that its pointer has left this computer.
+    fn sent_back(&mut self, addr: SocketAddr, now: Instant) {
         if let Some(peer) = self.0.get_mut(&addr) {
-            peer.entered_at = Some(pos);
-            peer.given_up = false;
+            peer.sent_back.get_or_insert(now);
         }
     }
 
-    /// Input has arrived. If the peer was given up, it is in control again without having sent
-    /// another `Enter`, and this returns the edge at which it had entered.
+    /// The peer said something about its pointer.
+    fn reacted(&mut self, addr: SocketAddr) {
+        if let Some(peer) = self.0.get_mut(&addr) {
+            peer.sent_back = None;
+        }
+    }
+
+    /// Return the peers that did not react to being sent back in time, and forget their lists.
+    fn expire_sent_back(&mut self, now: Instant) -> Vec<SocketAddr> {
+        let mut expired = vec![];
+        for (&addr, peer) in &mut self.0 {
+            if peer
+                .sent_back
+                .is_some_and(|at| now.duration_since(at) > LEAVE_TIMEOUT)
+            {
+                peer.sent_back = None;
+                peer.onward = None;
+                peer.taken_as_gone = true;
+                expired.push(addr);
+            }
+        }
+        expired
+    }
+
+    /// Returns whether a list from an earlier visit was still there, which the service has to
+    /// forget too.
+    fn entered(&mut self, addr: SocketAddr, pos: Position) -> bool {
+        let Some(peer) = self.0.get_mut(&addr) else {
+            return false;
+        };
+        peer.entered_at = Some(pos);
+        peer.given_up = false;
+        peer.taken_as_gone = false;
+        peer.onward.take().is_some()
+    }
+
+    /// The peer listed its neighbors. Returns whether the list is news.
+    fn onward(&mut self, addr: SocketAddr, edges: u8, now: Instant) -> bool {
+        let Some(peer) = self.0.get_mut(&addr).filter(|p| p.entered_at.is_some()) else {
+            return false;
+        };
+        peer.onward.replace((edges, now)).map(|(e, _)| e) != Some(edges)
+    }
+
+    /// Forget the list of a peer. Returns whether there was one.
+    fn forget_onward(&mut self, addr: SocketAddr) -> bool {
+        self.0
+            .get_mut(&addr)
+            .is_some_and(|p| p.onward.take().is_some())
+    }
+
+    /// Forget the lists that were not repeated in time, and return whose they were.
+    fn expire_onward(&mut self, now: Instant) -> Vec<SocketAddr> {
+        let mut expired = vec![];
+        for (&addr, peer) in &mut self.0 {
+            if peer
+                .onward
+                .is_some_and(|(_, at)| now.duration_since(at) > ONWARD_TIMEOUT)
+            {
+                peer.onward = None;
+                expired.push(addr);
+            }
+        }
+        expired
+    }
+
+    /// Input has arrived. If the peer was given up or taken to be gone, it is in control again
+    /// without having sent another `Enter`, and this returns the edge at which it had entered.
     fn resumed(&mut self, addr: SocketAddr) -> Option<Position> {
         let peer = self.0.get_mut(&addr)?;
-        std::mem::take(&mut peer.given_up)
-            .then_some(peer.entered_at)
-            .flatten()
+        let given_up = std::mem::take(&mut peer.given_up);
+        let gone = std::mem::take(&mut peer.taken_as_gone);
+        (given_up || gone).then_some(peer.entered_at).flatten()
     }
 
     /// Give up the peers that have been silent for too long, and return them.
@@ -155,6 +246,7 @@ impl Peers {
 enum EmulationRequest {
     Reenable,
     Release(SocketAddr),
+    EdgeReached(SocketAddr, Position),
     ChangePort(u16),
     SetGameMode(bool),
     Terminate,
@@ -184,6 +276,13 @@ impl Emulation {
     pub(crate) fn send_leave_event(&self, addr: SocketAddr) {
         self.request_tx
             .send(EmulationRequest::Release(addr))
+            .expect("channel closed");
+    }
+
+    /// Tell the computer that controls this one that the pointer reached an edge it listed.
+    pub(crate) fn send_edge_reached(&self, addr: SocketAddr, pos: mousehole_ipc::Position) {
+        self.request_tx
+            .send(EmulationRequest::EdgeReached(addr, to_proto_pos(pos)))
             .expect("channel closed");
     }
 
@@ -261,7 +360,13 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        self.peers.sent_back(addr, Instant::now());
+                        self.listener.reply(addr, ProtoEvent::Leave(0)).await
+                    }
+                    EmulationRequest::EdgeReached(addr, pos) => {
+                        self.listener.reply(addr, ProtoEvent::EdgeReached(pos)).await
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -271,6 +376,12 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = peer_check.tick() => {
+                    for addr in self.peers.expire_sent_back(Instant::now()) {
+                        self.notify(EmulationEvent::Onward { addr, edges: None });
+                    }
+                    for addr in self.peers.expire_onward(Instant::now()) {
+                        self.notify(EmulationEvent::Onward { addr, edges: None });
+                    }
                     for addr in self.peers.give_up_silent(Instant::now()) {
                         self.release_peer(addr, DisconnectReason::Silent);
                     }
@@ -284,6 +395,15 @@ impl ListenTask {
     async fn handle_message(&mut self, addr: SocketAddr, event: ProtoEvent) {
         log::trace!("{event} <-<-<-<-<- {addr}");
         self.peers.seen(addr, Instant::now());
+        if matches!(
+            event,
+            ProtoEvent::Enter(_)
+                | ProtoEvent::Leave(_)
+                | ProtoEvent::Input(_)
+                | ProtoEvent::Onward(_)
+        ) {
+            self.peers.reacted(addr);
+        }
         match event {
             ProtoEvent::Enter(_) if self.game_mode => {
                 // the reason first, so that the peer can tell its user
@@ -297,6 +417,9 @@ impl ListenTask {
                 }
             }
             ProtoEvent::Leave(_) => {
+                if self.peers.forget_onward(addr) {
+                    self.notify(EmulationEvent::Onward { addr, edges: None });
+                }
                 self.emulation_proxy.remove(addr);
                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                 self.notify(EmulationEvent::Left { addr });
@@ -307,7 +430,17 @@ impl ListenTask {
                 }
                 self.emulation_proxy.consume(event, addr);
             }
+            ProtoEvent::Onward(edges) if !self.game_mode => {
+                if self.peers.onward(addr, edges, Instant::now()) {
+                    let edges = Some(edges);
+                    self.notify(EmulationEvent::Onward { addr, edges });
+                }
+            }
             ProtoEvent::Ping => self.send_availability(addr).await,
+            ProtoEvent::System(_) => {
+                let system = ProtoEvent::System(crate::connect::local_system());
+                self.listener.reply(addr, system).await;
+            }
             ProtoEvent::Hello { commit } => {
                 let hello = ProtoEvent::Hello {
                     commit: local_commit(),
@@ -334,8 +467,12 @@ impl ListenTask {
         let peers: Vec<_> = self.peers.0.keys().copied().collect();
         for addr in peers {
             if on {
+                if self.peers.forget_onward(addr) {
+                    self.notify(EmulationEvent::Onward { addr, edges: None });
+                }
                 // Its keys are released here, because the input that does it is ignored from now on.
                 self.emulation_proxy.remove(addr);
+                self.peers.sent_back(addr, Instant::now());
                 self.listener.reply(addr, ProtoEvent::GameMode(true)).await;
                 self.listener.reply(addr, ProtoEvent::Leave(0)).await;
             } else {
@@ -352,7 +489,9 @@ impl ListenTask {
             return false;
         };
         log::info!("{addr} entered this computer from the {pos}");
-        self.peers.entered(addr, pos);
+        if self.peers.entered(addr, pos) {
+            self.notify(EmulationEvent::Onward { addr, edges: None });
+        }
         self.notify(EmulationEvent::ReleaseNotify);
         self.notify(EmulationEvent::Entered {
             addr,
@@ -582,6 +721,15 @@ impl EmulationTask {
     }
 }
 
+fn to_proto_pos(pos: mousehole_ipc::Position) -> Position {
+    match pos {
+        mousehole_ipc::Position::Left => Position::Left,
+        mousehole_ipc::Position::Right => Position::Right,
+        mousehole_ipc::Position::Top => Position::Top,
+        mousehole_ipc::Position::Bottom => Position::Bottom,
+    }
+}
+
 fn to_ipc_pos(pos: Position) -> mousehole_ipc::Position {
     match pos {
         Position::Left => mousehole_ipc::Position::Left,
@@ -617,9 +765,8 @@ impl<T> DropGuard<T> {
 
 impl<T> Drop for DropGuard<T> {
     fn drop(&mut self) {
-        self.tx
-            .send(self.on_drop.take().expect("item"))
-            .expect("channel closed");
+        // nobody is left to tell if the daemon is gone already
+        let _ = self.tx.send(self.on_drop.take().expect("item"));
     }
 }
 
@@ -636,6 +783,24 @@ mod tests {
         // the last answer can arrive just after a ping was counted
         let peer_gives_up = PING_INTERVAL * (MAX_MISSED_PINGS + 1);
         assert!(PEER_TIMEOUT >= peer_gives_up + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_list_of_neighbors_is_news_once_and_expires() {
+        let addr = "127.0.0.1:4242".parse().unwrap();
+        let start = Instant::now();
+        let mut peers = Peers::default();
+        peers.seen(addr, start);
+        // only for a computer whose pointer is here
+        assert!(!peers.onward(addr, 1, start));
+        peers.entered(addr, Position::Left);
+        assert!(peers.onward(addr, 1, start));
+        assert!(!peers.onward(addr, 1, start));
+        assert!(peers.onward(addr, 3, start));
+        assert!(peers.expire_onward(start + ONWARD_TIMEOUT).is_empty());
+        let late = start + ONWARD_TIMEOUT + Duration::from_millis(1);
+        assert_eq!(peers.expire_onward(late), [addr]);
+        assert!(!peers.forget_onward(addr));
     }
 
     #[test]
@@ -657,6 +822,28 @@ mod tests {
         assert!(peers.give_up_silent(silent).is_empty());
         assert!(peers.closed(addr));
         assert!(!peers.closed(addr));
+    }
+
+    #[test]
+    fn a_peer_that_does_not_react_to_being_sent_back_is_taken_to_be_gone() {
+        let addr = "127.0.0.1:4242".parse().unwrap();
+        let start = Instant::now();
+        let late = start + LEAVE_TIMEOUT + Duration::from_millis(1);
+        let mut peers = Peers::default();
+        peers.seen(addr, start);
+        peers.entered(addr, Position::Left);
+        peers.sent_back(addr, start);
+        // it answers in time
+        peers.reacted(addr);
+        assert!(peers.expire_sent_back(late).is_empty());
+
+        peers.sent_back(addr, start);
+        assert!(peers.expire_sent_back(start + LEAVE_TIMEOUT).is_empty());
+        assert_eq!(peers.expire_sent_back(late), [addr]);
+        assert!(peers.expire_sent_back(late).is_empty());
+        // if it was here after all, its input brings it back
+        assert!(matches!(peers.resumed(addr), Some(Position::Left)));
+        assert!(peers.resumed(addr).is_none());
     }
 
     /// A peer that closes its connection may still hold keys.
@@ -694,6 +881,55 @@ mod tests {
                 }
                 assert!(entered);
                 assert!(start.elapsed() < PEER_TIMEOUT);
+                emulation.terminate().await;
+            })
+            .await;
+    }
+
+    /// The list of neighbors reaches the service, and reaching one of the edges is reported
+    /// back to the controlling computer.
+    #[tokio::test]
+    async fn a_controlling_computer_hears_about_the_edges_it_listed() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let Pair {
+                    listener,
+                    mut conns,
+                    handle,
+                    ..
+                } = Pair::connect().await;
+                let mut emulation = Emulation::new(Some(input_emulation::Backend::Dummy), listener);
+                conns
+                    .send(ProtoEvent::Enter(Position::Left), handle)
+                    .await
+                    .expect("send");
+                conns
+                    .send(ProtoEvent::Onward(0b0010), handle)
+                    .await
+                    .expect("send");
+                let mut lists = vec![];
+                while lists.len() < 2 {
+                    let event = tokio::time::timeout(Duration::from_secs(10), emulation.event());
+                    let EmulationEvent::Onward { addr, edges } = event.await.expect("no event")
+                    else {
+                        continue;
+                    };
+                    lists.push(edges);
+                    if edges.is_some() {
+                        emulation.send_edge_reached(addr, mousehole_ipc::Position::Right);
+                        let reached = async {
+                            loop {
+                                if let (_, ProtoEvent::EdgeReached(pos)) = conns.recv().await {
+                                    return pos;
+                                }
+                            }
+                        };
+                        let pos = tokio::time::timeout(Duration::from_secs(5), reached).await;
+                        assert!(matches!(pos, Ok(Position::Right)));
+                    }
+                }
+                // nothing repeats the list, as if the computer had lost our `Leave`
+                assert_eq!(lists, [Some(0b0010), None]);
                 emulation.terminate().await;
             })
             .await;

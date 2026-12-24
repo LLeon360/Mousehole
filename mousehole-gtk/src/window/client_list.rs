@@ -11,13 +11,13 @@ use gtk::{
     glib::{self, closure_local},
 };
 
-use mousehole_ipc::{ClientConfig, ClientHandle, ClientState, FrontendRequest};
+use mousehole_ipc::{ClientConfig, ClientHandle, ClientState, FrontendRequest, Slot};
 
 use super::Window;
 use crate::{
     client_object::{ClientObject, commit_to_string},
     client_row::ClientRow,
-    layout::{self, LayoutClient},
+    layout::{Arrangement, LayoutClient, THIS_COMPUTER},
     layout_grid::LayoutGrid,
 };
 
@@ -107,9 +107,14 @@ impl Window {
             closure_local!(
                 #[weak(rename_to = window)]
                 self,
-                move |_: LayoutGrid, handle: ClientHandle, edge: u32| {
-                    let pos = layout::position_from_index(edge);
-                    window.request(FrontendRequest::UpdatePosition(handle, pos));
+                move |_: LayoutGrid, handle: ClientHandle, x: i32, y: i32| {
+                    let slot = Slot::new(x as i8, y as i8);
+                    let this = window.imp().desk_map.get().1;
+                    window.request(if handle == THIS_COMPUTER {
+                        FrontendRequest::PlaceThisComputer(slot)
+                    } else {
+                        FrontendRequest::UpdatePosition(handle, slot - this)
+                    });
                 }
             ),
         );
@@ -124,6 +129,7 @@ impl Window {
             return;
         };
         let shortcuts = self.imp().client_shortcuts.borrow().clone();
+        let (shared, this) = self.imp().desk_map.get();
         let clients: Vec<LayoutClient> = self
             .clients()
             .iter::<ClientObject>()
@@ -133,13 +139,23 @@ impl Window {
                 label: client
                     .display_name()
                     .unwrap_or_else(|| "Unnamed computer".to_string()),
-                pos: client.position().parse().unwrap_or_default(),
+                slot: this + client.position().parse::<Slot>().unwrap_or_default(),
+                active: client.active(),
                 connected: self.imp().connected.borrow().contains(&client.handle()),
-                shortcut: self.layout_label(shortcuts.get(&client.handle()).copied().flatten()),
+                shortcut: {
+                    let place = this + client.position().parse::<Slot>().unwrap_or_default();
+                    let own = shortcuts.get(&client.handle()).copied().flatten();
+                    self.layout_label(self.shortcut_to(place, own))
+                },
             })
             .collect();
-        grid.set_clients(&clients);
-        let own_shortcut = self.imp().shortcut_settings.borrow().home;
+        grid.set_arrangement(Arrangement {
+            clients,
+            this,
+            shared,
+        });
+        let home = self.imp().shortcut_settings.borrow().home;
+        let own_shortcut = self.shortcut_to(this, home);
         grid.set_own_shortcut(self.layout_label(own_shortcut).as_deref());
         self.refresh_shortcuts();
     }
@@ -245,7 +261,7 @@ impl Window {
         self.note_shortcut(handle, &client);
         row.set_hostname(client.hostname);
         row.set_port(client.port);
-        row.set_position(client.pos);
+        row.set_position(client.slot);
         row.set_pointer_speed(client.pointer_speed);
         self.refresh_layout();
     }

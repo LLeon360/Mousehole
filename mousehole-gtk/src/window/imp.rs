@@ -21,6 +21,17 @@ pub struct Window {
     #[template_child]
     pub shortcuts_group: TemplateChild<PreferencesGroup>,
     #[template_child]
+    pub shortcut_targets_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub game_mode_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub both_ways_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub translation_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub system_shortcuts_group: TemplateChild<PreferencesGroup>,
+    pub keyboard_rows: RefCell<Option<super::keyboard::KeyboardRows>>,
+    #[template_child]
     pub return_hint_group: TemplateChild<PreferencesGroup>,
     #[template_child]
     pub return_hint_switch: TemplateChild<gtk::Switch>,
@@ -96,6 +107,8 @@ pub struct Window {
 
     pub clients: RefCell<Option<gio::ListStore>>,
     pub layout_grid: RefCell<Option<LayoutGrid>>,
+    /// Whether all computers share a desk map, and where this computer is in the arrangement.
+    pub desk_map: Cell<(bool, mousehole_ipc::Slot)>,
     /// What decides whether a speed is offered, by client.
     pub speeds: RefCell<std::collections::BTreeMap<mousehole_ipc::ClientHandle, ClientSpeed>>,
     pub shortcut_settings: RefCell<ShortcutSettings>,
@@ -330,6 +343,7 @@ impl ObjectImpl for Window {
         obj.setup_send_help();
         obj.setup_clients();
         obj.setup_shortcuts();
+        obj.setup_keyboard();
         obj.setup_authorized();
         obj.rebuild_received_list();
         obj.connect_is_active_notify(|window| {

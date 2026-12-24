@@ -77,6 +77,40 @@ pub enum DataMsg {
         /// like in [`DataMsg::PositionClaim`]
         changed_at: u64,
     },
+    /// Like [`DataMsg::PositionClaim`], for a place that an edge cannot express: where the sender
+    /// wants the receiver to place it, with `x` to the right and `y` down.
+    SlotClaim {
+        x: i8,
+        y: i8,
+        changed_at: u64,
+    },
+    /// The place of one computer on the shared desk map. It may be a third computer, which is how
+    /// computers that are not connected to each other learn where the others are. It grants
+    /// nothing: a place only has an effect for a computer that the receiver has set up.
+    DeskPlace {
+        /// certificate fingerprint of that computer
+        computer: String,
+        x: i8,
+        y: i8,
+        /// like in [`DataMsg::PositionClaim`], 0 for a guess that any choice replaces
+        changed_at: u64,
+    },
+    /// Whether the desk map is shared, which all computers have to agree on.
+    DeskMode {
+        shared: bool,
+        changed_at: u64,
+    },
+    /// The key translation for keyboards of Macs (`from_mac`) or of PCs. Sent when a user changes
+    /// it, whenever two computers connect and passed on when it is news. The newer choice wins.
+    KeyTranslation {
+        from_mac: bool,
+        /// the layout of the modifier keys, by its place in `ModifierLayout::ALL`
+        modifiers: u8,
+        system_shortcuts: bool,
+        /// a bit for each group of system shortcuts that is off
+        off: u32,
+        changed_at: u64,
+    },
 }
 
 /// An RGBA image with 8 bits per channel.
@@ -248,6 +282,30 @@ mod tests {
                 changed_at: 1_700_000_000_000,
             },
         ];
+        messages.extend([
+            DataMsg::SlotClaim {
+                x: -2,
+                y: 1,
+                changed_at: 5,
+            },
+            DataMsg::DeskPlace {
+                computer: "ab:cd".into(),
+                x: 1,
+                y: -1,
+                changed_at: 5,
+            },
+            DataMsg::DeskMode {
+                shared: true,
+                changed_at: 5,
+            },
+            DataMsg::KeyTranslation {
+                from_mac: true,
+                modifiers: 1,
+                system_shortcuts: true,
+                off: 1,
+                changed_at: 5,
+            },
+        ]);
         messages.extend(ALL_EDGES.map(DataMsg::ReciprocalPosition));
         messages.extend(ALL_EDGES.map(|edge| DataMsg::PositionClaim {
             edge,
@@ -300,6 +358,28 @@ mod tests {
                 of_sender: false,
                 shortcut: text(),
                 changed_at: 0,
+            },
+            DataMsg::SlotClaim {
+                x: 0,
+                y: 0,
+                changed_at: 0,
+            },
+            DataMsg::DeskPlace {
+                computer: text(),
+                x: 0,
+                y: 0,
+                changed_at: 0,
+            },
+            DataMsg::DeskMode {
+                shared: false,
+                changed_at: 0,
+            },
+            DataMsg::KeyTranslation {
+                from_mac: true,
+                modifiers: 1,
+                system_shortcuts: true,
+                off: 1,
+                changed_at: 5,
             },
         ];
         for (tag, msg) in expected.iter().enumerate() {

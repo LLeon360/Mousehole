@@ -98,6 +98,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+input-capture = { path = "input-capture", default-features = false, features = ["scripted"] }
+input-emulation = { path = "input-emulation", default-features = false, features = ["scripted"] }
+
 [features]
 default = [
     "gtk",

@@ -96,6 +96,41 @@ async fn execute(command: DaemonCommand) -> Result<(), CliError> {
             };
             FrontendRequest::SetPointerSpeed(client, percent)
         }
+        DaemonCommand::SetShortcuts {
+            scheme,
+            shared_desk_map,
+        } => {
+            // The other settings stay as they are.
+            let mut settings = daemon
+                .reply(|event| match event {
+                    FrontendEvent::Shortcuts(settings) => Some(settings),
+                    _ => None,
+                })
+                .await?;
+            if let Some(scheme) = scheme {
+                settings.choose_scheme(scheme.into());
+            }
+            settings.shared_desk_map = shared_desk_map.unwrap_or(settings.shared_desk_map);
+            FrontendRequest::SetShortcuts(settings)
+        }
+        DaemonCommand::SetKeyboard {
+            from,
+            modifiers,
+            system_shortcuts,
+        } => {
+            // The other settings stay as they are.
+            let mut settings = daemon
+                .reply(|event| match event {
+                    FrontendEvent::Keyboard(settings) => Some(settings),
+                    _ => None,
+                })
+                .await?;
+            let mac = from.map_or(cfg!(target_os = "macos"), |f| f == args::KeyboardKind::Mac);
+            let direction = settings.from_keyboard_mut(mac);
+            direction.modifiers = modifiers.map_or(direction.modifiers, Into::into);
+            direction.system_shortcuts = system_shortcuts.unwrap_or(direction.system_shortcuts);
+            FrontendRequest::SetKeyboard(settings)
+        }
         DaemonCommand::SetIps { id, ips } => {
             FrontendRequest::UpdateFixIps(daemon.existing_client(id).await?, ips)
         }
@@ -192,7 +227,7 @@ async fn list_clients(daemon: &mut Daemon) -> Result<(), CliError> {
 
 fn describe_client(id: ClientHandle, config: &ClientConfig, state: &ClientState) -> String {
     let host = config.hostname.as_deref().unwrap_or("unknown");
-    let (port, pos) = (config.port, config.pos);
+    let (port, pos) = (config.port, config.slot.name());
     let active = if state.active { "active" } else { "inactive" };
     let connected = if state.data_connected {
         "connected"

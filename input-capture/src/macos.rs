@@ -165,6 +165,22 @@ impl InputCaptureState {
         self.reset_cursor()
     }
 
+    /// Put the cursor a little inside the edge it left over before it is shown again. At the
+    /// edge itself, the slightest movement towards it would cross again at once.
+    fn step_off_edge(&mut self, position: Position) {
+        const INSET: f64 = 24.0;
+        let Some(location) = self.enter_position.as_mut() else {
+            return;
+        };
+        match position {
+            Position::Left => location.x = location.x.max(self.bounds.xmin + INSET),
+            Position::Right => location.x = location.x.min(self.bounds.xmax - INSET),
+            Position::Top => location.y = location.y.max(self.bounds.ymin + INSET),
+            Position::Bottom => location.y = location.y.min(self.bounds.ymax - INSET),
+        }
+        self.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
+    }
+
     /// resets the cursor to the position, where the capture started
     fn reset_cursor(&mut self) -> Result<(), CaptureError> {
         let pos = self.enter_position.expect("capture active");
@@ -254,7 +270,8 @@ impl InputCaptureState {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
             ProducerEvent::Release => {
-                if self.current_pos.is_some() {
+                if let Some(pos) = self.current_pos {
+                    self.step_off_edge(pos);
                     self.show_cursor()?;
                     self.current_pos = None;
                 }

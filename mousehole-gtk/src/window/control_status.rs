@@ -4,7 +4,7 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::gio;
 
-use mousehole_ipc::ClientHandle;
+use mousehole_ipc::{ClientHandle, Slot};
 
 use super::{Window, wrapping_toast};
 use crate::shortcut_button::shortcut_label;
@@ -61,9 +61,13 @@ impl Window {
         let Some(client) = self.client_by_handle(handle) else {
             return "another computer".to_string();
         };
-        client
-            .display_name()
-            .unwrap_or_else(|| format!("the computer on the {}", client.position()))
+        client.display_name().unwrap_or_else(|| {
+            let slot = client.position().parse::<Slot>().ok();
+            match slot.and_then(Slot::edge) {
+                Some(edge) => format!("the computer on the {edge}"),
+                None => "another computer".to_string(),
+            }
+        })
     }
 
     /// Show a desktop notification, replacing an earlier one with the same `id`, or on Windows

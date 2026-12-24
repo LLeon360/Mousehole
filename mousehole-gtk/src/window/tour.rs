@@ -55,9 +55,9 @@ fn text(step: StepId) -> StepText {
         },
         StepId::Arrangement => StepText {
             title: "Arrange the screens",
-            body: "Drag the computer to the edge of your screen where it sits, for example the \
-                   right edge if it stands to your right. The other computer takes over the \
-                   same arrangement automatically.",
+            body: "Drag the computer to where it sits next to yours, for example to the right \
+                   if it stands to your right. The other computer takes over the same \
+                   arrangement automatically.",
         },
         StepId::Accessibility => StepText {
             title: "Allow Accessibility on this Mac",
