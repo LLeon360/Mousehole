@@ -134,3 +134,11 @@ resources = ["target/menubar-template.png", "target/menubar-game-mode.png"]
 [package.metadata.bundle.osx]
 info_plist_exts = ["build-aux/macos-lsui-element.plist"]
 
+
+# The dependencies are many, and their debug information took most of the space in `target`. Line
+# numbers are kept for backtraces. To step through a dependency in a debugger, override this.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
