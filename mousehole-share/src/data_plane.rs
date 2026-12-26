@@ -271,6 +271,13 @@ impl DataPlane {
                 shortcut,
                 changed_at,
             }),
+            DataMsg::SystemLock { choice, changed_at } => {
+                self.emit(ShareEvent::SystemLockReceived {
+                    fingerprint,
+                    choice,
+                    changed_at,
+                })
+            }
             DataMsg::PointerScale(scale) => {
                 self.emit(ShareEvent::PointerScaleReceived { fingerprint, scale })
             }

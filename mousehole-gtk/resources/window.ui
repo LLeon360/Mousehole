@@ -712,6 +712,11 @@ The firewalls of both computers must allow the port (4242 unless you changed it,
                                       <object class="AdwPreferencesGroup" id="shortcut_targets_group"/>
                                     </child>
                                     <child>
+                                      <object class="AdwPreferencesGroup" id="lock_group">
+                                        <property name="title" translatable="yes">Locking</property>
+                                      </object>
+                                    </child>
+                                    <child>
                                       <object class="AdwPreferencesGroup" id="game_mode_group"/>
                                     </child>
                                     <child>

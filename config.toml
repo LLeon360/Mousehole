@@ -68,6 +68,12 @@ scheme = "computer"
 home = "Ctrl+Alt+1"
 # Game mode keeps the pointer on this computer and ignores all other shortcuts.
 game_mode = "Ctrl+Alt+0"
+# Locks the screens of this computer and of all connected ones. No shortcut unless you set one.
+# lock_all = "Ctrl+Alt+L"
+# Which of the usual lock keys lock all computers and not only one: "off" (default), "windows"
+# (Windows+L on a PC keyboard), "mac" (Control+Command+Q on a Mac keyboard) or "both". Connected
+# computers share this choice.
+# system_lock = "off"
 # with "position": to whichever computer is at this place. `middle` is the same as `home` if left
 # out. The sides default to Ctrl+Alt and the arrow, the corners have no default.
 # middle = "Ctrl+Alt+1"

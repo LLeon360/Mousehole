@@ -109,6 +109,12 @@ pub enum ShareEvent {
         percent: u16,
         changed_at: u64,
     },
+    /// see [`DataMsg::SystemLock`]
+    SystemLockReceived {
+        fingerprint: String,
+        choice: u8,
+        changed_at: u64,
+    },
     /// see [`DataMsg::Shortcut`]
     ShortcutReceived {
         fingerprint: String,
@@ -330,6 +336,11 @@ impl ShareManager {
         self.send(ShareCmd::LockAll);
     }
 
+    /// Lock the screen of one peer. It is the same message as for all of them.
+    pub fn lock_peer(&self, fingerprint: String) {
+        self.send(ShareCmd::SendTo(fingerprint, DataMsg::LockAll));
+    }
+
     pub fn set_clipboard_sync_mode(&self, mode: ClipboardSyncMode) {
         self.send(ShareCmd::SetClipboardSyncMode(mode));
     }
@@ -403,6 +414,12 @@ impl ShareManager {
             percent,
             changed_at,
         };
+        self.send(ShareCmd::SendTo(fingerprint, msg));
+    }
+
+    /// Tell a connected peer which system lock keys lock all computers.
+    pub fn send_system_lock(&self, fingerprint: String, choice: u8, changed_at: u64) {
+        let msg = DataMsg::SystemLock { choice, changed_at };
         self.send(ShareCmd::SendTo(fingerprint, msg));
     }
 

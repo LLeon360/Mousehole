@@ -334,7 +334,7 @@ on every one of them, and the user would have to think about whose keyboard they
 shortcuts are exchanged like [pointer speeds](#pointer-speed), with `DataMsg::Shortcut`, also while
 positions are chosen, because another computer may still go by numbers. All computers start with number
 1, so when two of them meet, the one that has had it for less time takes the next free number. Shortcuts
-for positions and for game mode are not exchanged.
+for positions, for game mode and for locking all computers are not exchanged.
 
 A position is a column and a row (`Slot`), with the middle at 0,0. `ShortcutSettings::slot_of` is the
 only function that says which computer is where. It counts from the computer that is typed on, so the
@@ -662,6 +662,20 @@ message has no contents, and each computer locks in a fixed way for its system (
 peer can therefore lock the screen but cannot choose what is run. macOS has no public way to lock,
 so a private function of its login framework is used. Turning the display off, the fallback, locks a
 Mac only after the delay that its settings give.
+
+Locking all computers can have a shortcut, which is empty until the user chooses one. The user can
+also have the keys that lock their own system, Windows+L or Control+Command+Q, lock all computers, so
+that one press is enough when they get up. All computers share which of the two do, so it can be set
+from any of them. It is off unless chosen, because it takes away locking one computer alone. The
+daemon registers these keys as one more shortcut, so it works wherever control is, and it comes before
+the system shortcut described next. Locking in another way, from a menu or after a time without input,
+locks only that computer. Otherwise a computer that nobody types on would lock the one in use.
+
+Windows+L and Control+Command+Q can also stand for each other, as one of the system shortcuts. They
+are not translated into keys, because Windows ignores a Windows+L that a program presses. The computer
+that is typed on sends the lock message to the controlled one only, and takes control back, since a
+locked screen cannot send the pointer back. No program can keep Windows from acting on Windows+L, so a
+PC keyboard locks its own PC too.
 
 ## Finding and reaching other computers
 

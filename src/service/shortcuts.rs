@@ -8,10 +8,10 @@
 use super::Service;
 use crate::{
     client::free_shortcut,
-    synced::{Synced, Tie, supersedes, time_of_choice},
+    synced::{Synced, Tie, newer_or_larger, supersedes, time_of_choice},
 };
 use mousehole_ipc::{
-    ClientHandle, FrontendEvent, Shortcut, ShortcutScheme, ShortcutSettings, Slot,
+    ClientHandle, FrontendEvent, Shortcut, ShortcutScheme, ShortcutSettings, Slot, SystemLock,
 };
 use std::{cmp::Ordering, collections::HashSet};
 
@@ -23,6 +23,7 @@ pub(super) type TimedShortcut = (Option<Shortcut>, u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     ToggleGameMode,
+    LockAll,
     ReturnHome,
     JumpTo(ClientHandle),
 }
@@ -81,6 +82,10 @@ impl Service {
             Some((_, Action::ToggleGameMode)) => {
                 self.set_switching_enabled(!self.switching_enabled)
             }
+            Some((_, Action::LockAll)) => {
+                self.capture.release("locking all computers");
+                self.lock_all();
+            }
             Some((_, Action::ReturnHome)) => self
                 .capture
                 .release("the shortcut for this computer was pressed"),
@@ -100,8 +105,13 @@ impl Service {
             return game_mode.into_iter().collect();
         }
         let targets = self.client_manager.jump_targets();
+        let lock_all = [settings.lock_all, settings.system_lock.keys_here()]
+            .into_iter()
+            .flatten()
+            .map(|s| (s, Action::LockAll));
         game_mode
             .into_iter()
+            .chain(lock_all)
             .chain(scheme_actions(&settings, &targets, self.desk.own_place()))
             .collect()
     }
@@ -109,6 +119,7 @@ impl Service {
     /// Needed after every change to what [`Self::shortcut_actions`] depends on.
     pub(super) fn update_shortcuts(&mut self) {
         self.previous_home_shortcut = self.config.shortcuts().home;
+        self.previous_system_lock = self.config.shortcuts().system_lock;
         let shortcuts = self.shortcut_actions().into_iter().map(|(s, _)| s);
         self.capture.set_shortcuts(shortcuts.collect());
     }
@@ -127,6 +138,8 @@ impl Service {
 
     /// The user changed the shortcuts that do not belong to a client.
     pub(super) fn set_shortcuts(&mut self, settings: ShortcutSettings) {
+        // before the new settings are written over the current ones
+        let lock_keys_changed = settings.system_lock != self.config.shortcuts().system_lock;
         let (home, changed_at) = self.own_shortcut();
         if settings.home == home {
             self.config.set_shortcuts(&settings, changed_at);
@@ -136,7 +149,53 @@ impl Service {
             self.send_own_shortcut(None);
         }
         self.set_shared_desk_map(settings.shared_desk_map);
+        if lock_keys_changed {
+            let changed_at = time_of_choice(self.system_lock_time());
+            self.config
+                .set_system_lock(settings.system_lock, changed_at);
+            self.send_system_lock(None);
+        }
         self.shortcuts_changed();
+    }
+
+    /// A peer sent which system lock keys lock all computers.
+    pub(super) fn apply_system_lock(&mut self, from: &str, choice: u8, changed_at: u64) {
+        // a choice from a newer version leaves ours
+        let Some(&choice) = SystemLock::ALL.get(choice as usize) else {
+            return;
+        };
+        let ours = (self.config.shortcuts().system_lock, self.system_lock_time());
+        let theirs = Synced::new(place(choice), changed_at);
+        if !newer_or_larger(&Synced::new(place(ours.0), ours.1), &theirs) {
+            return;
+        }
+        log::info!("{from} chose {choice:?} for the lock keys");
+        self.config.set_system_lock(choice, changed_at);
+        for peer in self.share_peers.keys().filter(|p| *p != from) {
+            self.share
+                .send_system_lock(peer.clone(), place(choice), changed_at);
+        }
+        self.shortcuts_changed();
+    }
+
+    fn system_lock_time(&self) -> u64 {
+        self.config.system_lock_changed_at()
+    }
+
+    /// Send the choice about the lock keys to one peer, or to all.
+    pub(super) fn send_system_lock(&self, peer: Option<&str>) {
+        let changed_at = self.system_lock_time();
+        // nobody has chosen it
+        if changed_at == 0 {
+            return;
+        }
+        let choice = place(self.config.shortcuts().system_lock);
+        for fingerprint in self.share_peers.keys() {
+            if peer.is_none_or(|p| p == fingerprint) {
+                self.share
+                    .send_system_lock(fingerprint.clone(), choice, changed_at);
+            }
+        }
     }
 
     /// The user chose a shortcut for a client.
@@ -229,6 +288,7 @@ impl Service {
     /// Tell a peer that has just connected which shortcuts this computer knows.
     pub(super) fn send_shortcuts(&mut self, fingerprint: &str) {
         self.send_own_shortcut(Some(fingerprint));
+        self.send_system_lock(Some(fingerprint));
         let of_peer = self
             .client_of_share_peer(fingerprint)
             .and_then(|handle| self.client_manager.shortcut(handle));
@@ -268,7 +328,7 @@ impl Service {
         }
         let mut used = self.used_shortcuts(Some(handle));
         used.insert(shortcut);
-        if settings.game_mode == Some(shortcut) {
+        if settings.game_mode == Some(shortcut) || settings.lock_all == Some(shortcut) {
             if ours.0.is_none() {
                 let free = free_shortcut(&used);
                 self.set_client_shortcuts(vec![(handle, (free, ours.1))]);
@@ -315,6 +375,12 @@ impl Service {
         previous: &HashSet<TimedShortcut>,
     ) -> bool {
         let mut edited = false;
+        if self.config.shortcuts().system_lock != self.previous_system_lock {
+            let choice = self.config.shortcuts().system_lock;
+            let changed_at = time_of_choice(self.system_lock_time());
+            self.config.set_system_lock(choice, changed_at);
+            edited = true;
+        }
         let (home, changed_at) = self.own_shortcut();
         if home != previous_home {
             let settings = self.config.shortcuts();
@@ -384,6 +450,14 @@ impl Service {
         let settings = self.config.shortcuts();
         self.client_manager.used_shortcuts(&settings, except)
     }
+}
+
+/// The place of a choice in [`SystemLock::ALL`], as it is sent.
+fn place(choice: SystemLock) -> u8 {
+    SystemLock::ALL
+        .iter()
+        .position(|c| *c == choice)
+        .unwrap_or(0) as u8
 }
 
 fn synced((shortcut, changed_at): TimedShortcut) -> Synced<Option<Shortcut>> {

@@ -18,6 +18,44 @@ pub enum ShortcutScheme {
     Position,
 }
 
+/// For which keyboards the system's own lock keys lock all computers: Windows+L on a PC keyboard,
+/// Control+Command+Q on a Mac keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemLock {
+    #[default]
+    Off,
+    Windows,
+    Mac,
+    Both,
+}
+
+impl SystemLock {
+    /// In the order of the choices. Computers send each other a choice by its place here, so new
+    /// ones go at the end.
+    pub const ALL: [Self; 4] = [Self::Off, Self::Windows, Self::Mac, Self::Both];
+
+    /// The keys of this computer's keyboard that lock all computers, if they do. Linux desktops
+    /// use different keys for locking, and Mousehole only sees the keyboard there while it
+    /// controls another computer.
+    pub fn keys_here(self) -> Option<Shortcut> {
+        let (ctrl, key) = if cfg!(windows) && matches!(self, Self::Windows | Self::Both) {
+            (false, Linux::KeyL)
+        } else if cfg!(target_os = "macos") && matches!(self, Self::Mac | Self::Both) {
+            (true, Linux::KeyQ)
+        } else {
+            return None;
+        };
+        Some(Shortcut {
+            ctrl,
+            alt: false,
+            shift: false,
+            meta: true,
+            key,
+        })
+    }
+}
+
 /// The shortcuts of this computer, except for those of the clients, see
 /// [`crate::ClientConfig::shortcut`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +71,11 @@ pub struct ShortcutSettings {
     pub home: Option<Shortcut>,
     /// turns game mode on and off
     pub game_mode: Option<Shortcut>,
+    /// locks the screens of this computer and of all connected ones
+    pub lock_all: Option<Shortcut>,
+    /// Which of the keys with which a system locks its own screen lock all computers. All
+    /// computers share this choice.
+    pub system_lock: SystemLock,
     /// move control to whichever computer is at a place, with [`ShortcutScheme::Position`]
     pub positions: BTreeMap<Slot, Shortcut>,
 }
@@ -70,6 +113,10 @@ impl Default for ShortcutSettings {
             shared_desk_map: false,
             home: Some(Shortcut::ctrl_alt(Linux::Key1)),
             game_mode: Some(Shortcut::ctrl_alt(Linux::Key0)),
+            // locking by accident would be a nuisance, so the user chooses it
+            lock_all: None,
+            // it takes away locking one computer alone
+            system_lock: SystemLock::Off,
             positions: Self::default_positions(),
         }
     }

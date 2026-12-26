@@ -120,6 +120,7 @@ impl ClientManager {
             .filter_map(|(_, (c, _))| c.shortcut)
             .chain(settings.home)
             .chain(settings.game_mode)
+            .chain(settings.lock_all)
             .collect()
     }
 

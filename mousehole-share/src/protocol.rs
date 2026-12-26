@@ -111,6 +111,13 @@ pub enum DataMsg {
         off: u32,
         changed_at: u64,
     },
+    /// Which system lock keys lock all computers, which all of them share. Sent like
+    /// [`DataMsg::DeskMode`].
+    SystemLock {
+        /// by its place in `SystemLock::ALL`
+        choice: u8,
+        changed_at: u64,
+    },
 }
 
 /// An RGBA image with 8 bits per channel.
@@ -305,6 +312,10 @@ mod tests {
                 off: 1,
                 changed_at: 5,
             },
+            DataMsg::SystemLock {
+                choice: 1,
+                changed_at: 5,
+            },
         ]);
         messages.extend(ALL_EDGES.map(DataMsg::ReciprocalPosition));
         messages.extend(ALL_EDGES.map(|edge| DataMsg::PositionClaim {
@@ -379,6 +390,10 @@ mod tests {
                 modifiers: 1,
                 system_shortcuts: true,
                 off: 1,
+                changed_at: 5,
+            },
+            DataMsg::SystemLock {
+                choice: 1,
                 changed_at: 5,
             },
         ];

@@ -35,10 +35,12 @@ pub enum RuleGroup {
     LineEnds,
     WordJump,
     Desktops,
+    // New groups go at the end, because other computers know a group by its place.
+    LockScreen,
 }
 
 impl RuleGroup {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::AppSwitch,
         Self::WindowSwitch,
         Self::Close,
@@ -46,6 +48,7 @@ impl RuleGroup {
         Self::LineEnds,
         Self::WordJump,
         Self::Desktops,
+        Self::LockScreen,
     ];
 
     /// Whether there is anything to translate for a keyboard of a Mac (`mac`) or another one.
@@ -55,7 +58,7 @@ impl RuleGroup {
     }
 
     /// What one switch for both keyboards is called, the groups it turns on, and what to press.
-    pub const BOTH_WAYS: [(&'static str, &'static str, &'static [Self]); 6] = [
+    pub const BOTH_WAYS: [(&'static str, &'static str, &'static [Self]); 7] = [
         (
             "Switch programs and windows",
             "PC keyboard: Alt+Tab and Alt+`. Mac keyboard: Command+Tab.",
@@ -85,6 +88,11 @@ impl RuleGroup {
             "Switch desktops",
             "PC keyboard: Ctrl+Windows+arrows. Mac keyboard: Control+arrows.",
             &[Self::Desktops],
+        ),
+        (
+            "Lock the screen",
+            "PC keyboard: Windows+L. Mac keyboard: Control+Command+Q.",
+            &[Self::LockScreen],
         ),
     ];
 
@@ -130,6 +138,11 @@ impl RuleGroup {
                 "Switch desktops",
                 "Control+left and right switch desktops on the PC",
             ),
+            (Self::LockScreen, false) => (
+                "Lock the screen",
+                "Windows+L locks the Mac. Windows locks this PC as well, which cannot be prevented",
+            ),
+            (Self::LockScreen, true) => ("Lock the screen", "Control+Command+Q locks the PC"),
         }
     }
 }
@@ -245,6 +258,9 @@ pub enum Keys {
     Chord(Shortcut),
     /// the Windows or Command key, pressed and released with nothing else
     SuperAlone,
+    /// Not keys: the controlled computer is asked to lock its screen. Keys would not do it, as
+    /// Windows does not let a program press Windows+L.
+    LockScreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +343,10 @@ pub fn rules(group: RuleGroup, mac: bool, target: System) -> Vec<Rule> {
             .map(|key| rule(ctrl(key), chord(true, false, true, key)))
             .to_vec(),
         (RuleGroup::Desktops, true) => vec![],
+        (RuleGroup::LockScreen, false) => vec![rule(meta(KeyL), Keys::LockScreen)],
+        (RuleGroup::LockScreen, true) => {
+            vec![rule(chord(true, false, true, KeyQ), Keys::LockScreen)]
+        }
     }
 }
 

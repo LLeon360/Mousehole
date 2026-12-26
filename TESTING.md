@@ -154,3 +154,8 @@ Turn the client on for these steps. The pointer does not have to cross.
 | Send a file of several hundred MB, and copy text while it is being sent. | The text arrives before the file is complete. |
 | Set `accept_files = "prompt"` on the receiving computer and restart Mousehole there. Send a file and accept it, then send another and dismiss the question. | The first file appears only after it is accepted. Nothing is left of the second one. |
 | Choose "Lock all computers" in the menu. | Both screens are locked and need the password. |
+| Give "Lock all computers" a shortcut under Shortcuts, and press it, once on A and once while A controls B. | Both screens are locked, and control is on A after unlocking. |
+| Turn on the system shortcut "Lock the screen". While a PC controls a Mac, press Windows+L. | The Mac and the PC are locked. After unlocking, control is on the PC and no key is stuck. |
+| Choose "Windows+L" under "Lock all with the usual lock keys" on a Mac, and press Windows+L, once with control on the PC and once on the Mac. | Both are locked. |
+| Choose "Both", and press Control+Command+Q on a Mac. | The Mac and the other computers are locked. |
+| While a Mac controls a PC, press Control+Command+Q, with that choice off. | The PC is locked and the Mac is not. Control is back on the Mac. |

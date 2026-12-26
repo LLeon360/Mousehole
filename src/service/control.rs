@@ -47,6 +47,7 @@ impl Service {
                 self.active_control = None;
                 self.notify_control_status();
             }
+            ICaptureEvent::LockClient(handle) => self.lock_client(handle),
             ICaptureEvent::ActiveClientLost(handle, reason) => {
                 self.report_device_lost(handle, reason)
             }

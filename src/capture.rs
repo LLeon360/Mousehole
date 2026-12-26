@@ -56,6 +56,8 @@ pub(crate) enum ICaptureEvent {
     /// The client is not controlled any more, for whatever reason. There is exactly one for
     /// every [`ICaptureEvent::ClientEntered`], also if capturing fails or ends.
     ClientLeft(u64),
+    /// The user pressed the shortcut that locks the screen of the controlled client.
+    LockClient(CaptureHandle),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -941,14 +943,20 @@ impl CaptureTask {
                         mac: cfg!(target_os = "macos"),
                         target: self.conn.peer_system(active),
                     };
-                    self.key_translator
-                        .translate(&translation, e)
-                        .into_iter()
-                        .map(ProtoEvent::Input)
-                        .collect()
+                    let events = self.key_translator.translate(&translation, e);
+                    events.into_iter().map(ProtoEvent::Input).collect()
                 }
             },
         };
+
+        if self.key_translator.take_lock_request() {
+            self.event_tx
+                .send(ICaptureEvent::LockClient(active))
+                .expect("channel closed");
+            // A locked screen cannot send the pointer back, and Windows+L has locked this
+            // computer too.
+            return self.release_capture(capture, "locking that computer").await;
+        }
 
         for event in events {
             if let Err(e) = self.conn.send(event, active).await {

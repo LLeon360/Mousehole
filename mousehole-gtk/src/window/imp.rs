@@ -25,6 +25,8 @@ pub struct Window {
     #[template_child]
     pub game_mode_group: TemplateChild<PreferencesGroup>,
     #[template_child]
+    pub lock_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
     pub both_ways_group: TemplateChild<PreferencesGroup>,
     #[template_child]
     pub translation_group: TemplateChild<PreferencesGroup>,

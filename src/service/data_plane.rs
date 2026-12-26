@@ -114,6 +114,11 @@ impl Service {
                 shortcut,
                 changed_at,
             } => self.apply_shortcut(&fingerprint, of_sender, &shortcut, changed_at),
+            ShareEvent::SystemLockReceived {
+                fingerprint,
+                choice,
+                changed_at,
+            } => self.apply_system_lock(&fingerprint, choice, changed_at),
             ShareEvent::PointerScaleReceived { fingerprint, scale } => {
                 self.apply_pointer_scale(&fingerprint, scale)
             }
@@ -290,6 +295,14 @@ impl Service {
         log::info!("lock-all requested: locking peers and this machine");
         self.share.lock_all();
         spawn_blocking(lock_session);
+    }
+
+    /// Lock the screen of one client.
+    pub(super) fn lock_client(&self, handle: ClientHandle) {
+        match self.share_peer(handle) {
+            Some(peer) => self.share.lock_peer(peer),
+            None => log::warn!("cannot lock client {handle}: not connected on the data plane"),
+        }
     }
 
     fn lock_for_peer(&mut self) {

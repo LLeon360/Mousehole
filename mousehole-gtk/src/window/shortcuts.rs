@@ -5,7 +5,7 @@ use adw::subclass::prelude::*;
 use glib::clone;
 use gtk::glib;
 use mousehole_ipc::{
-    ClientHandle, FrontendRequest, Shortcut, ShortcutScheme, ShortcutSettings, Slot,
+    ClientHandle, FrontendRequest, Shortcut, ShortcutScheme, ShortcutSettings, Slot, SystemLock,
 };
 
 use super::{Window, help::help_button};
@@ -43,6 +43,7 @@ enum Target {
     Client(ClientHandle),
     Place(Slot),
     GameMode,
+    LockAll,
 }
 
 impl Target {
@@ -51,7 +52,7 @@ impl Target {
         let scheme = |target| match target {
             Self::ThisComputer | Self::Client(_) => Some(ShortcutScheme::Computer),
             Self::Place(_) => Some(ShortcutScheme::Position),
-            Self::GameMode => None,
+            Self::GameMode | Self::LockAll => None,
         };
         match (scheme(self), scheme(other)) {
             (Some(one), Some(two)) => one == two,
@@ -70,6 +71,8 @@ pub struct ShortcutRows {
     clients: Vec<(ClientHandle, adw::ActionRow, ShortcutButton)>,
     places: Vec<(Slot, adw::ActionRow, ShortcutButton)>,
     game_mode: (adw::ActionRow, ShortcutButton),
+    lock_all: (adw::ActionRow, ShortcutButton),
+    system_lock: adw::ComboRow,
 }
 
 fn choice_row(title: &str, subtitle: &str) -> (adw::ActionRow, gtk::CheckButton) {
@@ -181,6 +184,39 @@ impl Window {
                 (slot, row, button)
             })
             .collect();
+        let lock_all = self.shortcut_row("Lock all computers", Target::LockAll);
+        lock_all
+            .0
+            .set_subtitle("Locks this screen and those of all connected computers");
+        let system_lock = adw::ComboRow::builder()
+            .title("Lock all with the usual lock keys")
+            .subtitle("One press when you get up locks every computer")
+            .model(&gtk::StringList::new(&[
+                "Off",
+                "Windows+L",
+                "Control+Command+Q",
+                "Both",
+            ]))
+            .build();
+        system_lock.add_suffix(&help_button(
+            "locking all computers",
+            "Windows+L is for PC keyboards and Control+Command+Q for Mac keyboards. With a key \
+             chosen here, pressing it locks that computer and every connected one, so it can no \
+             longer lock a single computer. The choice is the same on all computers.\n\nYou can \
+             also give locking all computers its own shortcut below.",
+        ));
+        system_lock.connect_selected_notify(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |row| {
+                let Some(&choice) = SystemLock::ALL.get(row.selected() as usize) else {
+                    return;
+                };
+                window.change_shortcut_settings(|s| s.system_lock = choice);
+            }
+        ));
+        self.imp().lock_group.add(&system_lock);
+        self.imp().lock_group.add(&lock_all.0);
         let game_mode = self.shortcut_row("Game mode", Target::GameMode);
         game_mode.0.set_subtitle(
             "While on, the mouse stays on this computer, other computers cannot control it, and the \
@@ -196,6 +232,8 @@ impl Window {
             clients: vec![],
             places,
             game_mode,
+            lock_all,
+            system_lock,
         }));
         self.refresh_shortcuts();
     }
@@ -295,27 +333,38 @@ impl Window {
         let settings = self.imp().shortcut_settings.borrow().clone();
         let by_position = settings.scheme == ShortcutScheme::Position;
         // The widgets are changed without holding the borrow, as some of them call back.
-        let Some((enabled, choice, shared_map, own, clients, places, game_mode)) =
-            self.imp().shortcut_rows.borrow().as_ref().map(|rows| {
-                let choice = if by_position {
-                    rows.by_position.1.clone()
-                } else {
-                    rows.by_computer.1.clone()
-                };
+        let Some((
+            enabled,
+            choice,
+            shared_map,
+            own,
+            clients,
+            places,
+            game_mode,
+            lock_all,
+            system_lock,
+        )) = self.imp().shortcut_rows.borrow().as_ref().map(|rows| {
+            let choice = if by_position {
+                rows.by_position.1.clone()
+            } else {
+                rows.by_computer.1.clone()
+            };
+            (
+                rows.enabled.clone(),
                 (
-                    rows.enabled.clone(),
-                    (
-                        choice,
-                        rows.by_computer.0.clone(),
-                        rows.by_position.0.clone(),
-                    ),
-                    rows.shared_map.clone(),
-                    rows.own.clone(),
-                    rows.clients.clone(),
-                    rows.places.clone(),
-                    rows.game_mode.clone(),
-                )
-            })
+                    choice,
+                    rows.by_computer.0.clone(),
+                    rows.by_position.0.clone(),
+                ),
+                rows.shared_map.clone(),
+                rows.own.clone(),
+                rows.clients.clone(),
+                rows.places.clone(),
+                rows.game_mode.clone(),
+                rows.lock_all.clone(),
+                rows.system_lock.clone(),
+            )
+        })
         else {
             return;
         };
@@ -347,6 +396,11 @@ impl Window {
         own.1.show(settings.home);
         own.0.set_visible(!by_position);
         game_mode.1.show(settings.game_mode);
+        lock_all.1.show(settings.lock_all);
+        let chosen = SystemLock::ALL
+            .iter()
+            .position(|c| *c == settings.system_lock);
+        system_lock.set_selected(chosen.unwrap_or(0) as u32);
         let of_clients = self.imp().client_shortcuts.borrow().clone();
         for ((handle, row, button), (_, name)) in clients.iter().zip(&names) {
             row.set_title(name);
@@ -364,6 +418,8 @@ impl Window {
             shared_map.0.upcast_ref(),
             targets.upcast_ref(),
             game_mode.0.upcast_ref(),
+            lock_all.0.upcast_ref(),
+            system_lock.upcast_ref(),
         ] {
             widget.set_sensitive(settings.enabled);
         }
@@ -432,6 +488,7 @@ impl Window {
             }
             Target::ThisComputer => self.change_shortcut_settings(|s| s.home = shortcut),
             Target::GameMode => self.change_shortcut_settings(|s| s.game_mode = shortcut),
+            Target::LockAll => self.change_shortcut_settings(|s| s.lock_all = shortcut),
             Target::Place(slot) => self.change_shortcut_settings(|s| {
                 match shortcut {
                     Some(shortcut) => s.positions.insert(slot, shortcut),
@@ -446,6 +503,7 @@ impl Window {
         let own = [
             (settings.home, Target::ThisComputer),
             (settings.game_mode, Target::GameMode),
+            (settings.lock_all, Target::LockAll),
         ];
         let places = settings
             .positions
@@ -474,6 +532,7 @@ impl Window {
                 }
             }
             Target::GameMode => "game mode".to_string(),
+            Target::LockAll => "locking all computers".to_string(),
         }
     }
 

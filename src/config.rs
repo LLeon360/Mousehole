@@ -17,7 +17,8 @@ use toml;
 use mousehole_cli::CliArgs;
 use mousehole_ipc::{
     DEFAULT_POINTER_SPEED, DEFAULT_PORT, POINTER_SPEED_RANGE, Position, Shortcut, ShortcutError,
-    ShortcutScheme, ShortcutSettings, Slot, keyboard::KeyboardSettings, parse_fingerprint,
+    ShortcutScheme, ShortcutSettings, Slot, SystemLock, keyboard::KeyboardSettings,
+    parse_fingerprint,
 };
 
 use input_event::scancode::{
@@ -115,6 +116,10 @@ struct TomlShortcuts {
     home: Option<ShortcutChoice>,
     home_changed_at: Option<u64>,
     game_mode: Option<ShortcutChoice>,
+    lock_all: Option<ShortcutChoice>,
+    system_lock: Option<SystemLock>,
+    /// when the user chose `system_lock`, in milliseconds since the Unix epoch
+    system_lock_changed_at: Option<u64>,
     middle: Option<ShortcutChoice>,
     left: Option<ShortcutChoice>,
     right: Option<ShortcutChoice>,
@@ -147,6 +152,10 @@ impl TomlShortcuts {
             home: Some(ShortcutChoice(settings.home)),
             home_changed_at: (home_changed_at != 0).then_some(home_changed_at),
             game_mode: Some(ShortcutChoice(settings.game_mode)),
+            lock_all: Some(ShortcutChoice(settings.lock_all)),
+            system_lock: Some(settings.system_lock),
+            // kept by `Config::set_shortcuts`
+            system_lock_changed_at: None,
             middle: at(Slot::MIDDLE),
             left,
             right,
@@ -175,6 +184,7 @@ impl From<&TomlShortcuts> for ShortcutSettings {
             .unwrap_or(toml.scheme == Some(ShortcutScheme::Position));
         let home = toml.home.map_or(default.home, |choice| choice.0);
         let game_mode = toml.game_mode.map_or(default.game_mode, |choice| choice.0);
+        let lock_all = toml.lock_all.and_then(|choice| choice.0);
         // the shortcut for this computer was also the one for the middle
         let middle = toml.middle.or(toml.home);
 
@@ -200,7 +210,9 @@ impl From<&TomlShortcuts> for ShortcutSettings {
                 _ => had_edges || toml.bottom.is_some(),
             };
             // a default must not take a shortcut away from what the user gave it to
-            let used = game_mode == Some(shortcut) || positions.values().any(|s| *s == shortcut);
+            let used = game_mode == Some(shortcut)
+                || lock_all == Some(shortcut)
+                || positions.values().any(|s| *s == shortcut);
             if !chosen && !used {
                 positions.insert(slot, shortcut);
             }
@@ -211,6 +223,8 @@ impl From<&TomlShortcuts> for ShortcutSettings {
             shared_desk_map,
             home,
             game_mode,
+            lock_all,
+            system_lock: toml.system_lock.unwrap_or(default.system_lock),
             positions,
         }
     }
@@ -941,8 +955,27 @@ impl Config {
         let old = self.toml_mut().shortcuts.take().unwrap_or_default();
         self.toml_mut().shortcuts = Some(TomlShortcuts {
             shared_desk_map_changed_at: old.shared_desk_map_changed_at,
+            system_lock_changed_at: old.system_lock_changed_at,
             ..TomlShortcuts::new(settings, home_changed_at)
         });
+    }
+
+    /// when the user chose [`ShortcutSettings::system_lock`], 0 if never
+    pub fn system_lock_changed_at(&self) -> u64 {
+        let toml = self.config_toml.as_ref();
+        let shortcuts = toml.and_then(|c| c.shortcuts.as_ref());
+        shortcuts
+            .and_then(|s| s.system_lock_changed_at)
+            .unwrap_or(0)
+    }
+
+    pub fn set_system_lock(&mut self, choice: SystemLock, changed_at: u64) {
+        let mut settings = self.shortcuts();
+        settings.system_lock = choice;
+        self.set_shortcuts(&settings, self.home_shortcut_changed_at());
+        if let Some(shortcuts) = self.toml_mut().shortcuts.as_mut() {
+            shortcuts.system_lock_changed_at = (changed_at != 0).then_some(changed_at);
+        }
     }
 
     /// whether all computers use one desk map, and when the user chose that (0 if never)

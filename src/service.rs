@@ -30,7 +30,7 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use log;
 use mousehole_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, ShelfItem, Shortcut, Status,
+    IpcListenerCreationError, Position, ShelfItem, Shortcut, Status, SystemLock,
 };
 use mousehole_share::ShareManager;
 use std::{
@@ -122,6 +122,8 @@ pub struct Service {
     /// The shortcut for this computer before the last change, to notice when the user edits it in
     /// the configuration file.
     previous_home_shortcut: Option<Shortcut>,
+    /// The same for the choice about the system lock keys.
+    previous_system_lock: SystemLock,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -290,6 +292,7 @@ impl Service {
             shortcut_rx,
             shortcuts_paused: false,
             previous_home_shortcut: None,
+            previous_system_lock: SystemLock::Off,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,

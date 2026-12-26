@@ -40,7 +40,7 @@ pub use messages::{
 #[cfg(unix)]
 pub use paths::default_socket_path;
 pub use paths::{SocketPathError, config_base_dir, config_dir};
-pub use shortcuts::{ShortcutScheme, ShortcutSettings};
+pub use shortcuts::{ShortcutScheme, ShortcutSettings, SystemLock};
 
 /// The port Mousehole uses unless configured otherwise: UDP for keyboard and mouse, TCP for the
 /// clipboard and files.

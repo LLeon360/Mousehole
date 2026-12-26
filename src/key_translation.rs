@@ -150,6 +150,8 @@ pub(crate) struct KeyTranslator {
     over: Option<Override>,
     /// The Super key is down and nothing else has happened since.
     super_alone: bool,
+    /// The shortcut for locking was pressed, see [`Self::take_lock_request`].
+    lock_wanted: bool,
 }
 
 fn key_event(time: u32, key: u32, state: u8) -> Event {
@@ -160,6 +162,11 @@ impl KeyTranslator {
     /// Forget everything. It belongs to the computer that control was on.
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Whether the last event asked for the screen of the controlled computer to be locked.
+    pub(crate) fn take_lock_request(&mut self) -> bool {
+        std::mem::take(&mut self.lock_wanted)
     }
 
     /// The events to send for `event`.
@@ -353,6 +360,12 @@ impl KeyTranslator {
             events.push(key_event(time, key, 1));
             return events;
         };
+        if rule.to == Keys::LockScreen {
+            // nothing is pressed there, so nothing has to be released
+            self.lock_wanted = true;
+            self.keys.insert(key, None);
+            return events;
+        }
         // Shift stays as it is held, unless the rule is about it.
         let shift = self.held.iter().copied().filter(|k| {
             !from.shift && modifier(*k, to.mac).is_some_and(|(kind, _)| kind == Kind::Shift)
@@ -364,6 +377,7 @@ impl KeyTranslator {
                 (down, Some(to_keys.key as u32))
             }
             Keys::SuperAlone => (vec![Linux::KeyLeftMeta], None),
+            Keys::LockScreen => unreachable!("handled above"),
         };
         self.set_modifiers(time, down.clone(), &mut events);
         let trigger = [
@@ -547,6 +561,25 @@ mod tests {
             up(Meta),
         ];
         assert_eq!(from_pc(true, &pressed), expected);
+    }
+
+    #[test]
+    fn locking_is_asked_for_instead_of_pressed() {
+        let settings = settings(true);
+        let translation = Translation {
+            settings: &settings,
+            mac: false,
+            target: Some(System::Mac),
+        };
+        let mut translator = KeyTranslator::default();
+        let key = |key: Linux, state| key_event(0, key as u32, state);
+        translator.translate(&translation, key(Linux::KeyLeftMeta, 1));
+        assert!(!translator.take_lock_request());
+        assert_eq!(translator.translate(&translation, key(Linux::KeyL, 1)), []);
+        assert!(translator.take_lock_request());
+        // and nothing is released that was never pressed
+        assert_eq!(translator.translate(&translation, key(Linux::KeyL, 0)), []);
+        assert!(!translator.take_lock_request());
     }
 
     #[test]
