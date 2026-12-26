@@ -192,8 +192,8 @@ Known problems:
   from other programs then.
 - **Windows:** the pointer is invisible while the computer is being controlled if no mouse is
   connected to it.
-- **macOS:** locking all computers may only turn off the display of a Mac. It is locked if the system
-  settings require the password immediately after that.
+- **macOS:** locking a Mac uses a function of macOS that Apple does not document. If a later version
+  drops it, the display is only turned off.
 - **wlroots desktops:** Ctrl, Shift, Alt and Super do not work if the computer that controls them uses
   another way to read its keyboard than the `layer-shell` backend.
 - **Wayfire:** add `shortcuts-inhibit` to the list of plugins in its configuration.

@@ -658,8 +658,10 @@ Otherwise, two users who each accept what their window offers could change the s
 ### Locking
 
 "Lock all computers" asks every connected computer to lock its screen and then locks this one. The
-message has no contents, and each computer runs a fixed command for its system (`src/lock.rs`). A
-peer can therefore lock the screen but cannot choose what is run.
+message has no contents, and each computer locks in a fixed way for its system (`src/lock.rs`). A
+peer can therefore lock the screen but cannot choose what is run. macOS has no public way to lock,
+so a private function of its login framework is used. Turning the display off, the fallback, locks a
+Mac only after the delay that its settings give.
 
 ## Finding and reaching other computers
 
