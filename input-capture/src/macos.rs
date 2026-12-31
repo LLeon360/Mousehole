@@ -81,7 +81,6 @@ enum ProducerEvent {
     SetShortcuts(Vec<Shortcut>, UnboundedSender<Shortcut>),
     Create(Position),
     Destroy(Position),
-    Grab(Position),
     EventTapDisabled,
     DisplayReconfigured,
 }
@@ -289,12 +288,6 @@ impl InputCaptureState {
             }
             ProducerEvent::SetShortcuts(shortcuts, pressed_tx) => {
                 self.shortcuts.set(shortcuts, pressed_tx);
-            }
-            ProducerEvent::Grab(pos) => {
-                if self.current_pos.is_none() {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
-                }
             }
             ProducerEvent::Create(p) => {
                 self.active_clients.insert(p);
@@ -670,6 +663,7 @@ fn create_event_tap<'a>(
                 let _ = CGDisplay::show_cursor(&CGDisplay::main());
                 state.current_pos = None;
             }
+            drop(state);
             notify_tx
                 .blocking_send(ProducerEvent::EventTapDisabled)
                 .unwrap_or_else(|e| {
@@ -714,16 +708,20 @@ fn create_event_tap<'a>(
                 state
                     .start_capture(cg_ev, new_pos)
                     .unwrap_or_else(|e| log::warn!("{e}"));
+                state.hide_cursor().unwrap_or_else(|e| log::warn!("{e}"));
+                state.current_pos = Some(new_pos);
                 res_events.push(CaptureEvent::Begin);
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
             }
         } else if matches!(event_type, CGEventType::FlagsChanged) {
             // `get_events` tells a press from a release by what was down before. After a
             // shortcut, the first event of a capture is the release of its modifiers.
             state.modifier_state = x_modifiers(cg_ev.get_flags()).0;
         }
+
+        // The sends below wait while the channel is full. Whoever empties it may first need the
+        // state, so waiting with the lock held would stop both sides for good, and macOS would
+        // switch off a tap that no longer answers.
+        drop(state);
 
         if let Some(pos) = capture_position {
             res_events.iter().for_each(|e| {
